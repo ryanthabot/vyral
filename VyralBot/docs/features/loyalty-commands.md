@@ -67,6 +67,33 @@ path with no cooldown.
 - Leaderboard replies truncate display names at 20 chars so a max-size board
   fits platform message limits (YouTube clips ~200 chars).
 
+## Redeem behavior (`!redeem`)
+
+`CurrencyRewardsService.RedeemRewardAsync` is atomic from the viewer's point
+of view:
+
+- The `CanRedeemAsync` gates (enabled, availability window, balance, total
+  and per-user limits, cooldown, loyalty tier) run first — a failed gate
+  charges nothing, saves no row and publishes nothing.
+- Points are deducted exactly once, then the redemption row and the reward
+  counter are saved. If either save throws after the deduction, the viewer
+  is refunded exactly once, the half-saved redemption row is deleted (so it
+  cannot burn cooldown/per-user quota), and no event is published.
+- On success of an **auto-approved** reward, exactly one
+  `CurrencyRewardRedeemedEvent` is published after the saves.
+  `WorkflowTriggerService` dispatches it under the canonical
+  **`rewardredeemed`** workflow key — the same key and variable shape as
+  native Twitch/Kick channel-point redeems (`{username}`, `{platform}`,
+  `{reward}`, `{cost}`, `{args}`/`{message}` = typed input, `{userId}` =
+  username fallback since the currency path has no platform user ID,
+  `{eventType}`) — so a chat redeem can fire workflows, overlays and sounds
+  on every platform, including YouTube/Discord which have no native reward
+  surface.
+- A reward with **RequiresApproval** publishes nothing on redeem; its single
+  `rewardredeemed` dispatch fires from `ApproveRedemptionAsync` after the
+  approval is saved. Rejecting a redemption refunds (unchanged) and
+  publishes nothing.
+
 ## Known gaps (W10 audit, not fixed here — outside file ownership)
 
 - `!top` currency leaderboard is combined per platform-account row, not a

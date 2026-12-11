@@ -44,7 +44,7 @@ Complete listing of all service interfaces in the application.
 |---|---|---|
 | `ICurrencyService` | `src/VyralBot.Core/Services/Currency/ICurrencyService.cs` | `GetSettingsAsync`, `GetBalanceAsync`, `AddCurrencyAsync`, `RemoveCurrencyAsync`, `TransferCurrencyAsync`, `GetLeaderboardAsync`, `AwardChatActivityAsync`, `AwardWatchTimeAsync`, `AwardEventBonusAsync` |
 | `ICurrencyCommandService` | `src/VyralBot.Core/Services/Currency/ICurrencyCommandService.cs` | `ProcessCommandAsync` |
-| `ICurrencyRewardsService` | `src/VyralBot.Core/Services/Currency/ICurrencyRewardsService.cs` | Reward CRUD, `RedeemRewardAsync`, `ApproveRedemptionAsync`, `RejectRedemptionAsync` |
+| `ICurrencyRewardsService` | `src/VyralBot.Core/Services/Currency/ICurrencyRewardsService.cs` | Reward CRUD, `RedeemRewardAsync` (atomic: refunds on post-deduction save failure, publishes `CurrencyRewardRedeemedEvent` only after durable save), `ApproveRedemptionAsync` (publishes the event for approval-required rewards), `RejectRedemptionAsync` (refunds, no event) |
 
 ### Audio
 | Interface | File | Key Methods |

@@ -59,6 +59,9 @@ namespace VyralBot.UI.Services;
 ///  • EVENT triggers — typed EventBus subscriptions (IEventBus.SubscribeAsync)
 ///    for Twitch follow/subscribe/resub/gift-sub/raid/cheer, Kick
 ///    follow/subscribe/gift-sub/host/reward-redeemed/kicks-gifted records,
+///    Vyral currency redeems (CurrencyRewardRedeemedEvent — published only
+///    after the redemption is durably saved, dispatching the same
+///    "rewardredeemed" key as the native platform redeems),
 ///    Discord member-joined/boost records, and YouTube Super Chat/Sticker
 ///    records. Workflow EventType values are normalized case-insensitively
 ///    with a few aliases ("sub"→subscribe, "bits"→cheer, "gift"/"gifted"
@@ -1637,6 +1640,26 @@ public class WorkflowTriggerService
         {
             DispatchEvent("rewardredeemed", "Kick", e.Username, e.UserInput, e,
                 Vars(("userId", e.UserId), ("reward", e.RewardName), ("cost", e.Cost)));
+            return Task.CompletedTask;
+        });
+
+        // Vyral's OWN currency redeem (!redeem) — CurrencyRewardsService
+        // publishes CurrencyRewardRedeemedEvent only after the redemption
+        // is durably saved (auto-approved rewards at redeem time,
+        // approval-required rewards at approval time; never on failure or
+        // rejection). It dispatches the SAME canonical "rewardredeemed"
+        // key and variable shape as the native Twitch/Kick redeems above,
+        // with the platform carried by the event (so YouTube/Discord
+        // currency redeems fan out too — no native reward surface there).
+        // The currency path knows no platform user ID, so {userId} falls
+        // back to the username; {args} mirrors the typed input like the
+        // command/slash contexts do.
+        await Subscribe<CurrencyRewardRedeemedEvent>(e =>
+        {
+            DispatchEvent("rewardredeemed", e.Platform, e.Username, e.UserInput, e,
+                Vars(("userId", e.UserId ?? e.Username), ("reward", e.RewardName),
+                     ("rewardId", e.RewardId), ("redemptionId", e.RedemptionId),
+                     ("cost", e.Cost), ("args", e.UserInput ?? string.Empty)));
             return Task.CompletedTask;
         });
 

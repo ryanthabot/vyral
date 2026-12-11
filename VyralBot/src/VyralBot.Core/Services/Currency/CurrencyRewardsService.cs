@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
+using VyralBot.Core.Services.EventBus;
+using VyralBot.Core.Services.EventBus.Events;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
 
@@ -13,6 +15,7 @@ public class CurrencyRewardsService : ICurrencyRewardsService
     private readonly ILogger<CurrencyRewardsService> _logger;
     private readonly IDataService _dataService;
     private readonly ICurrencyService _currencyService;
+    private readonly IEventBus? _eventBus;
 
     // Redemptions are check-then-act sequences (per-user limit, cooldown,
     // MaxRedemptionsTotal, CurrentRedemptions++ all read state that the
@@ -28,11 +31,13 @@ public class CurrencyRewardsService : ICurrencyRewardsService
     public CurrencyRewardsService(
         ILogger<CurrencyRewardsService> logger,
         IDataService dataService,
-        ICurrencyService currencyService)
+        ICurrencyService currencyService,
+        IEventBus? eventBus = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _dataService = dataService ?? throw new ArgumentNullException(nameof(dataService));
         _currencyService = currencyService ?? throw new ArgumentNullException(nameof(currencyService));
+        _eventBus = eventBus;
     }
 
     public async Task<IEnumerable<CurrencyReward>> GetRewardsAsync(bool enabledOnly = true)
@@ -64,6 +69,18 @@ public class CurrencyRewardsService : ICurrencyRewardsService
         // concurrent !redeem commands (both would pass before either row is saved).
         var gate = GetRewardGate(rewardId);
         await gate.WaitAsync();
+
+        // Compensation state for the catch block: once the deduction has
+        // succeeded, ANY later failure (redemption save, counter save) must
+        // refund the viewer and remove the half-saved redemption row —
+        // previously the catch just logged and returned null, leaving the
+        // viewer charged with no redemption and no refund.
+        CurrencyReward? reward = null;
+        CurrencyRedemption? redemption = null;
+        var charged = false;
+        var redemptionSaved = false;
+        var counterIncrementPending = false;
+
         try
         {
             // Check if user can redeem
@@ -75,7 +92,7 @@ public class CurrencyRewardsService : ICurrencyRewardsService
                 return null;
             }
 
-            var reward = await _dataService.GetCurrencyRewardAsync(rewardId);
+            reward = await _dataService.GetCurrencyRewardAsync(rewardId);
             if (reward == null)
             {
                 return null;
@@ -90,8 +107,10 @@ public class CurrencyRewardsService : ICurrencyRewardsService
                 return null;
             }
 
+            charged = true;
+
             // Create redemption record
-            var redemption = new CurrencyRedemption
+            redemption = new CurrencyRedemption
             {
                 RewardId = rewardId,
                 RewardName = reward.Name,
@@ -104,13 +123,26 @@ public class CurrencyRewardsService : ICurrencyRewardsService
             };
 
             await _dataService.SaveCurrencyRedemptionAsync(redemption);
+            redemptionSaved = true;
 
             // Update reward redemption count
             reward.CurrentRedemptions++;
+            counterIncrementPending = true;
             await _dataService.SaveCurrencyRewardAsync(reward);
+            counterIncrementPending = false;
 
             _logger.LogInformation("User {Username} redeemed reward {RewardName} (ID: {RedemptionId})",
                 username, reward.Name, redemption.Id);
+
+            // Fan out only now that the redemption is durably saved.
+            // Approval-required rewards stay silent here — their single
+            // "rewardredeemed" event fires from ApproveRedemptionAsync.
+            // Publishing is best-effort and isolated: a bus failure must not
+            // refund a redeem that already durably succeeded.
+            if (!reward.RequiresApproval)
+            {
+                await PublishRewardRedeemedAsync(redemption);
+            }
 
             return redemption.Id;
         }
@@ -118,11 +150,88 @@ public class CurrencyRewardsService : ICurrencyRewardsService
         {
             _logger.LogError(ex, "Failed to redeem reward {RewardId} for user {Username}",
                 rewardId, username);
+
+            if (charged && reward != null)
+            {
+                // The counter save never landed, so the persisted count is
+                // unchanged; undo the in-memory increment on this instance.
+                if (counterIncrementPending)
+                {
+                    reward.CurrentRedemptions--;
+                }
+
+                // Remove the half-saved row first so it cannot count as a
+                // successful redeem (per-user limit / cooldown) afterwards.
+                if (redemptionSaved && redemption != null)
+                {
+                    try
+                    {
+                        await _dataService.DeleteCurrencyRedemptionAsync(redemption.Id);
+                    }
+                    catch (Exception deleteEx)
+                    {
+                        _logger.LogError(deleteEx,
+                            "Failed to delete redemption {RedemptionId} after a failed redeem; the row may need manual cleanup",
+                            redemption.Id);
+                    }
+                }
+
+                // Exactly one compensating refund of the deducted cost.
+                try
+                {
+                    await _currencyService.AddCurrencyAsync(
+                        username, platform, reward.Cost,
+                        $"Refund: {reward.Name} (redeem failed)", "Refund");
+                }
+                catch (Exception refundEx)
+                {
+                    _logger.LogError(refundEx,
+                        "Failed to refund {Cost} points to {Username} after a failed redeem of {RewardName}; manual refund needed",
+                        reward.Cost, username, reward.Name);
+                }
+            }
+
             return null;
         }
         finally
         {
             gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Publishes the single <see cref="CurrencyRewardRedeemedEvent"/> for a
+    /// durably saved redemption (WorkflowTriggerService turns it into the
+    /// canonical "rewardredeemed" workflow dispatch). Best-effort: never
+    /// throws, so a bus failure cannot fail an already-saved redeem/approval.
+    /// </summary>
+    private async Task PublishRewardRedeemedAsync(CurrencyRedemption redemption)
+    {
+        if (_eventBus == null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _eventBus.PublishAsync(new CurrencyRewardRedeemedEvent
+            {
+                Source = redemption.Platform,
+                RedemptionId = redemption.Id,
+                RewardId = redemption.RewardId,
+                RewardName = redemption.RewardName,
+                Username = redemption.Username,
+                Platform = redemption.Platform,
+                Cost = redemption.Cost,
+                UserInput = redemption.UserInput,
+                UserId = null // the currency path knows the username only
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex,
+                "Failed to publish reward-redeemed event for redemption {RedemptionId} ({RewardName} by {Username})",
+                redemption.Id, redemption.RewardName, redemption.Username);
         }
     }
 
@@ -162,6 +271,12 @@ public class CurrencyRewardsService : ICurrencyRewardsService
 
         _logger.LogInformation("Redemption {RedemptionId} approved by {ApprovedBy}",
             redemptionId, approvedBy);
+
+        // The approval is the moment an approval-required redeem becomes
+        // real, so its single "rewardredeemed" event fires here — after the
+        // approval is durably saved, and only on this Pending→Approved
+        // transition (the status guard above makes re-approvals no-ops).
+        await PublishRewardRedeemedAsync(redemption);
 
         return true;
     }

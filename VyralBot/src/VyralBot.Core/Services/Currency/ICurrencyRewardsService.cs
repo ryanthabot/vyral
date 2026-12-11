@@ -28,7 +28,12 @@ public interface ICurrencyRewardsService
     Task DeleteRewardAsync(string rewardId);
 
     /// <summary>
-    /// Redeem a reward for a user.
+    /// Redeem a reward for a user. Charges only after the CanRedeemAsync
+    /// gates pass; if a save after the deduction fails, the deduction is
+    /// refunded and no redemption row is left behind. On success of an
+    /// auto-approved reward, exactly one CurrencyRewardRedeemedEvent is
+    /// published (after the saves); approval-required rewards publish it
+    /// from <see cref="ApproveRedemptionAsync"/> instead.
     /// </summary>
     /// <returns>Redemption ID if successful, null if failed</returns>
     Task<string?> RedeemRewardAsync(string rewardId, string username, string platform, string? userInput = null);
@@ -44,12 +49,14 @@ public interface ICurrencyRewardsService
     Task<CurrencyRedemption?> GetRedemptionAsync(string redemptionId);
 
     /// <summary>
-    /// Approve a redemption (moderator action).
+    /// Approve a redemption (moderator action). Publishes the redemption's
+    /// single CurrencyRewardRedeemedEvent after the approval is saved.
     /// </summary>
     Task<bool> ApproveRedemptionAsync(string redemptionId, string approvedBy, string? notes = null);
 
     /// <summary>
     /// Reject a redemption and refund currency (moderator action).
+    /// Publishes no event.
     /// </summary>
     Task<bool> RejectRedemptionAsync(string redemptionId, string rejectedBy, string? notes = null);
 
