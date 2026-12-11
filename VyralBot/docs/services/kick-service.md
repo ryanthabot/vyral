@@ -34,6 +34,7 @@ KickLib-based chat service implementing `IKickService`. Manages WebSocket chat c
   - `SendMessageAsync(string message)` — sends via KickApi
   - `TimeoutUserAsync/BanUserAsync/DeleteMessageAsync` (Wave 9) — best-effort moderation via `KickApi.Moderation` / `KickApi.Chat` (never throw, return false + log on failure); shared `EnsureFreshAccessTokenAsync` refreshes expiring tokens first, reasons truncate to 100 chars
   - `Dispose()` — unsubscribes events, disconnects
+- **Chat-store writes (since #54):** `SafeStoreAsync` is a non-blocking TryWrite enqueue onto a bounded (1024) DropOldest channel drained serially, in arrival order, by one background consumer task (`StoreWritesLoopAsync`, started only when an `IChatMessageStore` is present); store faults are caught and logged by the consumer. `Dispose()` completes the queue and cancels the consumer without waiting for it.
 
 ### Event Handler Mappings
 | KickLib Event | Handler | EventBus Event Published |
