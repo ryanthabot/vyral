@@ -57,6 +57,7 @@ public sealed record ObsHostStatus(ObsHostState State, string? Detail, int ObsPr
 public sealed class ObsWindowHostService : IDisposable
 {
     private const int WindowPollIntervalMs = 250;
+    private const int EmbedRetryDelayMs = 1200; // inter-attempt wait while OBS recreates its Qt window
     private static readonly TimeSpan defaultWindowTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan exitPollInterval = TimeSpan.FromSeconds(1);
 
@@ -90,6 +91,15 @@ public sealed class ObsWindowHostService : IDisposable
     private readonly ILogger<ObsWindowHostService> logger;
     private readonly object stateLock = new();
     private readonly object hostMutexGate = new();
+
+    // Serializes whole embeds (attempts included) without holding stateLock
+    // across the inter-attempt wait — see EmbedIntoAsync.
+    private readonly SemaphoreSlim embedGate = new(1, 1);
+
+    // Bumped (under stateLock) by park/unembed/minimize-detach/dispose: an
+    // embed in flight across its retry wait re-checks this per attempt and
+    // aborts as superseded instead of resurrecting a parked/detached window.
+    private long embedGeneration;
 
     private ObsHostState state = ObsHostState.NotInstalled;
     private string? detail;
@@ -334,7 +344,7 @@ public sealed class ObsWindowHostService : IDisposable
     /// (default 30 s — OBS cold start is slow with many plugins) elapses. The
     /// found window's ORIGINAL GWL_STYLE is saved here so UnembedToDesktop can
     /// put it back. On success the state is ReadyToEmbed; embedding happens
-    /// only in <see cref="EmbedInto"/>.
+    /// only in <see cref="EmbedIntoAsync"/>.
     /// </summary>
     public async Task<bool> WaitForWindowAsync(TimeSpan? timeout = null)
     {
@@ -389,7 +399,19 @@ public sealed class ObsWindowHostService : IDisposable
     /// found yet. The control re-syncs position/size on every layout pass via
     /// <see cref="MoveTo"/>/<see cref="ResizeTo"/>.
     /// </summary>
-    public void EmbedInto(IntPtr ownerHwnd, int x, int y, int width, int height)
+    /// <remarks>
+    /// Async because the retry loop waits between attempts for OBS to finish
+    /// recreating its Qt window: the inter-attempt delay is awaited WITHOUT
+    /// holding <c>stateLock</c> (and off the caller's thread), so status reads,
+    /// move/resize and detach never stall behind a retry — previously a
+    /// Thread.Sleep(1200) inside the lock froze the WPF dispatcher for up to
+    /// ~2.4s. Each attempt re-reads and revalidates the window handle under
+    /// the lock; a park/unembed/dispose during the wait supersedes the
+    /// in-flight embed (<see cref="OperationCanceledException"/>).
+    /// </remarks>
+    public async Task EmbedIntoAsync(
+        IntPtr ownerHwnd, int x, int y, int width, int height,
+        CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
         if (ownerHwnd == IntPtr.Zero)
@@ -402,32 +424,39 @@ public sealed class ObsWindowHostService : IDisposable
             throw new ArgumentException("The embed rect must be non-empty.", nameof(width));
         }
 
-        ObsHostStatus snapshot;
-        bool failed;
-        string failDetail;
-        lock (stateLock)
+        // Embeds are serialized (the Win32 surgery must not interleave with a
+        // second embed), but the gate is NOT stateLock: waiting between
+        // attempts holds only this gate, never the state lock.
+        await embedGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            if (IsDetachedByUser)
+            long generation;
+            lock (stateLock)
             {
-                throw new InvalidOperationException(
-                    "OBS is detached — press \"Put back into Vyral\" to embed it again.");
-            }
+                if (IsDetachedByUser)
+                {
+                    throw new InvalidOperationException(
+                        "OBS is detached — press \"Put back into Vyral\" to embed it again.");
+                }
 
-            if (obsHwnd == IntPtr.Zero)
-            {
-                throw new InvalidOperationException(
-                    "No OBS window to embed — call EnsureRunningAsync and WaitForWindowAsync first.");
-            }
+                if (obsHwnd == IntPtr.Zero)
+                {
+                    throw new InvalidOperationException(
+                        "No OBS window to embed — call EnsureRunningAsync and WaitForWindowAsync first.");
+                }
 
-            // Stored BEFORE the clamp so ClampToOwner sees this owner (the
-            // failure path below clears it again, as before).
-            this.ownerHwnd = ownerHwnd;
+                // Stored BEFORE the clamp so ClampToOwner sees this owner (the
+                // failure path below clears it again, as before).
+                this.ownerHwnd = ownerHwnd;
+                generation = embedGeneration;
+            }
 
             // Containment is enforced here — the authoritative clamp. The
             // control's measurement can be stale/oversized (WPF does not clip
             // children), so the OBS window is intersected with the owner's
             // window rect before anything is moved or stored: OBS can never
-            // extend past the Vyral window.
+            // extend past the Vyral window. (ClampToOwner takes stateLock
+            // internally, in short sections.)
             (x, y, width, height) = ClampToOwner(x, y, width, height);
 
             // OBS can destroy and recreate its Qt main window shortly after
@@ -436,11 +465,12 @@ public sealed class ObsWindowHostService : IDisposable
             // changes silent no-ops. Both look identical from the raw return
             // values, so each attempt validates the handle, captures the Win32
             // error, and on failure re-discovers the current window before
-            // retrying.
+            // retrying. The wait between attempts is awaited with no lock
+            // held; per-attempt state is re-read under stateLock below.
             const int maxAttempts = 3;
             int lastError = 0;
-            failed = true;
-            failDetail = EmbedUipiFailureDetail;
+            bool failed = true;
+            string failDetail = EmbedUipiFailureDetail;
 
             for (int attempt = 1; attempt <= maxAttempts && failed; attempt++)
             {
@@ -448,8 +478,15 @@ public sealed class ObsWindowHostService : IDisposable
                 {
                     logger.LogInformation(
                         "OBS host: embed attempt {Attempt}/{Max} — re-discovering the OBS window", attempt, maxAttempts);
-                    Thread.Sleep(1200);
-                    IntPtr fresh = processId != 0 ? FindObsMainWindow(processId) : IntPtr.Zero;
+                    await Task.Delay(EmbedRetryDelayMs, cancellationToken).ConfigureAwait(false);
+
+                    int pid;
+                    lock (stateLock)
+                    {
+                        pid = processId;
+                    }
+
+                    IntPtr fresh = pid != 0 ? FindObsMainWindow(pid) : IntPtr.Zero;
                     if (fresh == IntPtr.Zero)
                     {
                         lock (stateLock)
@@ -466,6 +503,7 @@ public sealed class ObsWindowHostService : IDisposable
 
                     lock (stateLock)
                     {
+                        ThrowIfEmbedSupersededLocked(generation, cancellationToken);
                         if (obsHwnd != fresh)
                         {
                             logger.LogInformation(
@@ -477,119 +515,150 @@ public sealed class ObsWindowHostService : IDisposable
                     }
                 }
 
-                if (!Win32WindowHost.IsWindow(obsHwnd))
+                // One attempt: the Win32 surgery stays under stateLock exactly
+                // as before (fast syscalls only — the only long wait, between
+                // attempts, happens above with no lock held).
+                lock (stateLock)
                 {
-                    // Handled by the rediscovery pass on the next attempt.
-                    continue;
+                    ThrowIfEmbedSupersededLocked(generation, cancellationToken);
+
+                    if (!Win32WindowHost.IsWindow(obsHwnd))
+                    {
+                        // Handled by the rediscovery pass on the next attempt.
+                        failed = true;
+                    }
+                    else
+                    {
+                        if (originalStyle is null)
+                        {
+                            // First embed: remember the real top-level style for UnembedToDesktop.
+                            originalStyle = Win32WindowHost.GetWindowLongPtrW(obsHwnd, Win32WindowHost.GwlStyle);
+                        }
+
+                        // Ownership, not parenting: GWL_HWNDPARENT leaves the window a
+                        // top-level window (its surface, DWM redirection and message
+                        // flow are untouched) — only the owner link and Z-order above
+                        // the owner change.
+                        _ = Win32WindowHost.SetWindowLongPtrW(obsHwnd, Win32WindowHost.GwlHwndParent, ownerHwnd);
+                        lastError = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+
+                        // Strip chrome in place — everything but the five chrome bits
+                        // (WS_POPUP and WS_VISIBLE included) survives the mask untouched.
+                        nint style = Win32WindowHost.GetWindowLongPtrW(obsHwnd, Win32WindowHost.GwlStyle);
+                        _ = Win32WindowHost.SetWindowLongPtrW(
+                            obsHwnd, Win32WindowHost.GwlStyle, ObsWindowStyle.StripTopLevelChrome(style));
+
+                        // Cover the embed area exactly; the control re-syncs on every
+                        // layout pass anyway.
+                        bool moved = Win32WindowHost.MoveWindow(obsHwnd, x, y, width, height, repaint: true);
+
+                        // FRAMECHANGED is mandatory after the style change or the
+                        // stale non-client metrics keep painting chrome shadows.
+                        _ = Win32WindowHost.SetWindowPos(
+                            obsHwnd, IntPtr.Zero, 0, 0, 0, 0,
+                            Win32WindowHost.SwpNoSize | Win32WindowHost.SwpNoMove | Win32WindowHost.SwpNoActivate
+                            | Win32WindowHost.SwpFrameChanged);
+
+                        // UIPI silently no-ops all of the above when OBS runs elevated
+                        // and Vyral does not, and the raw return values cannot be
+                        // trusted (SetWindowLongPtrW hands back the previous value,
+                        // which can legitimately be NULL/0) — so verify the observable
+                        // effects instead: ownership set, chrome gone, window placed.
+                        bool owned = Win32WindowHost.GetWindowLongPtrW(obsHwnd, Win32WindowHost.GwlHwndParent) == ownerHwnd;
+                        nint styleNow = Win32WindowHost.GetWindowLongPtrW(obsHwnd, Win32WindowHost.GwlStyle);
+                        failed = !owned
+                            || (styleNow & ObsWindowStyle.TopLevelChromeMask) != 0
+                            || !moved;
+
+                        if (failed)
+                        {
+                            failDetail = $"Could not embed the OBS window (Win32 error {lastError}).";
+                            logger.LogWarning(
+                                "OBS host: embed attempt {Attempt}/{Max} failed — win32 error {Error}, owned={Owned}",
+                                attempt, maxAttempts, lastError, owned);
+                        }
+                    }
                 }
+            }
 
-                if (originalStyle is null)
-                {
-                    // First embed: remember the real top-level style for UnembedToDesktop.
-                    originalStyle = Win32WindowHost.GetWindowLongPtrW(obsHwnd, Win32WindowHost.GwlStyle);
-                }
-
-                // Ownership, not parenting: GWL_HWNDPARENT leaves the window a
-                // top-level window (its surface, DWM redirection and message
-                // flow are untouched) — only the owner link and Z-order above
-                // the owner change.
-                _ = Win32WindowHost.SetWindowLongPtrW(obsHwnd, Win32WindowHost.GwlHwndParent, ownerHwnd);
-                lastError = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-
-                // Strip chrome in place — everything but the five chrome bits
-                // (WS_POPUP and WS_VISIBLE included) survives the mask untouched.
-                nint style = Win32WindowHost.GetWindowLongPtrW(obsHwnd, Win32WindowHost.GwlStyle);
-                _ = Win32WindowHost.SetWindowLongPtrW(
-                    obsHwnd, Win32WindowHost.GwlStyle, ObsWindowStyle.StripTopLevelChrome(style));
-
-                // Cover the embed area exactly; the control re-syncs on every
-                // layout pass anyway.
-                bool moved = Win32WindowHost.MoveWindow(obsHwnd, x, y, width, height, repaint: true);
-
-                // FRAMECHANGED is mandatory after the style change or the
-                // stale non-client metrics keep painting chrome shadows.
-                _ = Win32WindowHost.SetWindowPos(
-                    obsHwnd, IntPtr.Zero, 0, 0, 0, 0,
-                    Win32WindowHost.SwpNoSize | Win32WindowHost.SwpNoMove | Win32WindowHost.SwpNoActivate
-                    | Win32WindowHost.SwpFrameChanged);
-
-                // UIPI silently no-ops all of the above when OBS runs elevated
-                // and Vyral does not, and the raw return values cannot be
-                // trusted (SetWindowLongPtrW hands back the previous value,
-                // which can legitimately be NULL/0) — so verify the observable
-                // effects instead: ownership set, chrome gone, window placed.
-                bool owned = Win32WindowHost.GetWindowLongPtrW(obsHwnd, Win32WindowHost.GwlHwndParent) == ownerHwnd;
-                nint styleNow = Win32WindowHost.GetWindowLongPtrW(obsHwnd, Win32WindowHost.GwlStyle);
-                failed = !owned
-                    || (styleNow & ObsWindowStyle.TopLevelChromeMask) != 0
-                    || !moved;
+            ObsHostStatus snapshot;
+            IntPtr embeddedHwnd = IntPtr.Zero;
+            lock (stateLock)
+            {
+                ThrowIfEmbedSupersededLocked(generation, cancellationToken);
 
                 if (failed)
                 {
-                    failDetail = $"Could not embed the OBS window (Win32 error {lastError}).";
-                    logger.LogWarning(
-                        "OBS host: embed attempt {Attempt}/{Max} failed — win32 error {Error}, owned={Owned}",
-                        attempt, maxAttempts, lastError, owned);
+                    // Best-effort: never leave a half-embedded OBS floating above
+                    // Vyral in Failed state.
+                    _ = Win32WindowHost.SetWindowLongPtrW(obsHwnd, Win32WindowHost.GwlHwndParent, IntPtr.Zero);
+                    this.ownerHwnd = IntPtr.Zero;
+                    state = ObsHostState.Failed;
+
+                    // Distinguish the actionable cause: an elevated OBS cannot be
+                    // owned by a non-elevated Vyral.
+                    if (Win32WindowHost.IsProcessElevated(processId) && !Win32WindowHost.IsProcessElevated(Environment.ProcessId))
+                    {
+                        failDetail = EmbedUipiFailureDetail;
+                        needsAdminRestart = true;
+                    }
+
+                    detail = failDetail;
                 }
+                else
+                {
+                    this.ownerHwnd = ownerHwnd;
+                    lastEmbedX = x;
+                    lastEmbedY = y;
+                    lastEmbedWidth = width;
+                    lastEmbedHeight = height;
+                    state = ObsHostState.Embedded;
+                    detail = null;
+                    needsAdminRestart = false;
+                    IsDetachedByUser = false;
+                }
+
+                embeddedHwnd = obsHwnd;
+                snapshot = SnapshotLocked();
             }
 
             if (failed)
             {
-                // Best-effort: never leave a half-embedded OBS floating above
-                // Vyral in Failed state.
-                _ = Win32WindowHost.SetWindowLongPtrW(obsHwnd, Win32WindowHost.GwlHwndParent, IntPtr.Zero);
-                this.ownerHwnd = IntPtr.Zero;
-                state = ObsHostState.Failed;
-
-                // Distinguish the actionable cause: an elevated OBS cannot be
-                // owned by a non-elevated Vyral.
-                if (Win32WindowHost.IsProcessElevated(processId) && !Win32WindowHost.IsProcessElevated(Environment.ProcessId))
-                {
-                    failDetail = EmbedUipiFailureDetail;
-                    needsAdminRestart = true;
-                }
-
-                detail = failDetail;
-            }
-            else
-            {
-                this.ownerHwnd = ownerHwnd;
-                lastEmbedX = x;
-                lastEmbedY = y;
-                lastEmbedWidth = width;
-                lastEmbedHeight = height;
-                state = ObsHostState.Embedded;
-                detail = null;
-                needsAdminRestart = false;
-                IsDetachedByUser = false;
+                logger.LogWarning(
+                    "OBS host: embedding (owner HWND 0x{OwnerHwnd:X}) failed: {Detail}", ownerHwnd.ToInt64(), failDetail);
+                StatusChanged?.Invoke(snapshot);
+                throw new InvalidOperationException(failDetail);
             }
 
-            snapshot = SnapshotLocked();
-        }
+            logger.LogInformation("OBS host: embedded — owned by HWND 0x{OwnerHwnd:X} at ({X},{Y}) {Width}x{Height}",
+                ownerHwnd.ToInt64(), x, y, width, height);
 
-        if (failed)
-        {
-            logger.LogWarning(
-                "OBS host: embedding (owner HWND 0x{OwnerHwnd:X}) failed: {Detail}", ownerHwnd.ToInt64(), failDetail);
+            // Full invalidate — harmless with untouched paint pipelines and cures
+            // a stale backing store from before a window recreation.
+            _ = Win32WindowHost.RedrawWindow(
+                embeddedHwnd, IntPtr.Zero, IntPtr.Zero,
+                Win32WindowHost.RdwInvalid | Win32WindowHost.RdwErase | Win32WindowHost.RdwFrame
+                | Win32WindowHost.RdwAllChildren | Win32WindowHost.RdwUpdateNow);
+            _ = Win32WindowHost.UpdateWindow(embeddedHwnd);
+
+            // Containment last word: if OBS refused the contained size, clip it.
+            EnsureContained(embeddedHwnd);
+
             StatusChanged?.Invoke(snapshot);
-            throw new InvalidOperationException(failDetail);
         }
+        finally
+        {
+            embedGate.Release();
+        }
+    }
 
-        logger.LogInformation("OBS host: embedded — owned by HWND 0x{OwnerHwnd:X} at ({X},{Y}) {Width}x{Height}",
-            ownerHwnd.ToInt64(), x, y, width, height);
-
-        // Full invalidate — harmless with untouched paint pipelines and cures
-        // a stale backing store from before a window recreation.
-        _ = Win32WindowHost.RedrawWindow(
-            obsHwnd, IntPtr.Zero, IntPtr.Zero,
-            Win32WindowHost.RdwInvalid | Win32WindowHost.RdwErase | Win32WindowHost.RdwFrame
-            | Win32WindowHost.RdwAllChildren | Win32WindowHost.RdwUpdateNow);
-        _ = Win32WindowHost.UpdateWindow(obsHwnd);
-
-        // Containment last word: if OBS refused the contained size, clip it.
-        EnsureContained(obsHwnd);
-
-        StatusChanged?.Invoke(snapshot);
+    /// <summary>Throws when a park/unembed/dispose superseded the in-flight embed. Caller must hold stateLock.</summary>
+    private void ThrowIfEmbedSupersededLocked(long generation, CancellationToken cancellationToken)
+    {
+        if (embedGeneration != generation)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
     }
 
     /// <summary>
@@ -677,7 +746,7 @@ public sealed class ObsWindowHostService : IDisposable
     /// navigation) on the desktop. A minimized top-level window keeps its
     /// taskbar button — even if Vyral crashes right here, OBS stays running
     /// and recoverable. The window keeps its chrome-stripped style;
-    /// <see cref="RestoreInto"/> re-owns on re-embed. The process and the
+    /// <see cref="RestoreIntoAsync"/> re-owns on re-embed. The process and the
     /// window stay alive.
     /// </summary>
     public void Park()
@@ -700,6 +769,7 @@ public sealed class ObsWindowHostService : IDisposable
             ownerHwnd = IntPtr.Zero;
             state = ObsHostState.Parked;
             detail = null;
+            embedGeneration++;
             snapshot = SnapshotLocked();
         }
 
@@ -711,7 +781,9 @@ public sealed class ObsWindowHostService : IDisposable
     /// Park's minimize, then re-embed (re-own, re-strip the chrome, position
     /// over the given screen-pixel rect).
     /// </summary>
-    public void RestoreInto(IntPtr ownerHwnd, int x, int y, int width, int height)
+    public async Task RestoreIntoAsync(
+        IntPtr ownerHwnd, int x, int y, int width, int height,
+        CancellationToken cancellationToken = default)
     {
         IntPtr hwnd;
         lock (stateLock)
@@ -727,9 +799,9 @@ public sealed class ObsWindowHostService : IDisposable
         }
 
         // Undo the minimize first — a minimized window would not paint at the
-        // embed rect. EmbedInto then re-owns, re-strips and positions.
+        // embed rect. EmbedIntoAsync then re-owns, re-strips and positions.
         _ = Win32WindowHost.ShowWindow(hwnd, Win32WindowHost.SwRestore);
-        EmbedInto(ownerHwnd, x, y, width, height);
+        await EmbedIntoAsync(ownerHwnd, x, y, width, height, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -773,6 +845,7 @@ public sealed class ObsWindowHostService : IDisposable
             exitMinimized = true;
             state = ObsHostState.Parked;
             detail = "detached — OBS still running";
+            embedGeneration++;
             snapshot = SnapshotLocked();
         }
 
@@ -845,6 +918,7 @@ public sealed class ObsWindowHostService : IDisposable
             IsDetachedByUser = true;
             state = ObsHostState.ReadyToEmbed;
             detail = "detached — running in its own window";
+            embedGeneration++;
             snapshot = SnapshotLocked();
         }
 
@@ -867,6 +941,7 @@ public sealed class ObsWindowHostService : IDisposable
             }
 
             disposed = true;
+            embedGeneration++;
         }
 
         exitPollCts?.Cancel();
@@ -1081,7 +1156,7 @@ public sealed class ObsWindowHostService : IDisposable
     /// MoveWindow it back to the last known rect (idempotent with the
     /// control's layout-driven re-sync). Runs on the poll thread.
     /// </summary>
-    private void CheckEmbedHealth()
+    private async Task CheckEmbedHealthAsync(CancellationToken cancellationToken)
     {
         IntPtr hwnd;
         IntPtr owner;
@@ -1178,7 +1253,16 @@ public sealed class ObsWindowHostService : IDisposable
 
         try
         {
-            EmbedInto(owner, x, y, width, height);
+            await EmbedIntoAsync(owner, x, y, width, height, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Superseded by a park/unembed while awaiting the retry — the
+            // next tick re-reads state (no longer Embedded) and stands down.
+        }
+        catch (OperationCanceledException)
+        {
+            throw; // poll shutdown/dispose — PollProcessExit ends the loop
         }
         catch (Exception ex)
         {
@@ -1455,7 +1539,7 @@ public sealed class ObsWindowHostService : IDisposable
                         }
                     }
 
-                    CheckEmbedHealth();
+                    await CheckEmbedHealthAsync(cts.Token).ConfigureAwait(false);
                     continue;
                 }
 
