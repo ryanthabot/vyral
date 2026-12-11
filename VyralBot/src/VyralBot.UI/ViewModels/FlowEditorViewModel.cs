@@ -6097,7 +6097,8 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
 
     /// <summary>
     /// Loads a marketplace-shared command (parsed snapshot) as a fresh working
-    /// copy. Same path as file import — review, then SAVE to persist.
+    /// copy. Same path as file import — review, then SAVE to persist. Imports
+    /// always arrive disabled, whatever the document's enabled flag says.
     /// </summary>
     public void ImportSharedSnapshot(FlowEditorSnapshotDto snapshot, string sourceLabel)
     {
@@ -6230,7 +6231,14 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 _componentSubNodes.Clear();
 
                 FlowName = dto.Name ?? string.Empty;
-                FlowEnabled = dto.Enabled;
+                // Imports are untrusted: never honor the document's enabled
+                // flag. The flow arrives disabled and stays that way until the
+                // streamer reviews it and enables it deliberately — SAVE
+                // persists Enabled = FlowEnabled, so copying dto.Enabled here
+                // would arm chat/timer/reward triggers on save. (Opening an
+                // already-saved workflow and undo restore keep their stored
+                // flag; only this import choke point forces disabled.)
+                FlowEnabled = false;
                 TriggerDescription = dto.Description ?? string.Empty;
                 LoadTriggerIntoForm(dto.Trigger ?? new FlowTriggerDto { Type = WorkflowTriggerTypes.Manual });
                 LoadOptionsIntoForm(dto.Options?.Select(o => new WorkflowOption { Type = o.Type, Value = o.Value }));
@@ -6256,7 +6264,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             FitCanvasAfterLayout();
             UpdateTriggerCard();
             RefreshParameterCards();
-            StatusText = $"Imported {sourceLabel} — review and SAVE to persist it.";
+            StatusText = $"Imported {sourceLabel} disabled — review it, enable it deliberately only if you trust it, then SAVE to persist it.";
             return true;
         }
         catch (Exception ex)

@@ -19,8 +19,8 @@ Three surfaces, one import pipeline:
 1. Open **Chat Features → Commands** and click **MARKETPLACE** in the page header. The listing loads over the page as an overlay.
 2. Entries are grouped into the fixed sections — **Tickets, Support, Giveaways, Games, Economy, Other** — each row showing the command's name, description, author, sharecode, and 👍/👎 vote counts. The **search** box filters name/description/author/code live.
 3. Click **IMPORT** on a row. The overlay closes and the flow opens **in the visual editor as a working copy** — nothing has been saved yet.
-4. **Review it on the canvas**: the trigger (type, command name, platform filter, mod tier), Options (cooldown, permission, channel restrictions), typed parameters, and every node with its config are all there, editable like a flow you built yourself. Check the Send Message blocks for what it will actually say.
-5. Press **SAVE**. The flow persists and the command answers from that moment. Closing without saving discards the import entirely.
+4. **Review it on the canvas**: the trigger (type, command name, platform filter, mod tier), Options (cooldown, permission, channel restrictions), typed parameters, and every node with its config are all there, editable like a flow you built yourself. Check the Send Message blocks for what it will actually say. Imports always arrive **disabled**, even if the shared document was enabled — turn the flow's Enabled toggle on deliberately only once you trust it.
+5. Press **SAVE**. The flow persists in whatever Enabled state you left it (disabled unless you turned it on); an enabled flow answers from that moment. Closing without saving discards the import entirely.
 
 If the listing fails to load (offline, or GitHub rate-limiting an anonymous client), the overlay keeps showing the cached commands with a retry hint instead of an error wall — **REFRESH** re-reads the store.
 
@@ -63,7 +63,7 @@ A share contains the **whole editor snapshot** — trigger, options, typed param
   - **Node-type whitelist** — only palette blocks (`BlockCatalog`) plus the legacy canvas types (`switch`, `loop_after`, `loop_body`, `comparison_case`, `comparison_else`, `menu_start`, `button_start`) survive; unknown types are dropped *and* their dangling routing references (next/true/false/error/cases, entry/error pins) are cleared, so a dropped node can never leave a wire pointing at nothing.
   - **Ceilings** — at most 500 nodes (reject above), 100 options, 100 parameters, 64 config keys per node, 100k chars per config value (clamped), node ids ≤ 256 chars, duplicate ids dropped.
   - **Bombs** — offline-code input capped at 4 MB with bounded decompression (gzip bombs fail, not expand); share documents with `SchemaVersion` above the current one or a >4 MB payload are refused.
-- **Import semantics** ([FlowEditorViewModel.cs](../../src/VyralBot.UI/ViewModels/FlowEditorViewModel.cs), `ImportSharedSnapshot` :5956): the snapshot becomes the working copy — a previously open draft is replaced, `_sourceCommandId` is nulled (an import is never a command adoption), and nothing touches the database until SAVE.
+- **Import semantics** ([FlowEditorViewModel.cs](../../src/VyralBot.UI/ViewModels/FlowEditorViewModel.cs), `ImportSharedSnapshot`): the snapshot becomes the working copy — a previously open draft is replaced, `_sourceCommandId` is nulled (an import is never a command adoption), and nothing touches the database until SAVE. The working copy always starts **disabled** (`TryImportSnapshot` forces `FlowEnabled = false`, ignoring the document's flag), so SAVE can never arm an unreviewed import; opening your own saved workflow and undo restore keep their stored flag.
 - **Hosting** ([CommandsView.xaml.cs](../../src/VyralBot.UI/Views/CommandsView.xaml.cs)): the MARKETPLACE header button lazily resolves the singleton `MarketplaceViewModel`, hosts `MarketplaceView` in the page overlay, and refreshes on open; `ImportRequested` hands the parsed snapshot to the page's flow-editor overlay directly.
 - **Error wording** comes from `MarketplaceService.DescribeImportError` (offline / timeout / generic) — raw exception text never reaches the UI; details go to the log.
 
@@ -90,7 +90,7 @@ Imported/saved commands are ordinary `Workflows` rows — no marketplace-specifi
 
 ## Status & Known Issues
 
-- **Import review is the safety model** — nothing from the store (or a pasted code, or a file) is persisted until you review it in the editor and press SAVE; the sanitizer additionally guarantees an import cannot inject a node type this build cannot render or execute.
+- **Import review is the safety model** — nothing from the store (or a pasted code, or a file) is persisted until you review it in the editor and press SAVE, imports arrive disabled until you enable them deliberately, and the sanitizer additionally guarantees an import cannot inject a node type this build cannot render or execute.
 - **Sharing and voting need the BotGhost relay** — GitHub is read-only for the app by design; without the webhook settings, browse/import still work, share/vote explain what is missing.
 - **Anonymous GitHub reads can be rate-limited** — the overlay degrades to the 10-minute cache with a retry hint rather than failing (HTTP 403/429 detected explicitly).
 - **The API key sits in a plain Configs value** — masked in the UI, never logged, but not DPAPI-wrapped (unlike bot tokens). See [Settings → Security](../settings/overview.md#security-category).

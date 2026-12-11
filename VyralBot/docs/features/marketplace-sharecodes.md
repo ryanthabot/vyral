@@ -13,9 +13,12 @@ write token, so the app never stores repository credentials.
   category, search, thumbs up/down, IMPORT per row) or IMPORT CODE (paste
   sharecode / offline code / URL, or pick a `.flow.json` file).
 - **Import semantics:** an import loads the flow into the editor as a fresh
-  working copy — nothing is persisted until the user presses SAVE. "Uninstall"
-  is therefore just deleting the resulting workflow on the Commands page;
-  there is no separate installed-state tracking.
+  working copy — nothing is persisted until the user presses SAVE. Imports
+  always arrive **disabled**, whatever the document's `enabled` flag says
+  (`TryImportSnapshot` forces `FlowEnabled = false`); the streamer enables the
+  flow deliberately after reviewing it. "Uninstall" is therefore just
+  deleting the resulting workflow on the Commands page; there is no separate
+  installed-state tracking.
 
 ## Key files
 
@@ -26,7 +29,7 @@ write token, so the app never stores repository credentials.
 | Listing VM | `src/VyralBot.UI/ViewModels/MarketplaceViewModel.cs` |
 | Listing view (overlay in CommandsView) | `src/VyralBot.UI/Views/MarketplaceView.xaml(.cs)` |
 | Export chooser / paste box / share form | `Views/ExportCodeDialog`, `Views/ImportCodeDialog`, `Views/ShareCommandDialog` |
-| Tests | `tests/VyralBot.UI.Tests/MarketplaceServiceTests.cs` |
+| Tests | `tests/VyralBot.UI.Tests/MarketplaceServiceTests.cs`, `FlowImportDisabledTests.cs` |
 
 ## What a share contains
 
@@ -56,6 +59,11 @@ All import surfaces (offline code, online sharecode, file) funnel through
   (gzip bombs fail instead of expanding into memory).
 - **Share documents:** `SchemaVersion` > current (1) or a > 4 MB flow payload
   is refused.
+- **Enabled flag:** an imported document's `enabled=true` is never honored —
+  `FlowEditorViewModel.TryImportSnapshot` (the choke point every import
+  surface funnels through) forces the working copy disabled, and the status
+  line says so. Opening an already-saved workflow and undo restore are not
+  imports and keep their stored flag (`FlowImportDisabledTests`).
 - **Errors:** UI messages come from `MarketplaceService.DescribeImportError`
   (offline / timeout / generic) — raw exception text is never surfaced;
   details go to the log only.
