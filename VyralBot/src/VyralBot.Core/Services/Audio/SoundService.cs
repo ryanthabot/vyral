@@ -169,7 +169,10 @@ public class SoundService : ISoundService
         }
 
         fileName ??= Path.GetFileName(sourceFilePath);
-        var destPath = Path.Combine(_soundsDirectory, fileName);
+        var destPath = ResolveSoundPath(fileName)
+            ?? throw new ArgumentException(
+                $"Invalid sound file name: '{fileName}'. Sound names must be plain file names inside the sounds library.",
+                nameof(fileName));
 
         // If file exists, append number to avoid overwrite
         if (File.Exists(destPath))
@@ -181,7 +184,8 @@ public class SoundService : ISoundService
             do
             {
                 fileName = $"{nameWithoutExt}_{counter}{extension}";
-                destPath = Path.Combine(_soundsDirectory, fileName);
+                // Deduped name is built from the validated plain name above, so it always resolves.
+                destPath = ResolveSoundPath(fileName)!;
                 counter++;
             } while (File.Exists(destPath));
         }
@@ -196,7 +200,12 @@ public class SoundService : ISoundService
     {
         try
         {
-            var filePath = Path.Combine(_soundsDirectory, fileName);
+            var filePath = ResolveSoundPath(fileName);
+            if (filePath is null)
+            {
+                _logger.LogWarning("Rejected invalid sound file name for deletion: {FileName}", fileName);
+                return Task.FromResult(false);
+            }
 
             if (!File.Exists(filePath))
             {
@@ -270,7 +279,12 @@ public class SoundService : ISoundService
     {
         try
         {
-            var filePath = Path.Combine(_soundsDirectory, soundFile);
+            var filePath = ResolveSoundPath(soundFile);
+            if (filePath is null)
+            {
+                _logger.LogWarning("Rejected invalid sound file name: {SoundFile}", soundFile);
+                return;
+            }
 
             if (!File.Exists(filePath))
             {
@@ -322,8 +336,8 @@ public class SoundService : ISoundService
 
     public bool SoundFileExists(string fileName)
     {
-        var filePath = Path.Combine(_soundsDirectory, fileName);
-        return File.Exists(filePath);
+        var filePath = ResolveSoundPath(fileName);
+        return filePath != null && File.Exists(filePath);
     }
 
     public string GetSoundsDirectory()
@@ -359,6 +373,61 @@ public class SoundService : ISoundService
     }
 
     // Helper methods
+
+    /// <summary>
+    /// Resolves a caller-supplied sound name to a full path strictly inside
+    /// <see cref="_soundsDirectory"/>, or null when the name is not a plain
+    /// file name. Sound names can arrive from untrusted content (e.g. the
+    /// variable-substituted SoundName of a play_sound block in an imported
+    /// sharecode/marketplace workflow), so empty or rooted names, names
+    /// containing directory separators or a volume separator, and "." / ".."
+    /// are rejected outright; the final full-path containment check under the
+    /// sounds directory is defense-in-depth. Callers keep their existing
+    /// failure mode for a null result (throw / false / log-and-return).
+    /// </summary>
+    private string? ResolveSoundPath(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return null;
+        }
+
+        if (Path.IsPathRooted(fileName))
+        {
+            return null;
+        }
+
+        // Plain file names only: no separators of either kind (on any OS),
+        // no ':' (drive-relative names like "C:file.wav"), no traversal segments.
+        if (fileName.IndexOfAny(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, ':' }) >= 0
+            || fileName is "." or "..")
+        {
+            return null;
+        }
+
+        try
+        {
+            var fullDirectory = Path.GetFullPath(_soundsDirectory);
+            var fullPath = Path.GetFullPath(Path.Combine(fullDirectory, fileName));
+
+            var directoryWithSeparator = fullDirectory.EndsWith(Path.DirectorySeparatorChar)
+                ? fullDirectory
+                : fullDirectory + Path.DirectorySeparatorChar;
+            var comparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            return fullPath.StartsWith(directoryWithSeparator, comparison)
+                ? fullPath
+                : null;
+        }
+        catch (Exception)
+        {
+            // Unparseable name (invalid characters, over-long path, ...):
+            // treat as invalid rather than letting it reach the file system.
+            return null;
+        }
+    }
 
     private bool IsSupportedAudioFile(string filePath)
     {

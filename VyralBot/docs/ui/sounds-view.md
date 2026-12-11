@@ -38,6 +38,13 @@ Sound-file assignment uses the selected library item (Assign/Clear/Test).
 
 - Files live in the profile sounds dir (`ISoundService.GetSoundsDirectory()`);
   supported: .wav, .mp3, .ogg, .m4a.
+- Sound names are plain file names only: `SoundService.ResolveSoundPath`
+  (used by upload/delete/play/exists) rejects empty or rooted names, any
+  directory separator or traversal (`../`, `sub\x.wav`), and verifies the
+  resolved full path stays inside the sounds dir — so a `play_sound` block
+  in imported workflow content cannot name files outside the library.
+  Each API keeps its usual failure mode (upload throws, delete/exists
+  return false, play logs and returns).
 - Per-row play button previews at master volume (`PlayFileCommand`).
 - Per-row **Hotkey** column (KI-55): "Set Hotkey" starts click-to-capture; the
   next modifier+key press registers the combo immediately via
