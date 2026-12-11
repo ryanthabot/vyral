@@ -1625,6 +1625,35 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
         }
     }
 
+    /// <summary>
+    /// Persists a chat event to the message store without blocking the IRC
+    /// read thread, swallowing and logging failures. The store write is real
+    /// SQLite I/O (unlike the non-blocking publish enqueue), so it runs on the
+    /// thread pool like Kick's SafeStoreAsync; a discarded task here would
+    /// fault unobserved and lose chat history silently (#44).
+    /// </summary>
+    private void SafeStoreAsync(TwitchChatMessageEvent chatEvent)
+    {
+        if (_chatMessageStore == null)
+        {
+            return;
+        }
+
+        var store = _chatMessageStore;
+        var channel = _channel ?? "Unknown";
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await store.AddAsync("Twitch", channel, chatEvent).ConfigureAwait(false);
+            }
+            catch (Exception storeEx)
+            {
+                _logger.LogError(storeEx, "Failed to store Twitch chat message from {Username} in the message store", chatEvent.Username);
+            }
+        });
+    }
+
     private void OnMessageReceived(object? sender, TwitchMessageEventArgs e)
     {
         _logger.LogInformation("Received Twitch message from {Username}: {Message}",
@@ -1680,13 +1709,13 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
             if (_platform?.TwitchChatEnabled ?? true)
             {
                 _logger.LogDebug("💾 Storing Twitch message in database for channel: {Channel}", _channel ?? "Unknown");
-                _chatMessageStore?.AddAsync("Twitch", _channel ?? "Unknown", chatEvent);
+                SafeStoreAsync(chatEvent);
             }
             else
             {
                 // Still store even when disabled - user may want to load history later
                 _logger.LogDebug("💾 Storing Twitch message (TwitchChatEnabled=false): {Username}", e.Username);
-                _chatMessageStore?.AddAsync("Twitch", _channel ?? "Unknown", chatEvent);
+                SafeStoreAsync(chatEvent);
             }
 
             _logger.LogInformation("✅ Twitch chat message processed: {Username}: {Message}", e.Username, e.Message);
