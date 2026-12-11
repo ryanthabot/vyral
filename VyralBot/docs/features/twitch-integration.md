@@ -87,6 +87,7 @@ Custom Twitch integration using LightweightTwitchIrc (custom WebSocket IRC clien
   - `OnChannelPointsCustomRewardRedemptionAdd` → `TwitchChannelPointsRedeemEvent` (dedicated redeem event only — never published as `ChatMessageReceivedEvent`; ChatViewModel handles alerts/auto-replies/stats under `Twitch`/`RewardRedeemed`)
 - **Reconnection:** `OnWebsocketDisconnected` → `ReconnectAsync()` after 2-second delay
 - **Fault containment (#44):** TwitchLib events are void delegates, so subscriptions are plain (non-async) lambdas routing every handler through the private `SafeHandleAsync` wrapper, which logs and swallows faults. An `async` lambda here would be async-void — a fault after an await (e.g. in `PublishAsync`) would escape to the SynchronizationContext unlogged.
+- **Counter increments (#55):** the `twitch-followercount` / `twitch-subscribercount` read-modify-write in `OnChannelFollow` / `OnChannelSubscribe` runs through `IncrementCounterAsync`, serialised on a single `SemaphoreSlim` gate held across the Get/Update awaits — handlers run concurrently as fire-and-forget, so without it simultaneous events read the same count and lose increments. Publishing stays outside the gate (each event still published exactly once); counter faults are caught/logged inside the helper as before.
 
 ### TwitchOAuthService
 - **File:** `src/VyralBot.Integrations/Twitch/TwitchOAuthService.cs`
