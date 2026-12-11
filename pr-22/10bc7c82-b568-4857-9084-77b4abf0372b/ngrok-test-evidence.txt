@@ -1,0 +1,10 @@
+=== BEFORE FIX: dotnet test --filter NgrokServiceTests (2 failed) ===
+[xUnit.net 00:00:21.23]       flooding tunnel child never got past its own output: stdout/stderr are not drained, so the child blocks on a full pipe buffer and the tunnel stalls mid-stream
+flooding tunnel child never got past its own output: stdout/stderr are not drained, so the child blocks on a full pipe buffer and the tunnel stalls mid-stream
+[xUnit.net 00:00:41.67]       the ngrok version probe must go through IProcessManager (zero-orphans rule); manager saw starts: [http 7456 --region us]
+the ngrok version probe must go through IProcessManager (zero-orphans rule); manager saw starts: [http 7456 --region us]
+
+=== AFTER FIX: dotnet test (VyralBot/src, full suite) ===
+Passed!  - Failed:     0, Passed:  1663, Skipped:     3, Total:  1666, Duration: 4 m 16 s - VyralBot.UI.Tests.dll (net10.0)
+Passed VyralBot.UI.Tests.NgrokServiceTests.TunnelOutput_IsDrained_SoFloodingChildDoesNotBlockOnFullPipe [25 s]
+Passed VyralBot.UI.Tests.NgrokServiceTests.VersionProbe_GoesThroughProcessManager_AndHungProbeIsKilled [5 s]
