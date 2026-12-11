@@ -142,7 +142,15 @@ public sealed class StreamEffectSubscriber
             switch ((evt.EffectType ?? string.Empty).Trim())
             {
                 case "LightFlash":
-                    result = await _lights.FlashAsync(color, times ?? snapshot.FlashTimes, snapshot.FlashIntervalMs).ConfigureAwait(false);
+                    // Colour falls back exactly like times: payload value when
+                    // present, otherwise the configured flash default (and the
+                    // built-in default if that somehow came back blank).
+                    var flashColor = string.IsNullOrWhiteSpace(color)
+                        ? (string.IsNullOrWhiteSpace(snapshot.FlashColor)
+                            ? StreamEffectsConfigService.DefaultFlashColor
+                            : snapshot.FlashColor)
+                        : color;
+                    result = await _lights.FlashAsync(flashColor, times ?? snapshot.FlashTimes, snapshot.FlashIntervalMs).ConfigureAwait(false);
                     break;
 
                 case "LightScene":

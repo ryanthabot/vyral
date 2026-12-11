@@ -71,3 +71,9 @@ LIFX cloud style).
 `tests/VyralBot.UI.Tests/LightsClientTests.cs` — Hue parse/flash/restore
 request shapes, color conversion, unconfigured + invalid-color messages,
 webhook payload + Bearer header, manager "None" routing.
+`tests/VyralBot.UI.Tests/StreamEffectSubscriberTests.cs` — the subscriber's
+payload-to-call contract: a `LightFlash` payload colour/times win when present,
+missing/blank (or invalid-JSON) fields fall back to the snapshot flash
+defaults (`FlashColor` / `FlashTimes` / `FlashIntervalMs`), `LightScene`
+defaults to on with case-insensitive "off", and an empty `StreamDeckAction`
+is skipped.
