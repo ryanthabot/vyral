@@ -1825,19 +1825,12 @@ public class DiscordService : IDiscordService, IDisposable
                 MessageId = messageId
             };
 
-            // Publish inline, in arrival order (typed before generic): PublishAsync
-            // is a non-blocking channel write (DropOldest) that completes
-            // synchronously in the normal path, so this never blocks the gateway
-            // thread on handler execution — wrapping it in Task.Run only lost
-            // the enqueue order (#33).
-            try
-            {
-                await _eventBus.PublishAsync(discordEvent).ConfigureAwait(false);
-            }
-            catch (Exception publishEx)
-            {
-                _logger.LogError(publishEx, "❌ Failed to publish DiscordChatMessageEvent for {Username}", username);
-            }
+            // Publish inline, in arrival order (typed before generic): the
+            // helper awaits a non-blocking channel write (DropOldest) that
+            // completes synchronously in the normal path, so this never
+            // blocks the gateway thread on handler execution — wrapping it
+            // in Task.Run only lost the enqueue order (#33).
+            await SafePublishAsync(discordEvent, nameof(DiscordChatMessageEvent)).ConfigureAwait(false);
 
             // Platform-agnostic event for unified pipelines (commands, currency, ...)
             var genericEvent = new ChatMessageReceivedEvent
@@ -1856,14 +1849,7 @@ public class DiscordService : IDiscordService, IDisposable
                 MessageId = messageId
             };
 
-            try
-            {
-                await _eventBus.PublishAsync(genericEvent).ConfigureAwait(false);
-            }
-            catch (Exception publishEx)
-            {
-                _logger.LogError(publishEx, "❌ Failed to publish ChatMessageReceivedEvent for Discord user {Username}", username);
-            }
+            await SafePublishAsync(genericEvent, nameof(ChatMessageReceivedEvent)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1923,14 +1909,7 @@ public class DiscordService : IDiscordService, IDisposable
             // Publish inline (see OnMessageReceivedAsync): the channel write is
             // non-blocking, so arrival order is preserved without stalling the
             // gateway thread on handlers (#33).
-            try
-            {
-                await _eventBus.PublishAsync(joinedEvent).ConfigureAwait(false);
-            }
-            catch (Exception publishEx)
-            {
-                _logger.LogError(publishEx, "❌ Failed to publish DiscordMemberJoinedEvent for {Username}", joinedEvent.Username);
-            }
+            await SafePublishAsync(joinedEvent, nameof(DiscordMemberJoinedEvent)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1992,14 +1971,7 @@ public class DiscordService : IDiscordService, IDisposable
             _logger.LogInformation("🚀 {DisplayName} boosted {Guild}",
                 boostEvent.DisplayName ?? boostEvent.Username, boostEvent.GuildName);
 
-            try
-            {
-                await _eventBus.PublishAsync(boostEvent).ConfigureAwait(false);
-            }
-            catch (Exception publishEx)
-            {
-                _logger.LogError(publishEx, "❌ Failed to publish DiscordBoostEvent for {Username}", boostEvent.Username);
-            }
+            await SafePublishAsync(boostEvent, nameof(DiscordBoostEvent)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -2113,18 +2085,27 @@ public class DiscordService : IDiscordService, IDisposable
         // Invoked directly (no Task.Run): PublishAsync is a non-blocking channel
         // write that completes synchronously in the normal path, so the enqueue
         // happens here, in order, before the helper's first await (#33).
-        _ = PublishConnectionChangedAsync(connectionEvent);
+        _ = SafePublishAsync(connectionEvent, nameof(PlatformConnectionChangedEvent));
     }
 
-    private async Task PublishConnectionChangedAsync(PlatformConnectionChangedEvent connectionEvent)
+    /// <summary>
+    /// Publishes an event to the EventBus, swallowing and logging failures so
+    /// a publish can never break the gateway handlers (the same shape as
+    /// Kick's helper). The async gateway handlers await this helper,
+    /// preserving typed-before-generic arrival order (#33); the sync
+    /// connection-changed path above invokes it directly, so its channel
+    /// write still enqueues synchronously on the caller thread before the
+    /// first await that could suspend (#33).
+    /// </summary>
+    private async Task SafePublishAsync<TEvent>(TEvent evt, string eventName) where TEvent : IEvent
     {
         try
         {
-            await _eventBus.PublishAsync(connectionEvent).ConfigureAwait(false);
+            await _eventBus.PublishAsync(evt).ConfigureAwait(false);
         }
         catch (Exception publishEx)
         {
-            _logger.LogError(publishEx, "❌ Failed to publish PlatformConnectionChangedEvent for Discord");
+            _logger.LogError(publishEx, "❌ Failed to publish {Event} to EventBus", eventName);
         }
     }
 
