@@ -182,17 +182,17 @@ public class Wave2TestDataService : IDataService
     public Task<int> DeleteEventStatisticsAsync() => throw new NotImplementedException(NotImplemented);
     public Task<CurrencySetting?> GetCurrencySettingsAsync() => throw new NotImplementedException(NotImplemented);
     public Task SaveCurrencySettingsAsync(CurrencySetting settings) => throw new NotImplementedException(NotImplemented);
-    public Task<UserCurrency?> GetUserCurrencyAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
+    public virtual Task<UserCurrency?> GetUserCurrencyAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserCurrency>> GetUserCurrenciesAsync(string username) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserCurrency>> GetCurrencyLeaderboardAsync(int limit = 10, string? platform = null) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserCurrency>> GetCurrencyUsersPagedAsync(int limit, int offset, string? platform = null) => throw new NotImplementedException(NotImplemented);
-    public Task SaveUserCurrencyAsync(UserCurrency currency) => throw new NotImplementedException(NotImplemented);
+    public virtual Task SaveUserCurrencyAsync(UserCurrency currency) => throw new NotImplementedException(NotImplemented);
     // ----- Currency audit trail (real behavior) -----
 
     /// <summary>Rows in insertion order; GetCurrencyTransactionsAsync returns them reversed (newest first, like the Dapper layer).</summary>
     public List<CurrencyTransaction> Transactions { get; } = new();
 
-    public Task SaveCurrencyTransactionAsync(CurrencyTransaction transaction)
+    public virtual Task SaveCurrencyTransactionAsync(CurrencyTransaction transaction)
     {
         Transactions.Add(transaction);
         return Task.CompletedTask;
@@ -238,8 +238,8 @@ public class Wave2TestDataService : IDataService
     public Task SaveCurrencyRedemptionAsync(CurrencyRedemption redemption) => throw new NotImplementedException(NotImplemented);
     public Task DeleteCurrencyRedemptionAsync(string id) => throw new NotImplementedException(NotImplemented);
     public Task<LinkedAccount?> GetLinkedAccountAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
-    public Task<IEnumerable<LinkedAccount>> GetLinkedAccountsByViewerIdAsync(string viewerId) => throw new NotImplementedException(NotImplemented);
-    public Task<string?> GetViewerIdAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
+    public virtual Task<IEnumerable<LinkedAccount>> GetLinkedAccountsByViewerIdAsync(string viewerId) => throw new NotImplementedException(NotImplemented);
+    public virtual Task<string?> GetViewerIdAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
     public Task SaveLinkedAccountAsync(LinkedAccount account) => throw new NotImplementedException(NotImplemented);
     public Task DeleteLinkedAccountAsync(string id) => throw new NotImplementedException(NotImplemented);
     public Task<LinkCode?> GetLinkCodeAsync(string code) => throw new NotImplementedException(NotImplemented);

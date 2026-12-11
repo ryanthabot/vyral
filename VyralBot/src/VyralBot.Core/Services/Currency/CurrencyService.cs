@@ -468,7 +468,7 @@ public class CurrencyService : ICurrencyService
                 BalanceAfter = userCurrency.Balance,
                 Timestamp = DateTime.UtcNow
             };
-            await _dataService.SaveCurrencyTransactionAsync(transaction);
+            await RecordCurrencyTransactionAsync(transaction);
 
             // W2T5: append the per-platform ledger delta under the canonical
             // (pool-owner) viewer identity, tagged with the ORIGINAL earn
@@ -560,7 +560,7 @@ public class CurrencyService : ICurrencyService
                 BalanceAfter = userCurrency.Balance,
                 Timestamp = DateTime.UtcNow
             };
-            await _dataService.SaveCurrencyTransactionAsync(transaction);
+            await RecordCurrencyTransactionAsync(transaction);
 
             // W2T5: append the per-platform ledger delta under the canonical
             // (pool-owner) viewer identity, tagged with the ORIGINAL spend
@@ -578,6 +578,30 @@ public class CurrencyService : ICurrencyService
         {
             _logger.LogError(ex, "Failed to remove currency from {Username} ({Platform})", username, platform);
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Appends the CurrencyTransaction audit row for a balance change that has
+    /// ALREADY been saved. Never throws: the saved balance is the authoritative
+    /// record, so an audit-log failure is logged and swallowed — if it
+    /// propagated to the outer catch, the caller would be told the add/remove
+    /// failed even though the balance moved (and TransferCurrencyAsync would
+    /// then roll back a persisted credit, minting points, or abort after a
+    /// persisted debit, destroying them). Mirrors
+    /// <see cref="RecordPlatformLedgerDeltaAsync"/>.
+    /// </summary>
+    private async Task RecordCurrencyTransactionAsync(CurrencyTransaction transaction)
+    {
+        try
+        {
+            await _dataService.SaveCurrencyTransactionAsync(transaction);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Currency transaction log failed for {Username} ({Platform}) amount {Amount} ({TransactionType}: {Reason}) — the balance was already saved",
+                transaction.Username, transaction.Platform, transaction.Amount, transaction.TransactionType, transaction.Reason);
         }
     }
 
