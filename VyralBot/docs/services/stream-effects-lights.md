@@ -9,7 +9,7 @@ LIFX cloud style).
 
 ## Source Files
 - `src/VyralBot.Integrations/Lights/ILightsClient.cs` — provider contract; every method returns a user-facing result string and never throws
-- `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power)
+- `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power; HTTP-200 error arrays parsed as failures)
 - `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token
 - `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the flash debounce lock (one flash loop at a time — concurrent triggers are dropped, not queued)
 - `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`
@@ -38,7 +38,13 @@ LIFX cloud style).
    - Settings → Stream FX → Test Flash
 4. **Error handling**: provider offline → friendly `⚠️/❌` result string (never
    an exception); HTTP timeout is 5s so a dead bridge fails fast; a failed or
-   cancelled flash still attempts to restore the pre-flash light state.
+   cancelled flash still attempts to restore the pre-flash light state. The Hue
+   bridge reports a wrong app key or a rejected state as HTTP 200 with an error
+   array (`[{"error":{"type":…,"description":"…"}}]`) — every Hue GET/PUT
+   response body is checked for error entries and fails with the bridge's
+   description instead of claiming success, while `[{"success":{…}}]` and `[]`
+   PUT responses still count as success. One failed restore does not block the
+   remaining lights' restores and is reported as `(N restore(s) failed)`.
 
 ## Not implemented (honest gaps)
 - **No stream-event hooks**: follow/sub/raid events do NOT trigger light FX.
@@ -70,4 +76,9 @@ LIFX cloud style).
 ## Tests
 `tests/VyralBot.UI.Tests/LightsClientTests.cs` — Hue parse/flash/restore
 request shapes, color conversion, unconfigured + invalid-color messages,
-webhook payload + Bearer header, manager "None" routing.
+webhook payload + Bearer header, manager "None" routing. Also pins the
+error-in-200 behaviour with fault-injecting handlers: bridge error arrays on
+PUT/GET/state/discovery fail flash/power/listing with the bridge description
+(never a false "Flashed"/"Lights on."), success arrays still pass, a mid-flash
+failure still attempts exactly one restore per light, and one failed restore
+is reported without blocking the rest.

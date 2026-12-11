@@ -147,6 +147,7 @@ public sealed class HueLightsClient(
 
         var lights = new List<LightInfo>();
         using var doc = JsonDocument.Parse(json);
+        ThrowIfHueError(doc.RootElement);
         if (doc.RootElement.ValueKind != JsonValueKind.Object) return lights;
         foreach (var entry in doc.RootElement.EnumerateObject())
         {
@@ -172,7 +173,9 @@ public sealed class HueLightsClient(
         response.EnsureSuccessStatusCode();
         var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(json);
-        return doc.RootElement.TryGetProperty("state", out var state) ? state.Clone() : default;
+        ThrowIfHueError(doc.RootElement);
+        return doc.RootElement.ValueKind == JsonValueKind.Object
+            && doc.RootElement.TryGetProperty("state", out var state) ? state.Clone() : default;
     }
 
     private async Task PutStateAsync(string bridgeIp, string appKey, string id, string body, CancellationToken ct)
@@ -181,6 +184,56 @@ public sealed class HueLightsClient(
         using var response = await _http.PutAsync($"http://{bridgeIp}/api/{appKey}/lights/{id}/state", content, ct)
             .ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
+        // The bridge answers HTTP 200 with an error array (for example
+        // [{"error":{"type":1,"description":"unauthorized user"}}]) when the
+        // app key is wrong or the state is rejected — a 2xx PUT is only a
+        // success when the body carries no error entries. Throwing here is
+        // what makes FlashAsync report failure and still run its restores.
+        var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(json)) return;
+        using var doc = JsonDocument.Parse(json);
+        ThrowIfHueError(doc.RootElement);
+    }
+
+    /// <summary>
+    /// The Hue bridge reports many failures as HTTP 200 with an error array
+    /// instead of an HTTP error status. Throws with the bridge's own
+    /// description(s) when <paramref name="root"/> carries any error entry;
+    /// success arrays ([{"success":{...}}]) and empty arrays pass through.
+    /// </summary>
+    private static void ThrowIfHueError(JsonElement root)
+    {
+        var descriptions = new List<string>();
+        if (root.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in root.EnumerateArray())
+                CollectHueError(entry, descriptions);
+        }
+        else
+        {
+            CollectHueError(root, descriptions);
+        }
+        if (descriptions.Count > 0)
+            throw new InvalidOperationException($"Hue bridge error: {string.Join("; ", descriptions)}");
+    }
+
+    private static void CollectHueError(JsonElement element, List<string> descriptions)
+    {
+        if (element.ValueKind != JsonValueKind.Object) return;
+        if (!element.TryGetProperty("error", out var error)) return;
+        if (error.ValueKind == JsonValueKind.String)
+        {
+            descriptions.Add(error.GetString() ?? "unknown Hue bridge error");
+            return;
+        }
+        if (error.ValueKind != JsonValueKind.Object) return;
+        if (error.TryGetProperty("description", out var description) && description.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(description.GetString()))
+            descriptions.Add(description.GetString()!);
+        else if (error.TryGetProperty("type", out var type))
+            descriptions.Add($"Hue bridge error type {type}");
+        else
+            descriptions.Add("unknown Hue bridge error");
     }
 
     private static string FlashBody(double[]? xy) =>
