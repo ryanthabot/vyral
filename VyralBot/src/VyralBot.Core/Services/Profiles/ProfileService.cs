@@ -154,7 +154,7 @@ public class ProfileService : IProfileService
             throw new ArgumentException("Profile name cannot be empty", nameof(name));
 
         // Validate name (alphanumeric, underscore, hyphen only)
-        if (!System.Text.RegularExpressions.Regex.IsMatch(name, @"^[a-zA-Z0-9_-]+$"))
+        if (!IsValidProfileName(name))
             throw new ArgumentException("Profile name can only contain letters, numbers, underscores, and hyphens", nameof(name));
 
         var profilePath = GetProfilePath(name);
@@ -403,6 +403,13 @@ public class ProfileService : IProfileService
         var json = await reader.ReadToEndAsync();
         var profile = JsonSerializer.Deserialize<Profile>(json) ?? throw new InvalidOperationException("Failed to deserialize profile");
 
+        // Never trust the ZIP-supplied name as a path: apply the same rule
+        // as CreateProfileAsync BEFORE it reaches GetProfilePath /
+        // ExtractToDirectory, otherwise separators, ".." segments or a
+        // rooted name would extract the archive outside the profiles root.
+        if (!IsValidProfileName(profile.Name))
+            throw new ArgumentException("Invalid profile ZIP - profile name can only contain letters, numbers, underscores, and hyphens", nameof(profile.Name));
+
         // Check if profile already exists
         var profilePath = GetProfilePath(profile.Name);
         if (Directory.Exists(profilePath))
@@ -415,6 +422,15 @@ public class ProfileService : IProfileService
         
         return profile;
     }
+
+    /// <summary>
+    /// The one profile-name rule: letters, numbers, underscores and hyphens
+    /// only. Shared by creation and import so a name from an untrusted ZIP
+    /// can never smuggle separators or ".." segments into a path.
+    /// </summary>
+    private static bool IsValidProfileName(string? name) =>
+        !string.IsNullOrWhiteSpace(name)
+        && System.Text.RegularExpressions.Regex.IsMatch(name, @"^[a-zA-Z0-9_-]+$");
 
     private string GetProfilePath(string profileName)
     {
