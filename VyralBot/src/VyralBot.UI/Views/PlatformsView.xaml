@@ -13,6 +13,7 @@
         <converters:InvertBooleanConverter x:Key="InvertBooleanConverter"/>
         <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter"/>
         <converters:InvertBooleanToVisibilityConverter x:Key="InvertBooleanToVisibilityConverter"/>
+        <converters:StringToVisibilityConverter x:Key="StringToVisibilityConverter"/>
     </UserControl.Resources>
 
     <Grid>
@@ -50,6 +51,19 @@
                          FontSize="14"
                          Foreground="{DynamicResource TextSecondaryBrush}"
                          Margin="0,0,0,24"/>
+
+                <!-- Status Message (coming-soon selections: TikTok/Facebook/Rumble) -->
+                <Border Background="{DynamicResource BackgroundTertiaryBrush}"
+                        BorderBrush="{DynamicResource PrimaryBrush}"
+                        BorderThickness="1"
+                        CornerRadius="4"
+                        Padding="16,12"
+                        Margin="0,0,0,16"
+                        Visibility="{Binding StatusMessage, Converter={StaticResource StringToVisibilityConverter}}">
+                    <TextBlock Text="{Binding StatusMessage}"
+                               Foreground="{DynamicResource TextPrimaryBrush}"
+                               TextWrapping="Wrap"/>
+                </Border>
             </StackPanel>
 
             <!-- Scrollable Platform Grid -->
@@ -239,7 +253,7 @@
                     </materialDesign:Card>
 
                     <!-- TikTok Card (coming soon — stream/OAuth connect is stubbed;
-                         TikTok chat still works from Chat Hub) -->
+                         there is no TikTok chat pipeline) -->
                     <materialDesign:Card Grid.Row="2" Grid.Column="2"
                                         Padding="32"
                                         Background="{DynamicResource CardBackgroundBrush}"

@@ -10,6 +10,7 @@ XAML view for platform connection management.
 
 ## Features
 - Platform selection grid (Twitch, Kick)
+- StatusMessage banner in the platform-selection header (coming-soon notices for TikTok/Facebook/Rumble; hidden when empty)
 - OAuth setup wizard integration (TwitchWebSetupView, KickWebSetupView)
 - Connection status display
 - Connect/disconnect buttons

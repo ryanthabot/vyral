@@ -115,7 +115,7 @@ public partial class PlatformsViewModel : ViewModelBase
     private bool _showDiscordConnection = false;
 
     [ObservableProperty]
-    private string _statusMessage = "Configure your Twitch credentials to get started";
+    private string _statusMessage = string.Empty;
 
     [ObservableProperty]
     private bool _isConnecting;
@@ -553,6 +553,10 @@ public partial class PlatformsViewModel : ViewModelBase
 
             _logger.LogInformation("Set ShowPlatformSelection = {ShowPlatformSelection}, ShowTwitchSetup = {ShowTwitchSetup}",
                 ShowPlatformSelection, ShowTwitchSetup);
+
+            // Start the selection view with no stale status (e.g. a previous
+            // coming-soon notice); coming-soon clicks set a fresh message.
+            StatusMessage = string.Empty;
 
             CheckTwitchCredentials();
             CheckKickCredentials();
