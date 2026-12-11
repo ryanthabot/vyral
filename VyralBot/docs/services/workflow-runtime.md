@@ -65,3 +65,42 @@ Failure semantics (all four): bridge outcomes map `Ok=false` onto
 replay buffer not running / Twitch disconnected or offline. Run-level
 cancellation is rethrown (WaitNode pattern) so the run records `"Cancelled"`.
 Both success and failure info-log through `ctx.Logger`.
+
+## Show-alert block + IAlertWorkflowBridge (2026-12)
+
+One "Streaming" section block (`Nodes/BuiltIn/ShowAlertNode.cs`, catalog entry
+`show_alert` in `BlockCatalog`) puts the alert overlay on screen from any
+workflow — the missing half of a `rewardredeemed` redemption flow (Twitch/Kick
+native redeems already dispatch the canonical `rewardredeemed` key in
+`WorkflowTriggerService`), which previously could play a sound or switch a
+scene but dead-ended before anything appeared. Params (all
+variable-substituted, e.g. `{reward}`/`{cost}`/`{username}`): `Title`
+(required), `Username` (default `{username}`), `Message` and `ImageUrl`
+(optional). There are deliberately no animation/position/duration params:
+the persisted Alert Settings always win (see below).
+
+The Workflows engine still has no UI dependencies
+(`VyralBot.Workflows.csproj` references Core + Data only), so the node uses
+the same seam as the stream-control blocks: it resolves
+`Abstractions.IAlertWorkflowBridge` (new file
+`Abstractions/AlertWorkflowBridge.cs`, strings only — no WPF types cross the
+seam) from `ctx.Services` and fails the node — never throws — when it is not
+registered. The **UI layer** registers `AlertWorkflowAdapter` in
+`App.xaml.cs` (next to `StreamControlWorkflowAdapter`), adapting over
+`IAlertService` with `applySettings: true`, so the existing gating is reused
+verbatim: the master toggle, per-event toggles and do-not-disturb
+(`AlertService.cs` gating block) suppress workflow alerts exactly like live
+platform alerts. Run-level cancellation is rethrown (WaitNode pattern); both
+success and failure info-log through `ctx.Logger`.
+
+Suppression must not read as success, so `IAlertService.ShowAlertAsync` now
+returns `Task<bool>` (was `Task`): **true** = shown or accepted into the FIFO
+queue, **false** = suppressed by a gate above or failed to show (including
+the inner dispatcher catch). Callers that await-and-discard (ChatViewModel,
+DeckActionExecutor, settings/test previews) are source-compatible. The
+bridge forwards the bool, and `ShowAlertNode` maps false onto
+`NodeResult.Fail("... was not shown (alerts disabled, event toggle off, or
+do-not-disturb active)")` — routable through the node's error branch and the
+workflow Error Handler chain like `play_sound`. Titles without a dedicated
+per-event toggle keep AlertService's existing semantics (always show when
+the master toggle is on).

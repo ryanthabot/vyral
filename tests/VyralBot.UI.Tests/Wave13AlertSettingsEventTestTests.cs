@@ -33,7 +33,7 @@ public class Wave13AlertSettingsEventTestTests
 
         public List<Call> Calls { get; } = new();
 
-        public Task ShowAlertAsync(
+        public Task<bool> ShowAlertAsync(
             string title,
             string username,
             string? message = null,
@@ -44,7 +44,7 @@ public class Wave13AlertSettingsEventTestTests
             bool applySettings = true)
         {
             Calls.Add(new Call(title, username, message, durationSeconds, applySettings));
-            return Task.CompletedTask;
+            return Task.FromResult(true);
         }
 
         public Task HideCurrentAlertAsync() => Task.CompletedTask;

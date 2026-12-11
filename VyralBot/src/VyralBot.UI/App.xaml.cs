@@ -1,4 +1,4 @@
-﻿﻿using Microsoft.Extensions.DependencyInjection;
+﻿using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Serilog;
@@ -296,6 +296,15 @@ public partial class App : Application
                         sp.GetRequiredService<UI.Services.VyralDeck.ObsRemoteBridge>(),
                         sp.GetRequiredService<VyralBot.Integrations.Obs.Engine.ObsOutputService>(),
                         sp.GetRequiredService<ITwitchService>()));
+
+                // Workflow alert bridge: the show_alert node resolves this
+                // from the workflow execution context. The adapter (class at
+                // the file bottom) forwards to IAlertService with persisted
+                // settings applied, so master/per-event toggles and
+                // do-not-disturb gate workflow alerts exactly like live ones.
+                services.AddSingleton<VyralBot.Workflows.Abstractions.IAlertWorkflowBridge>(sp =>
+                    new AlertWorkflowAdapter(
+                        sp.GetRequiredService<UI.Services.IAlertService>()));
 
                 // Trigger service consumes the bridge + bot manager + the
                 // effective mod-tier resolver via its optional trailing ctor
@@ -1936,6 +1945,49 @@ public partial class App : Application
 
         private static VyralBot.Workflows.Abstractions.StreamControlOutcome Fail(string what, Exception ex) =>
             new(false, $"{what} failed: {ex.Message}");
+    }
+
+    // ======================================================================
+    // Alert workflow adapter (IAlertWorkflowBridge). Lives in the composition
+    // root next to the stream-control adapter: the workflow engine has no UI
+    // dependencies, so the show_alert node gets its overlay bridged here.
+    // Forwards with applySettings: true — the persisted alert settings are
+    // the source of truth (master toggle, per-event toggles, do-not-disturb,
+    // animation/position/duration), exactly like live platform alerts — and
+    // surfaces IAlertService's shown/queued result so a suppressed alert
+    // fails the node (error branch) instead of reporting false success.
+    // Best-effort and NEVER throws: a failure is a false result.
+    // ======================================================================
+
+    /// <summary>
+    /// Bridges the <c>show_alert</c> workflow node onto
+    /// <see cref="UI.Services.IAlertService"/>.
+    /// </summary>
+    internal sealed class AlertWorkflowAdapter : VyralBot.Workflows.Abstractions.IAlertWorkflowBridge
+    {
+        private readonly UI.Services.IAlertService _alerts;
+
+        public AlertWorkflowAdapter(UI.Services.IAlertService alerts)
+        {
+            _alerts = alerts ?? throw new ArgumentNullException(nameof(alerts));
+        }
+
+        public async Task<bool> ShowAlertAsync(string title, string username, string? message, string? imageUrl)
+        {
+            try
+            {
+                return await _alerts.ShowAlertAsync(
+                    title, username, message, imageUrl,
+                    applySettings: true).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // IAlertService already logs its own failures; a throw here
+                // (e.g. no dispatcher) is reported as "not shown" so the
+                // node's error branch routes it.
+                return false;
+            }
+        }
     }
 }
 

@@ -17,8 +17,12 @@ public interface IAlertService
     /// per-event toggles gate whether the alert shows at all, and the stored duration,
     /// animation, and position override the values passed by the caller.
     /// Pass false to show the alert exactly as specified (used by the settings page's Test Alert).
+    /// Returns true when the alert was shown or accepted into the FIFO queue;
+    /// false when it was suppressed by those gates or failed to show (callers
+    /// such as the workflow show_alert block route that onto an error path
+    /// instead of reporting a false success).
     /// </summary>
-    Task ShowAlertAsync(
+    Task<bool> ShowAlertAsync(
         string title,
         string username,
         string? message = null,
@@ -125,7 +129,7 @@ public class AlertService : IAlertService
         _ttsService = ttsService;
     }
 
-    public async Task ShowAlertAsync(
+    public async Task<bool> ShowAlertAsync(
         string title,
         string username,
         string? message = null,
@@ -152,7 +156,7 @@ public class AlertService : IAlertService
                 if (bool.TryParse(doNotDisturb, out var dnd) && dnd)
                 {
                     _logger.LogDebug("Do-not-disturb active (Settings → Notifications) - skipping alert '{Title}'", title);
-                    return;
+                    return false;
                 }
 
                 var settings = await GetAlertSettingsAsync();
@@ -160,13 +164,13 @@ public class AlertService : IAlertService
                 if (!settings.AlertsEnabled)
                 {
                     _logger.LogDebug("Alerts disabled in settings - skipping alert '{Title}'", title);
-                    return;
+                    return false;
                 }
 
                 if (!IsEventAlertEnabled(settings, title))
                 {
                     _logger.LogDebug("Alerts for the event of '{Title}' disabled in settings - skipping", title);
-                    return;
+                    return false;
                 }
 
                 // Persisted settings are the source of truth for styling; the
@@ -175,6 +179,10 @@ public class AlertService : IAlertService
                 effectivePosition = ParsePosition(settings.Position);
                 effectiveDuration = Math.Clamp(settings.DurationSeconds, MinDurationSeconds, MaxDurationSeconds);
             }
+
+            // True once the alert is on screen or accepted into the FIFO queue;
+            // stays false when the dispatcher body fails (inner catch below).
+            var accepted = false;
 
             await Application.Current.Dispatcher.InvokeAsync(async () =>
             {
@@ -199,6 +207,7 @@ public class AlertService : IAlertService
                             _pendingAlerts.Enqueue(queued);
                             _logger.LogDebug("Alert queued ({Count} pending): {Title} - {Username}",
                                 _pendingAlerts.Count, title, username);
+                            accepted = true; // queued = accepted; it will show in FIFO order
                             return;
                         }
 
@@ -208,6 +217,7 @@ public class AlertService : IAlertService
                     await ShowCore(new QueuedAlert(
                         title, username, message, imageUrl,
                         effectiveAnimation, effectivePosition, effectiveDuration));
+                    accepted = true;
                     _logger.LogInformation("Alert shown: {Title} - {Username}", title, username);
 
                     // Spoken alerts: AFTER the popup is on screen, fire-and-forget.
@@ -225,10 +235,13 @@ public class AlertService : IAlertService
                     }
                 }
             });
+
+            return accepted;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error showing alert: {Title} - {Username}", title, username);
+            return false;
         }
     }
 
