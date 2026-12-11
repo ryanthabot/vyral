@@ -23,48 +23,50 @@ src/
   VyralBot.Api/         → ASP.NET controllers (webhooks, API)
   VyralBot.Plugins/     → Plugin system
   VyralBot.Scripting/   → Scripting support
+  VyralBot.Workflows/   → Visual workflow engine (WorkflowRuntime graph interpreter, built-in blocks)
 ```
 
-## ViewModels (40 files)
+## ViewModels
+Principal ViewModels in `VyralBot.UI/ViewModels/` (see the Documentation Index UI section for per-ViewModel docs; line counts verified December 2026):
 | ViewModel | Lines | Description |
 |-----------|-------|-------------|
-| `MainViewModel` | 1711 | Navigation, scoped VM management, profile orchestration |
-| `ChatViewModel` | 2562 | Multi-platform chat (17+ deps) |
-| `PlatformsViewModel` | 1126 | Platform connection management |
-| `KickWebSetupViewModel` | 975 | Kick OAuth setup wizard |
-| `TwitchWebSetupViewModel` | 753 | Twitch OAuth setup wizard |
-| `BaseOAuthSetupViewModel` | 639 | Abstract OAuth base with WebView2 |
-| `SettingsViewModel` | 604 | Profile management and settings |
-| `WebServerSettingsViewModel` | 502 | Web server configuration |
-| `KickSettingsViewModel` | 422 | Kick platform settings |
-| `GiveawayViewModel` | 416 | Giveaway management |
-| `NgrokSetupWizardViewModel` | 416 | Ngrok OAuth wizard |
-| `EventTestingViewModel` | 171 | Event testing UI (17 test fires via `TestEventPublisher`) |
-| `PollViewModel` | 399 | Poll management |
-| `CurrencyViewModel` | 367 | Currency system UI |
-| `ProfileSelectorViewModel` | 363 | Profile selection (manual INPC) |
-| `SoundsViewModel` | 363 | Sound file management |
-| `VariablesViewModel` | 350 | Variable management |
+| `MainViewModel` | 2857 | Navigation, scoped VM management, profile orchestration |
+| `ChatViewModel` | 8299 | Multi-platform chat (17+ deps) |
+| `PlatformsViewModel` | 2130 | Platform connection management |
+| `KickWebSetupViewModel` | 1013 | Kick OAuth setup wizard |
+| `TwitchWebSetupViewModel` | 750 | Twitch OAuth setup wizard |
+| `BaseOAuthSetupViewModel` | 647 | Abstract OAuth base with WebView2 |
+| `SettingsViewModel` | 2206 | Profile management and settings |
+| `WebServerSettingsViewModel` | 518 | Web server configuration |
+| `KickSettingsViewModel` | 462 | Kick platform settings |
+| `GiveawayViewModel` | 920 | Giveaway management |
+| `NgrokSetupWizardViewModel` | 484 | Ngrok OAuth wizard |
+| `EventTestingViewModel` | 195 | Event testing UI (17 test fires via `TestEventPublisher`) |
+| `PollViewModel` | 667 | Poll management |
+| `CurrencyViewModel` | 662 | Currency system UI |
+| `ProfileSelectorViewModel` | 497 | Profile selection (manual INPC) |
+| `SoundsViewModel` | 1370 | Sound file management |
+| `VariablesViewModel` | 355 | Variable management |
 | `EventHistoryViewModel` | 462 | Event log viewer, CSV export (`ui/event-history-viewmodel.md`) |
-| `ConditionalRulesViewModel` | 302 | Conditional rule builder |
-| `CommandsViewModel` | 300 | Command management |
-| `KickChatSettingsViewModel` | 242 | Kick chat settings |
-| `BaseWebSetupViewModel` | 228 | Simplified web setup base |
-| `TwitchChatSettingsViewModel` | 224 | Twitch chat settings |
-| `StatisticsViewModel` | 330 | Statistics dashboard, aggregated CSV export (`ui/statistics-viewmodel.md`) |
-| `AudioSettingsViewModel` | 206 | Audio configuration |
-| `VariablePickerViewModel` | 198 | Variable picker control |
-| `WatchtimeViewModel` | 196 | Watchtime viewer |
-| `KickDashboardViewModel` | 181 | Kick dashboard |
-| `TwitchDashboardViewModel` | 172 | Twitch dashboard |
-| `AlertSettingsViewModel` | 159 | Alert configuration |
-| `GoogleDemoSetupViewModel` | 113 | Google demo setup |
-| `DiscordChatSettingsViewModel` | 93 | Discord chat settings |
-| `YoutubeChatSettingsViewModel` | 93 | YouTube chat settings |
-| `TiktokChatSettingsViewModel` | 93 | TikTok chat settings |
-| `DashboardViewModel` | 35 | Dashboard status |
-| `TwitchSettingsViewModel` | 28 | Twitch settings (minimal) |
-| `ViewModelBase` | 12 | Abstract base (ObservableObject) |
+| `ConditionalRulesViewModel` | 433 | Conditional rule builder |
+| `CommandsViewModel` | 1516 | Command management |
+| `KickChatSettingsViewModel` | 448 | Kick chat settings |
+| `BaseWebSetupViewModel` | 233 | Simplified web setup base |
+| `TwitchChatSettingsViewModel` | 501 | Twitch chat settings |
+| `StatisticsViewModel` | 505 | Statistics dashboard, aggregated CSV export (`ui/statistics-viewmodel.md`) |
+| `AudioSettingsViewModel` | 469 | Audio configuration |
+| `VariablePickerViewModel` | 197 | Variable picker control |
+| `WatchtimeViewModel` | 195 | Watchtime viewer |
+| `KickDashboardViewModel` | 390 | Kick dashboard |
+| `TwitchDashboardViewModel` | 482 | Twitch dashboard |
+| `AlertSettingsViewModel` | 461 | Alert configuration |
+| `GoogleDemoSetupViewModel` | 126 | Google demo setup |
+| `DiscordChatSettingsViewModel` | 303 | Discord chat settings |
+| `YoutubeChatSettingsViewModel` | 299 | YouTube chat settings |
+| `TiktokChatSettingsViewModel` | 252 | TikTok chat settings |
+| `DashboardViewModel` | 532 | Dashboard status |
+| `TwitchSettingsViewModel` | 27 | Twitch settings (minimal) |
+| `ViewModelBase` | 11 | Abstract base (ObservableObject) |
 
 ## Core Services
 | Service | Location | Description |
@@ -87,9 +89,9 @@ src/
 ## Data Layer
 | File | Description |
 |------|-------------|
-| `VyralBot.Data/IDataService.cs` | 80+ methods, 17 categories |
-| `VyralBot.Data/DapperDataService.cs` | SQLite/Dapper implementation (2749 lines) |
-| `VyralBot.Data/Entities/` | 23 entity files (Guid IDs) |
+| `VyralBot.Data/IDataService.cs` | Data service interface |
+| `VyralBot.Data/DapperDataService.cs` | SQLite/Dapper implementation |
+| `VyralBot.Data/Entities/` | Entity files (Guid IDs) |
 
 ## Subsystem Map
 
@@ -141,6 +143,12 @@ Where the major subsystems live and which doc covers them:
 | [features/poll-overlay.md](features/poll-overlay.md) | Poll OBS browser source (live bars, winner highlight, `/poll/data` endpoint) |
 | [features/restream.md](features/restream.md) | Multi-platform FFmpeg restream (ingest, fan-out, verified FFmpeg acquisition, uplink hint) |
 | [features/vyraldeck.md](features/vyraldeck.md) | VyralDeck mobile companion (LAN server, PIN pairing, 22 deck actions) |
+| [features/chat-feed-overlay.md](features/chat-feed-overlay.md) | Chat-feed OBS browser source (face-cam captions, `chatfeed.html`) |
+| [features/death-counter.md](features/death-counter.md) | Death counter (`!death` family, Tools card, OBS widget) |
+| [features/goals-overlay.md](features/goals-overlay.md) | Goals-progress OBS browser source (`goals.html`) |
+| [features/leaderboard-overlay.md](features/leaderboard-overlay.md) | Points-leaderboard OBS browser source (`leaderboard.html`) |
+| [features/loyalty-commands.md](features/loyalty-commands.md) | Loyalty economy chat commands (currency + watchtime surface) |
+| [features/variables-and-conditional-rules.md](features/variables-and-conditional-rules.md) | Variable substitution engine + conditional auto-reply rules |
 
 ### Services
 | Doc | Description |
@@ -167,11 +175,19 @@ Where the major subsystems live and which doc covers them:
 | [services/tts-service.md](services/tts-service.md) | TextToSpeechService (!tts + spoken alerts, SAPI) |
 | [services/session-summary-service.md](services/session-summary-service.md) | Stream session summaries (post-stream report, SessionEndedEvent) |
 | [services/chat-mode-command-service.md](services/chat-mode-command-service.md) | ChatModeCommandService (!emoteonly/!subonly/!followers/!slow with auto-revert) |
+| [services/first-time-chatter-service.md](services/first-time-chatter-service.md) | FirstTimeChatterService (first-time-chatter detection, welcome events) |
+| [services/fun-command-service.md](services/fun-command-service.md) | FunCommandService (`!8ball`, `!dice`, `!coinflip`, `!lurk`, `!hug`) |
+| [services/global-hotkey-service.md](services/global-hotkey-service.md) | GlobalHotkeyService (soundboard hotkeys via Win32 RegisterHotKey) |
+| [services/season-service.md](services/season-service.md) | SeasonService (loyalty seasons / competitive resets) |
+| [services/stream-effects-lights.md](services/stream-effects-lights.md) | Stream FX smart lights (Philips Hue flashes + power) |
+| [services/stream-live-registry.md](services/stream-live-registry.md) | StreamLiveRegistry (per-platform live status + transition events) |
+| [services/stream-tools-command-service.md](services/stream-tools-command-service.md) | StreamToolsCommandService (`!so`, `!clip`, `!raid`, `!title`, `!game`, `!uptime`) |
+| [services/warning-command-service.md](services/warning-command-service.md) | WarningCommandService (`!warn` manual warnings, escalation ladder) |
 
 ### Models
 | Doc | Description |
 |-----|-------------|
-| [models/entities.md](models/entities.md) | All 23 data entities |
+| [models/entities.md](models/entities.md) | All data entities |
 | [models/platform-events.md](models/platform-events.md) | All event records |
 | [models/action-context-model.md](models/action-context-model.md) | ActionContext model |
 | [models/trigger-and-action-entities.md](models/trigger-and-action-entities.md) | Trigger/BotAction entities |
@@ -213,6 +229,8 @@ Where the major subsystems live and which doc covers them:
 | [ui/theme-system.md](ui/theme-system.md) | Theme system |
 | [ui/THEMING.md](ui/THEMING.md) | Theming guide (switch/extend themes) |
 | [ui/view-code-behind.md](ui/view-code-behind.md) | Code-behind patterns |
+| [ui/alert-settings-view.md](ui/alert-settings-view.md) | Visual Alerts settings page (overlay toggles + test buttons) |
+| [ui/chat-hub.md](ui/chat-hub.md) | Chat Hub (unified per-platform chat configuration) |
 
 ### Other
 | Doc | Description |
@@ -223,3 +241,6 @@ Where the major subsystems live and which doc covers them:
 | [copilot-instructions.md](copilot-instructions.md) | Coding guidelines |
 | [CHANGELOG.md](CHANGELOG.md) | Release changelog |
 | [release-qa-checklist.md](release-qa-checklist.md) | Manual pre-release QA checklist (build, tests, smoke pass) |
+| [BUILD_WARNINGS_AND_FIXES.md](BUILD_WARNINGS_AND_FIXES.md) | Build warnings and fixes log |
+| [TESTING_KICK_WEBHOOK_FLOW.md](TESTING_KICK_WEBHOOK_FLOW.md) | Kick webhook flow testing guide |
+| [TWITCH_SETUP_WIZARD_AUDIT.md](TWITCH_SETUP_WIZARD_AUDIT.md) | Twitch setup wizard audit (historical reference) |
