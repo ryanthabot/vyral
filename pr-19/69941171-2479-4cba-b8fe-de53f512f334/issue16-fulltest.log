@@ -1,0 +1,27 @@
+  Determining projects to restore...
+C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.Core\VyralBot.Core.csproj : warning NU1510: PackageReference System.Windows.Extensions will not be pruned. Consider removing this package from your dependencies, as it is likely unnecessary. [C:\Users\ourde\.codeden\wt\vyral\69941171\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+  All projects are up-to-date for restore.
+C:\Program Files\dotnet\sdk\10.0.100-rc.1.25451.107\Sdks\Microsoft.NET.Sdk\targets\Microsoft.NET.RuntimeIdentifierInference.targets(345,5): message NETSDK1057: You are using a preview version of .NET. See: https://aka.ms/dotnet-support-policy [C:\Users\ourde\.codeden\wt\vyral\69941171\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+C:\Program Files\dotnet\sdk\10.0.100-rc.1.25451.107\Sdks\Microsoft.NET.Sdk\targets\Microsoft.NET.RuntimeIdentifierInference.targets(345,5): message NETSDK1057: You are using a preview version of .NET. See: https://aka.ms/dotnet-support-policy [C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.Integrations\VyralBot.Integrations.csproj]
+C:\Program Files\dotnet\sdk\10.0.100-rc.1.25451.107\Sdks\Microsoft.NET.Sdk\targets\Microsoft.NET.RuntimeIdentifierInference.targets(345,5): message NETSDK1057: You are using a preview version of .NET. See: https://aka.ms/dotnet-support-policy [C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.UI\VyralBot.UI.csproj]
+C:\Program Files\dotnet\sdk\10.0.100-rc.1.25451.107\Sdks\Microsoft.NET.Sdk\targets\Microsoft.NET.RuntimeIdentifierInference.targets(345,5): message NETSDK1057: You are using a preview version of .NET. See: https://aka.ms/dotnet-support-policy [C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.Api\VyralBot.Api.csproj]
+C:\Program Files\dotnet\sdk\10.0.100-rc.1.25451.107\Sdks\Microsoft.NET.Sdk\targets\Microsoft.NET.RuntimeIdentifierInference.targets(345,5): message NETSDK1057: You are using a preview version of .NET. See: https://aka.ms/dotnet-support-policy [C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.Core\VyralBot.Core.csproj]
+C:\Program Files\dotnet\sdk\10.0.100-rc.1.25451.107\Sdks\Microsoft.NET.Sdk\targets\Microsoft.NET.RuntimeIdentifierInference.targets(345,5): message NETSDK1057: You are using a preview version of .NET. See: https://aka.ms/dotnet-support-policy [C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.Workflows\VyralBot.Workflows.csproj]
+C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.Core\VyralBot.Core.csproj : warning NU1510: PackageReference System.Windows.Extensions will not be pruned. Consider removing this package from your dependencies, as it is likely unnecessary.
+  VyralBot.Data -> C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.Data\bin\Debug\net10.0-windows\VyralBot.Data.dll
+  VyralBot.Core -> C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.Core\bin\Debug\net10.0-windows\VyralBot.Core.dll
+  VyralBot.Workflows -> C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.Workflows\bin\Debug\net10.0-windows\VyralBot.Workflows.dll
+  VyralBot.Integrations -> C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.Integrations\bin\Debug\net10.0-windows\VyralBot.Integrations.dll
+  VyralBot.Api -> C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.Api\bin\Debug\net10.0-windows\VyralBot.Api.dll
+  VyralBot.UI -> C:\Users\ourde\.codeden\wt\vyral\69941171\VyralBot\src\VyralBot.UI\bin\Debug\net10.0-windows\VyralBot.UI.dll
+  VyralBot.UI.Tests -> C:\Users\ourde\.codeden\wt\vyral\69941171\tests\VyralBot.UI.Tests\bin\Debug\net10.0-windows\VyralBot.UI.Tests.dll
+Test run for C:\Users\ourde\.codeden\wt\vyral\69941171\tests\VyralBot.UI.Tests\bin\Debug\net10.0-windows\VyralBot.UI.Tests.dll (.NETCoreApp,Version=v10.0)
+A total of 1 test files matched the specified pattern.
+[xUnit.net 00:00:06.58]     VyralBot.UI.Tests.Wave16PollCommandsTests.PollStartInline_OptionalDurationMinutes_SetsScheduledEnd [SKIP]
+  Skipped VyralBot.UI.Tests.Wave16PollCommandsTests.PollStartInline_OptionalDurationMinutes_SetsScheduledEnd [1 ms]
+[xUnit.net 00:00:06.59]     VyralBot.UI.Tests.Wave16PollCommandsTests.PollStartInline_ParsesQuestionAndTwoToSixOptions [SKIP]
+  Skipped VyralBot.UI.Tests.Wave16PollCommandsTests.PollStartInline_ParsesQuestionAndTwoToSixOptions [1 ms]
+[xUnit.net 00:00:06.60]     VyralBot.UI.Tests.Wave16PollCommandsTests.VoteAlias_RoutesToActivePoll [SKIP]
+  Skipped VyralBot.UI.Tests.Wave16PollCommandsTests.VoteAlias_RoutesToActivePoll [1 ms]
+
+Passed!  - Failed:     0, Passed:  1667, Skipped:     3, Total:  1670, Duration: 57 s - VyralBot.UI.Tests.dll (net10.0)
