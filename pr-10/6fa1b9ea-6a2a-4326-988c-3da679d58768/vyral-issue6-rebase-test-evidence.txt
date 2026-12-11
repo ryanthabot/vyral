@@ -1,0 +1,1 @@
+Passed!  - Failed:     0, Passed:  1735, Skipped:     3, Total:  1738, Duration: 4 m 29 s - VyralBot.UI.Tests.dll (net10.0)
