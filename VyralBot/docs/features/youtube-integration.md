@@ -31,8 +31,9 @@ info updates, and structured Super Chat / membership events.
 | `newSponsorEvent` | `YouTubeMembershipEvent` + the two chat events | `💎 {user} became a member!` |
 | `memberMilestoneChatEvent` | `YouTubeMembershipEvent` (`IsMilestone`) + the two chat events | Milestone level + comment |
 
-Structured events are published fire-and-forget before the empty-message gate, the
-same pattern for all special types.
+Structured events are published inline (awaited, in arrival order — typed event
+before the generic chat event) before the empty-message gate, the same pattern
+for all special types (#33: no `Task.Run` wrapper around `PublishAsync`).
 
 ### YouTubeSuperChatEvent (YouTube's cheer equivalent)
 - **File:** `src/VyralBot.Integrations/YouTube/Events/YouTubeSuperChatEvent.cs`

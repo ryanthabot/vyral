@@ -1602,6 +1602,29 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
         }
     }
 
+    /// <summary>
+    /// Publishes an event without blocking the IRC read thread on handler
+    /// execution. Invoked directly from the sync callback (no Task.Run):
+    /// PublishAsync is a non-blocking channel write that completes
+    /// synchronously in the normal path, so the enqueue happens on the
+    /// callback thread, in arrival order, before the helper's first await
+    /// that could suspend (#33). Failures are swallowed and logged so a
+    /// publish can never break the read loop.
+    /// </summary>
+    private async Task SafePublishAsync<TEvent>(TEvent evt, string eventName, string username)
+        where TEvent : IEvent
+    {
+        try
+        {
+            await _eventBus.PublishAsync(evt).ConfigureAwait(false);
+            _logger.LogDebug("Published {Event} from {Username}", eventName, username);
+        }
+        catch (Exception pubEx)
+        {
+            _logger.LogError(pubEx, "Failed to publish {Event} to EventBus", eventName);
+        }
+    }
+
     private void OnMessageReceived(object? sender, TwitchMessageEventArgs e)
     {
         _logger.LogInformation("Received Twitch message from {Username}: {Message}",
@@ -1627,20 +1650,12 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
                 Emotes = new List<string>()
             };
 
-            // Publish to EventBus using fire-and-forget to avoid blocking the WebSocket read thread
-            // CRITICAL: .GetAwaiter().GetResult() was blocking the IRC read loop and preventing message delivery
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await _eventBus.PublishAsync(chatEvent);
-                    _logger.LogDebug("Published TwitchChatMessageEvent from {Username}", e.Username);
-                }
-                catch (Exception pubEx)
-                {
-                    _logger.LogError(pubEx, "Failed to publish TwitchChatMessageEvent to EventBus");
-                }
-            });
+            // Publish directly (no Task.Run): the channel write is non-blocking
+            // and synchronous in the normal path, so arrival order is preserved
+            // without blocking the WebSocket read thread on handlers (#33).
+            // (Blocking on it with .GetAwaiter().GetResult() was the original
+            // IRC-loop stall — invoking the async helper direct is not that.)
+            _ = SafePublishAsync(chatEvent, nameof(TwitchChatMessageEvent), e.Username);
 
             // Also publish the platform-agnostic chat message event so unified
             // pipelines (commands, currency, giveaways, polls, watchtime) run for
@@ -1659,18 +1674,7 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
                 IsBroadcaster = e.IsBroadcaster
             };
 
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await _eventBus.PublishAsync(genericEvent);
-                    _logger.LogDebug("Published ChatMessageReceivedEvent from Twitch user {Username}", e.Username);
-                }
-                catch (Exception pubEx)
-                {
-                    _logger.LogError(pubEx, "Failed to publish ChatMessageReceivedEvent to EventBus");
-                }
-            });
+            _ = SafePublishAsync(genericEvent, nameof(ChatMessageReceivedEvent), e.Username);
 
             // Store to database (always store - TwitchChatEnabled controls display, not storage)
             if (_platform?.TwitchChatEnabled ?? true)

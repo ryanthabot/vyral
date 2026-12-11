@@ -1727,21 +1727,21 @@ public class DiscordService : IDiscordService, IDisposable
         return Task.CompletedTask;
     }
 
-    private Task OnMessageReceivedAsync(SocketMessage message)
+    private async Task OnMessageReceivedAsync(SocketMessage message)
     {
         try
         {
             var client = _client;
             if (client == null)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             // Skip our own messages and system/bot-spam (system messages, other
             // bots and webhooks all report a non-User MessageSource)
             if (message.Author != null && client.CurrentUser != null && message.Author.Id == client.CurrentUser.Id)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             // Bot detection + reply capture (see the "Bot detection & command
@@ -1758,7 +1758,7 @@ public class DiscordService : IDiscordService, IDisposable
 
             if (message.Source != MessageSource.User)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             // DM channels have no name of their own: Discord.Net reports
@@ -1825,18 +1825,19 @@ public class DiscordService : IDiscordService, IDisposable
                 MessageId = messageId
             };
 
-            // Fire-and-forget so the gateway thread never blocks (matches Kick/Twitch services)
-            _ = Task.Run(async () =>
+            // Publish inline, in arrival order (typed before generic): PublishAsync
+            // is a non-blocking channel write (DropOldest) that completes
+            // synchronously in the normal path, so this never blocks the gateway
+            // thread on handler execution — wrapping it in Task.Run only lost
+            // the enqueue order (#33).
+            try
             {
-                try
-                {
-                    await _eventBus.PublishAsync(discordEvent).ConfigureAwait(false);
-                }
-                catch (Exception publishEx)
-                {
-                    _logger.LogError(publishEx, "❌ Failed to publish DiscordChatMessageEvent for {Username}", username);
-                }
-            });
+                await _eventBus.PublishAsync(discordEvent).ConfigureAwait(false);
+            }
+            catch (Exception publishEx)
+            {
+                _logger.LogError(publishEx, "❌ Failed to publish DiscordChatMessageEvent for {Username}", username);
+            }
 
             // Platform-agnostic event for unified pipelines (commands, currency, ...)
             var genericEvent = new ChatMessageReceivedEvent
@@ -1855,24 +1856,18 @@ public class DiscordService : IDiscordService, IDisposable
                 MessageId = messageId
             };
 
-            _ = Task.Run(async () =>
+            try
             {
-                try
-                {
-                    await _eventBus.PublishAsync(genericEvent).ConfigureAwait(false);
-                }
-                catch (Exception publishEx)
-                {
-                    _logger.LogError(publishEx, "❌ Failed to publish ChatMessageReceivedEvent for Discord user {Username}", username);
-                }
-            });
-
-            return Task.CompletedTask;
+                await _eventBus.PublishAsync(genericEvent).ConfigureAwait(false);
+            }
+            catch (Exception publishEx)
+            {
+                _logger.LogError(publishEx, "❌ Failed to publish ChatMessageReceivedEvent for Discord user {Username}", username);
+            }
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "❌ Error handling Discord message received");
-            return Task.CompletedTask;
         }
     }
 
@@ -1887,13 +1882,13 @@ public class DiscordService : IDiscordService, IDisposable
     // CreateClient); the handlers are wired regardless so flipping the intent
     // on needs no further code change.
 
-    private Task OnGuildMemberJoinedAsync(SocketGuildUser user)
+    private async Task OnGuildMemberJoinedAsync(SocketGuildUser user)
     {
         try
         {
             if (user == null)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             var key = (user.Guild.Id, user.Id);
@@ -1905,7 +1900,7 @@ public class DiscordService : IDiscordService, IDisposable
                 && now - lastJoin < MemberJoinDedupWindow)
             {
                 _logger.LogDebug("Skipping duplicate Discord join event for user {UserId} in guild {GuildId}", user.Id, user.Guild.Id);
-                return Task.CompletedTask;
+                return;
             }
 
             _recentMemberJoins[key] = now;
@@ -1925,34 +1920,31 @@ public class DiscordService : IDiscordService, IDisposable
             _logger.LogInformation("👋 {DisplayName} joined {Guild}",
                 joinedEvent.DisplayName ?? joinedEvent.Username, joinedEvent.GuildName);
 
-            // Fire-and-forget so the gateway thread never blocks (matches the chat pipeline)
-            _ = Task.Run(async () =>
+            // Publish inline (see OnMessageReceivedAsync): the channel write is
+            // non-blocking, so arrival order is preserved without stalling the
+            // gateway thread on handlers (#33).
+            try
             {
-                try
-                {
-                    await _eventBus.PublishAsync(joinedEvent).ConfigureAwait(false);
-                }
-                catch (Exception publishEx)
-                {
-                    _logger.LogError(publishEx, "❌ Failed to publish DiscordMemberJoinedEvent for {Username}", joinedEvent.Username);
-                }
-            });
+                await _eventBus.PublishAsync(joinedEvent).ConfigureAwait(false);
+            }
+            catch (Exception publishEx)
+            {
+                _logger.LogError(publishEx, "❌ Failed to publish DiscordMemberJoinedEvent for {Username}", joinedEvent.Username);
+            }
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "⚠️ Error handling Discord guild member join");
         }
-
-        return Task.CompletedTask;
     }
 
-    private Task OnGuildMemberUpdatedAsync(Cacheable<SocketGuildUser, ulong> before, SocketGuildUser after)
+    private async Task OnGuildMemberUpdatedAsync(Cacheable<SocketGuildUser, ulong> before, SocketGuildUser after)
     {
         try
         {
             if (after == null)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             var key = (after.Guild.Id, after.Id);
@@ -1982,7 +1974,7 @@ public class DiscordService : IDiscordService, IDisposable
             // which is what keeps reconnect replays silent.
             if (newPremiumSince == null || !priorKnown || priorPremiumSince != null)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             var boostEvent = new DiscordBoostEvent
@@ -2000,24 +1992,19 @@ public class DiscordService : IDiscordService, IDisposable
             _logger.LogInformation("🚀 {DisplayName} boosted {Guild}",
                 boostEvent.DisplayName ?? boostEvent.Username, boostEvent.GuildName);
 
-            _ = Task.Run(async () =>
+            try
             {
-                try
-                {
-                    await _eventBus.PublishAsync(boostEvent).ConfigureAwait(false);
-                }
-                catch (Exception publishEx)
-                {
-                    _logger.LogError(publishEx, "❌ Failed to publish DiscordBoostEvent for {Username}", boostEvent.Username);
-                }
-            });
+                await _eventBus.PublishAsync(boostEvent).ConfigureAwait(false);
+            }
+            catch (Exception publishEx)
+            {
+                _logger.LogError(publishEx, "❌ Failed to publish DiscordBoostEvent for {Username}", boostEvent.Username);
+            }
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "⚠️ Error handling Discord guild member update");
         }
-
-        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -2123,17 +2110,22 @@ public class DiscordService : IDiscordService, IDisposable
             BotUsername = BotUsername
         };
 
-        _ = Task.Run(async () =>
+        // Invoked directly (no Task.Run): PublishAsync is a non-blocking channel
+        // write that completes synchronously in the normal path, so the enqueue
+        // happens here, in order, before the helper's first await (#33).
+        _ = PublishConnectionChangedAsync(connectionEvent);
+    }
+
+    private async Task PublishConnectionChangedAsync(PlatformConnectionChangedEvent connectionEvent)
+    {
+        try
         {
-            try
-            {
-                await _eventBus.PublishAsync(connectionEvent).ConfigureAwait(false);
-            }
-            catch (Exception publishEx)
-            {
-                _logger.LogError(publishEx, "❌ Failed to publish PlatformConnectionChangedEvent for Discord");
-            }
-        });
+            await _eventBus.PublishAsync(connectionEvent).ConfigureAwait(false);
+        }
+        catch (Exception publishEx)
+        {
+            _logger.LogError(publishEx, "❌ Failed to publish PlatformConnectionChangedEvent for Discord");
+        }
     }
 
     #endregion
