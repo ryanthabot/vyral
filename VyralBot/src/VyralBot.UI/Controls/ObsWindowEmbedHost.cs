@@ -252,25 +252,19 @@ public sealed class ObsWindowEmbedHost : HwndHost
     private void EmbedBestEffort()
     {
         // PointToScreen and ToPhysical are UI-thread-only, but StatusChanged
-        // fires on threadpool threads — marshal the whole attempt.
+        // fires on threadpool threads — marshal the whole attempt. The embed
+        // itself is fire-and-forget async: its retry waits never block the
+        // dispatcher (EmbedIntoAsync awaits the inter-attempt delay off-thread).
         if (!Dispatcher.CheckAccess())
         {
             _ = Dispatcher.BeginInvoke(EmbedBestEffort);
             return;
         }
 
-        try
-        {
-            TryEmbed();
-        }
-        catch (Exception)
-        {
-            // Retried on the next StatusChanged or size change.
-            SetIsActive(false);
-        }
+        _ = TryEmbedAsync();
     }
 
-    private void TryEmbed()
+    private async Task TryEmbedAsync()
     {
         ObsWindowHostService? current = service;
         if (current is null || disposed || childHwnd == IntPtr.Zero || ActualWidth <= 1)
@@ -310,20 +304,39 @@ public sealed class ObsWindowEmbedHost : HwndHost
             {
                 case ObsHostState.ReadyToEmbed:
                 case ObsHostState.Embedded:
-                    current.EmbedInto(owner, x, y, width, height);
-                    OnEmbedSucceeded(current, x, y, width, height);
+                    await current.EmbedIntoAsync(owner, x, y, width, height).ConfigureAwait(true);
+                    if (IsStillAttached(current))
+                    {
+                        OnEmbedSucceeded(current, x, y, width, height);
+                    }
+                    else
+                    {
+                        // Detached/destroyed while the embed was in flight —
+                        // park the now-embedded window instead of activating a
+                        // host that is no longer on screen.
+                        ParkIfEmbedded(current);
+                    }
+
                     break;
 
                 case ObsHostState.Parked:
-                    // RestoreInto = undo the minimize, then re-own, re-strip
+                    // RestoreIntoAsync = undo the minimize, then re-own, re-strip
                     // the chrome and position over the embed rect.
-                    current.RestoreInto(owner, x, y, width, height);
-                    OnEmbedSucceeded(current, x, y, width, height);
-                    // The rect measured above predates WPF's re-layout of the
-                    // re-shown tab (ActualHeight can still be the stale
-                    // pre-collapse value) — the throttle cache must not
-                    // swallow the first sync after the restore.
-                    ResetSyncCache();
+                    await current.RestoreIntoAsync(owner, x, y, width, height).ConfigureAwait(true);
+                    if (IsStillAttached(current))
+                    {
+                        OnEmbedSucceeded(current, x, y, width, height);
+                        // The rect measured above predates WPF's re-layout of the
+                        // re-shown tab (ActualHeight can still be the stale
+                        // pre-collapse value) — the throttle cache must not
+                        // swallow the first sync after the restore.
+                        ResetSyncCache();
+                    }
+                    else
+                    {
+                        ParkIfEmbedded(current);
+                    }
+
                     break;
 
                 default:
@@ -339,11 +352,19 @@ public sealed class ObsWindowEmbedHost : HwndHost
                     break;
             }
         }
+        catch (Exception)
+        {
+            // Retried on the next StatusChanged or size change.
+            SetIsActive(false);
+        }
         finally
         {
             Interlocked.Exchange(ref embedding, 0);
         }
     }
+
+    private bool IsStillAttached(ObsWindowHostService current) =>
+        !disposed && ReferenceEquals(service, current);
 
     /// <summary>The owner for the OBS window: Vyral's TOP-LEVEL window handle.</summary>
     private IntPtr ResolveOwnerHwnd()
@@ -423,7 +444,7 @@ public sealed class ObsWindowEmbedHost : HwndHost
 
     private void OnEmbedSucceeded(ObsWindowHostService current, int x, int y, int width, int height)
     {
-        // EmbedInto already placed the window at this rect — seed the throttle
+        // EmbedIntoAsync already placed the window at this rect — seed the throttle
         // cache so the first layout pass does not redundantly MoveWindow.
         lastSyncX = x;
         lastSyncY = y;
