@@ -101,8 +101,11 @@ controllers → `/audio-ws` map.
 ## ngrok lifecycle (`NgrokService`, owned by `WebhookCoordinatorService`)
 
 - The ngrok agent is started through the shared **`IProcessManager`** (tracked,
-  entire-tree kill, covered by the shutdown kill-all backstop). No direct
-  `Process.Start` for the tunnel itself.
+  entire-tree kill, covered by the shutdown kill-all backstop) — as is the
+  `ngrok version` install probe (drained from spawn, 5 s bound, hung probe
+  killed through the manager). The tunnel's redirected stdout/stderr are
+  drained by background pumps for the life of the tunnel (Debug-level only);
+  without them the agent blocks on a full pipe buffer mid-stream.
 - URL change detection: the local 4040 API is polled every 30 s. A disconnect is
   declared only after **3 consecutive failed checks** (a transient 4040 hiccup
   must not cascade into a Kick unsubscribe/resubscribe cycle), the poll is

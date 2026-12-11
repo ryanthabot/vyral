@@ -14,6 +14,8 @@ public class NgrokService : IDisposable
     private readonly IProcessManager _processManager;
     private readonly HttpClient _httpClient;
     private Process? _ngrokProcess;
+    private Task? _tunnelStdoutPump;
+    private Task? _tunnelStderrPump;
     private string? _currentPublicUrl;
     private Timer? _monitorTimer;
     private bool _isConnected;
@@ -55,7 +57,7 @@ public class NgrokService : IDisposable
             }
 
             // Check if ngrok is installed
-            if (!IsNgrokInstalled())
+            if (!await IsNgrokInstalledAsync())
             {
                 _logger.LogError("Ngrok executable not found. Please install ngrok.");
                 return false;
@@ -82,6 +84,15 @@ public class NgrokService : IDisposable
             };
 
             _ngrokProcess = await _processManager.StartProcessAsync(startInfo);
+
+            // Drain both pipes for the life of the tunnel, starting NOW (before
+            // the URL retry loop): ngrok logs continuously, and an undrained
+            // pipe fills its OS buffer and blocks the agent mid-stream while
+            // the monitor keeps reporting the last-known URL as healthy.
+            _tunnelStdoutPump = PumpAsync(_ngrokProcess.StandardOutput,
+                line => _logger.LogDebug("ngrok: {Line}", line));
+            _tunnelStderrPump = PumpAsync(_ngrokProcess.StandardError,
+                line => _logger.LogDebug("ngrok: {Line}", line));
 
             // Wait for ngrok to start and get the public URL (retry a few times)
             string? publicUrl = null;
@@ -143,6 +154,19 @@ public class NgrokService : IDisposable
             if (!HasNgrokProcessExited(_ngrokProcess))
             {
                 await _processManager.KillProcessAsync(_ngrokProcess.Id);
+            }
+
+            // The kill closes the pipes; give the drain pumps a bounded
+            // moment to reach EOF so no drain task outlives the stop. The
+            // pumps swallow teardown exceptions, so this cannot fault.
+            if (_tunnelStdoutPump != null || _tunnelStderrPump != null)
+            {
+                var pumps = Task.WhenAll(
+                    _tunnelStdoutPump ?? Task.CompletedTask,
+                    _tunnelStderrPump ?? Task.CompletedTask);
+                await Task.WhenAny(pumps, Task.Delay(TimeSpan.FromSeconds(5)));
+                _tunnelStdoutPump = null;
+                _tunnelStderrPump = null;
             }
 
             _ngrokProcess = null;
@@ -292,25 +316,137 @@ public class NgrokService : IDisposable
         }
     }
 
-    private static bool IsNgrokInstalled()
+    /// <summary>
+    /// Tracked <c>ngrok version</c> probe through the ProcessManager (the
+    /// zero-orphans rule covers probes too): both pipes are drained from the
+    /// moment the probe starts, the exit wait is bounded at 5 s, and a hung
+    /// probe is killed through the manager so it never leaks a tracked child
+    /// forever. Any failure (missing exe, timeout, non-zero exit) reports
+    /// not-installed.
+    /// </summary>
+    private async Task<bool> IsNgrokInstalledAsync()
     {
         try
         {
-            var process = Process.Start(new ProcessStartInfo
+            var process = await _processManager.StartProcessAsync(new ProcessStartInfo
             {
                 FileName = "ngrok",
                 Arguments = "version",
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                RedirectStandardOutput = true
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
             });
+            var pid = process.Id;
 
-            process?.WaitForExit(5000);
-            return process?.ExitCode == 0;
+            // Drain FIRST, then wait: a probe that filled its pipe before
+            // exiting would block forever and look hung.
+            var stdoutTask = ReadToEndQuietlyAsync(process.StandardOutput);
+            var stderrTask = ReadToEndQuietlyAsync(process.StandardError);
+
+            // Exit notification via our own handler: the manager disposes the
+            // Process object on exit, so observing the object after the fact
+            // races with that disposal (same pattern as RestreamEngine).
+            var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnExited(object? sender, EventArgs args) => exited.TrySetResult();
+            try
+            {
+                process.Exited += OnExited;
+                if (process.HasExited)
+                {
+                    exited.TrySetResult();
+                }
+            }
+            catch (Exception)
+            {
+                // Manager already disposed it (already exited) — treat as exited.
+                exited.TrySetResult();
+            }
+
+            var finished = await Task.WhenAny(exited.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+            if (finished != exited.Task)
+            {
+                // Hung probe: reap it through the manager instead of leaking it.
+                try
+                {
+                    await _processManager.KillProcessAsync(pid);
+                }
+                catch (Exception)
+                {
+                    // Already gone — nothing to reap.
+                }
+                return false;
+            }
+
+            try { process.Exited -= OnExited; } catch (Exception) { }
+
+            int exitCode;
+            try
+            {
+                exitCode = process.ExitCode;
+            }
+            catch (Exception)
+            {
+                // The manager disposed the object on exit before the code
+                // could be read; a probe that exited promptly and printed its
+                // version line on stdout counts as installed.
+                return !string.IsNullOrWhiteSpace(await stdoutTask);
+            }
+
+            if (exitCode != 0)
+            {
+                return false;
+            }
+
+            // Pipes reach EOF at exit; observe the drains to completion.
+            await stdoutTask;
+            await stderrTask;
+            return true;
         }
-        catch
+        catch (Exception)
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Reads a redirected pipe to EOF, swallowing teardown failures (the
+    /// manager disposes/kills the process while a read is in flight). The
+    /// returned task never faults, so probe drains can never surface as
+    /// unobserved exceptions.
+    /// </summary>
+    private static async Task<string> ReadToEndQuietlyAsync(StreamReader reader)
+    {
+        try
+        {
+            return await reader.ReadToEndAsync();
+        }
+        catch (Exception)
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// Drains one redirected pipe to EOF for the life of the tunnel. Without
+    /// this the ngrok agent blocks once the OS pipe buffer fills and the
+    /// tunnel silently stalls while the monitor still polls the local API.
+    /// Lines are Debug-only: ngrok logs continuously and must not spam the
+    /// info log. The pump swallows teardown exceptions (kill/dispose), so
+    /// its task never faults.
+    /// </summary>
+    private static async Task PumpAsync(StreamReader reader, Action<string> onLine)
+    {
+        try
+        {
+            while (await reader.ReadLineAsync() is { } line)
+            {
+                onLine(line);
+            }
+        }
+        catch (Exception)
+        {
+            // Pipe torn down (process killed / disposed) — the pump's job is done.
         }
     }
 
