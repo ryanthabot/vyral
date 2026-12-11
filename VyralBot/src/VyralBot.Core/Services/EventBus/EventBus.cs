@@ -71,6 +71,27 @@ public class EventBus : IEventBus, IDisposable
     /// </summary>
     public Task<Guid> SubscribeAsync<TEvent>(Func<TEvent, Task> handler, CancellationToken cancellationToken = default) where TEvent : IEvent
     {
+        // Behaviour unchanged for existing async callers (including the
+        // cancellation token being ignored, as before): registration itself
+        // is synchronous, so this completes synchronously via the shared core.
+        return Task.FromResult(SubscribeCore(handler));
+    }
+
+    /// <summary>
+    /// Synchronously subscribes to events of a specific type. Shares the one
+    /// registration core (<see cref="SubscribeCore{TEvent}"/>) with
+    /// <see cref="SubscribeAsync{TEvent}"/> — no duplicated dictionary logic.
+    /// </summary>
+    public Guid Subscribe<TEvent>(Func<TEvent, Task> handler) where TEvent : IEvent
+        => SubscribeCore(handler);
+
+    /// <summary>
+    /// The single registration core behind Subscribe and SubscribeAsync:
+    /// generates a subscription ID and stores the handler in the
+    /// per-event-type dictionary.
+    /// </summary>
+    private Guid SubscribeCore<TEvent>(Func<TEvent, Task> handler) where TEvent : IEvent
+    {
         if (handler == null) throw new ArgumentNullException(nameof(handler));
 
         var subscriptionId = Guid.NewGuid();
@@ -81,7 +102,7 @@ public class EventBus : IEventBus, IDisposable
 
         _logger.LogDebug("Subscribed to {EventType} (Subscription: {SubscriptionId})", eventType.Name, subscriptionId);
 
-        return Task.FromResult(subscriptionId);
+        return subscriptionId;
     }
 
     /// <summary>

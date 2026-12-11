@@ -59,6 +59,7 @@ public interface IEventBus
 {
     Task PublishAsync<TEvent>(TEvent @event, CancellationToken cancellationToken = default) where TEvent : IEvent;
     Task<Guid> SubscribeAsync<TEvent>(Func<TEvent, Task> handler, CancellationToken cancellationToken = default) where TEvent : IEvent;
+    Guid Subscribe<TEvent>(Func<TEvent, Task> handler) where TEvent : IEvent; // sync; default impl delegates to SubscribeAsync only if already completed
     void Unsubscribe(Guid subscriptionId);
     int SubscriptionCount { get; }
 }
@@ -68,6 +69,7 @@ public interface IEventBus
 |--------|-------------|
 | `PublishAsync<TEvent>` | Writes an event into the internal channel for asynchronous dispatch |
 | `SubscribeAsync<TEvent>` | Registers a handler for `TEvent`, returns a `Guid` subscription ID |
+| `Subscribe<TEvent>` | Synchronous registration returning the `Guid` immediately — use from constructors/sync contexts instead of blocking on `SubscribeAsync` with `.GetAwaiter().GetResult()` (sync-over-async, banned). Shares one registration core with `SubscribeAsync`; the interface default (for legacy hand-written fakes) delegates only when `SubscribeAsync` already completed, otherwise throws `NotSupportedException` |
 | `Unsubscribe(Guid)` | Removes a subscription by its ID |
 | `SubscriptionCount` | Total number of active subscriptions across all event types |
 
@@ -121,7 +123,7 @@ ConcurrentDictionary<Type, ConcurrentDictionary<Guid, Delegate>>
      Event type          Subscription ID    Handler delegate
 ```
 
-- `SubscribeAsync` generates a new `Guid`, stores the handler delegate keyed by event type and subscription ID.
+- `Subscribe` / `SubscribeAsync` share one registration core: it generates a new `Guid`, stores the handler delegate keyed by event type and subscription ID. `SubscribeAsync` wraps the core result in `Task.FromResult` (behaviour unchanged for async callers).
 - `Unsubscribe` iterates all type dictionaries to find and remove the matching subscription ID.
 - `SubscriptionCount` sums the count of all inner dictionaries.
 
