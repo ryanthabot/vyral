@@ -123,15 +123,6 @@ are as published at the time of writing and will drift.
   when wanted. Vyral's edge: Discord live chat and moderation today, plus
   embedded OBS, restreaming, the workflow marketplace and VyralDeck in the
   same free app, under one profile and wallet system across platforms.
-- **Lorr** — the brief names Lorr; no distinct, currently documented product
-  under that exact name surfaced in current public sources. The verifiable
-  lineage streamers usually mean by that name is LioranBoard, the tool
-  renamed SAMMI (covered above): beloved for moving objects around in OBS
-  and for chat-triggered custom scenes, now carried forward as SAMMI. Against
-  that lineage vyral's edge is the same as against SAMMI — broader live
-  platforms, built-in economics and moderation, restreaming and embedded
-  broadcasting, and guarded chat control of physical devices as a core flow.
-  (Flagged for the owner to confirm what "Lorr" should refer to.)
 - **Native platform points** — Twitch Channel Points, YouTube memberships
   and Super Chat/Super Stickers, and Kick's channel-points/rewards features.
   They are free, need no install, and viewers already understand them; on
