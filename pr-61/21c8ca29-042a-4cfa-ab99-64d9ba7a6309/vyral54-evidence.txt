@@ -1,0 +1,15 @@
+=== dotnet build VyralBot.sln -c Debug (VyralBot/src) ===
+Build succeeded.
+0 Error(s)
+
+=== targeted tests (ChatStoreBoundedChannelTests + AsyncFaultContainmentTests + EventBusPublishOrderingTests), after fix ===
+Passed!  - Failed:     0, Passed:    11, Skipped:     0, Total:    11, Duration: 2 s - VyralBot.UI.Tests.dll (net10.0)
+
+=== full test suite, after fix ===
+Passed!  - Failed:     0, Passed:  1710, Skipped:     3, Total:  1713, Duration: 4 m 28 s - VyralBot.UI.Tests.dll (net10.0)
+
+=== reproduction BEFORE fix (ChatStoreBoundedChannelTests, 3 tests) ===
+Failed! - Failed: 3, Passed: 0, Total: 3
+TwitchStoreWrites_AreSerializedInArrivalOrder: Expected [0,1,2,3,4,...] Actual [9,8,7,5,6,...]
+KickStoreWrites_AreSerializedInArrivalOrder: Expected [0,1,2,3,4,...] Actual [9,8,7,6,5,...]
+SafeStore_DoesNotLaunchTaskRunPerMessage: SafeStoreAsync still launches a per-message Task.Run (TwitchService.cs, KickLibChatService.cs)
