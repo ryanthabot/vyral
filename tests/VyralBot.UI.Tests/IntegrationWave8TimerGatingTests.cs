@@ -189,6 +189,13 @@ public class IntegrationWave8TimerGatingTests
         /// </summary>
         public async Task PublishChatAsync(string username, string message, string platform = "Twitch")
         {
+            // Read the target BEFORE publishing: EventBus dispatch is
+            // concurrent (issue #13), so the handler may increment the
+            // counter before a post-publish read, which would set the
+            // target one too high and time the poll out spuriously.
+            var counters = MessageCounters(Service);
+            var target = (counters.TryGetValue(platform, out var current) ? current : 0) + 1;
+
             await Bus.PublishAsync(new ChatMessageReceivedEvent
             {
                 Source = "Wave8Test",
@@ -197,9 +204,6 @@ public class IntegrationWave8TimerGatingTests
                 Username = username,
                 Message = message
             });
-
-            var counters = MessageCounters(Service);
-            var target = (counters.TryGetValue(platform, out var current) ? current : 0) + 1;
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
             while (GetCount(counters, platform) < target)
             {

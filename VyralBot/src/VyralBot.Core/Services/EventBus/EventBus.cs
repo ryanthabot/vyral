@@ -103,24 +103,32 @@ public class EventBus : IEventBus, IDisposable
 
     /// <summary>
     /// Background task that processes events from the channel.
+    /// Events are dispatched concurrently (bounded in-flight count) so one
+    /// slow handler cannot head-of-line block later events; the handler
+    /// semaphore still caps concurrent handler execution at 4.
     /// </summary>
     private async Task ProcessEventsAsync()
     {
         _logger.LogDebug("EventBus processing started");
 
+        // Dispatches currently in flight. Bounded so the reader cannot detach
+        // unboundedly far ahead of the handlers: when the bound is reached
+        // the reader pauses and events stay in the bounded channel (where
+        // DropOldest applies) instead of piling up as queued tasks.
+        var inFlight = new List<Task>();
+
         try
         {
             await foreach (var (eventInstance, eventType) in _eventChannel.Reader.ReadAllAsync(_cts.Token))
             {
-                try
+                inFlight.RemoveAll(t => t.IsCompleted);
+                if (inFlight.Count >= MaxConcurrentHandlers)
                 {
-                    await ProcessEventAsync(eventInstance, eventType);
+                    await Task.WhenAny(inFlight.ToArray());
+                    inFlight.RemoveAll(t => t.IsCompleted);
                 }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Error processing event {EventType} ({EventId})",
-                        eventType.Name, eventInstance.EventId);
-                }
+
+                inFlight.Add(ProcessEventWithLoggingAsync(eventInstance, eventType));
             }
         }
         catch (OperationCanceledException)
@@ -130,6 +138,41 @@ public class EventBus : IEventBus, IDisposable
         catch (Exception ex)
         {
             _logger.LogCritical(ex, "EventBus processing failed");
+        }
+        finally
+        {
+            // Drain dispatches still in flight (e.g. on shutdown) rather than
+            // abandoning them. Dispose's bounded Wait remains the outer guard
+            // if a handler never returns.
+            inFlight.RemoveAll(t => t.IsCompleted);
+            if (inFlight.Count > 0)
+            {
+                try
+                {
+                    await Task.WhenAll(inFlight);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Error draining in-flight EventBus dispatches");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Runs one event's dispatch, logging (but not propagating) any failure
+    /// so a single bad event can never stop the reader loop.
+    /// </summary>
+    private async Task ProcessEventWithLoggingAsync(IEvent eventInstance, Type eventType)
+    {
+        try
+        {
+            await ProcessEventAsync(eventInstance, eventType);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error processing event {EventType} ({EventId})",
+                eventType.Name, eventInstance.EventId);
         }
     }
 
@@ -153,11 +196,22 @@ public class EventBus : IEventBus, IDisposable
 
         foreach (var (subscriptionId, handler) in handlers)
         {
-            // Throttle handler execution to max 4 concurrent
-            await _handlerSemaphore.WaitAsync(_cts.Token);
-            
+            // Throttle handler execution to max 4 concurrent. The slot is
+            // acquired inside the task so dispatching an event never blocks
+            // on a busy semaphore, and a cancelled acquire cannot leak a
+            // slot acquired before the task started.
             var task = Task.Run(async () =>
             {
+                try
+                {
+                    await _handlerSemaphore.WaitAsync(_cts.Token);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                {
+                    // Bus is shutting down; queued handlers are dropped, not errors.
+                    return;
+                }
+
                 try
                 {
                     // Invoke handler asynchronously
@@ -172,10 +226,17 @@ public class EventBus : IEventBus, IDisposable
                 }
                 finally
                 {
-                    _handlerSemaphore.Release();
+                    try
+                    {
+                        _handlerSemaphore.Release();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Shutdown raced disposal of the semaphore.
+                    }
                 }
-            }, _cts.Token);
-            
+            });
+
             tasks.Add(task);
         }
 

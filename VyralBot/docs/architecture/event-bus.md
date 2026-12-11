@@ -109,7 +109,7 @@ private readonly Task _processingTask;
 |---------|-------|-------------|
 | `MaxConcurrentHandlers` | `4` | Maximum handlers executing in parallel via `SemaphoreSlim` |
 
-The background `ProcessEventsAsync` loop reads events from the channel, resolves matching subscriptions by event type, and dispatches handlers in parallel using `Task.WhenAll`. Each handler execution is gated by the `SemaphoreSlim` to cap concurrency at 4.
+The background `ProcessEventsAsync` loop reads events from the channel and dispatches each event concurrently (without awaiting its handlers), so one slow handler cannot head-of-line block later events. In-flight event dispatches are bounded (at most 4): when the bound is reached the reader pauses and events remain in the bounded channel, where DropOldest applies, rather than accumulating as queued tasks. Within an event, handlers run in parallel using `Task.WhenAll`. Each handler execution is gated by the `SemaphoreSlim` to cap concurrency at 4 concurrent handlers in total, across all in-flight events. Handler completion order across events is therefore not guaranteed; handlers that require strict ordering must serialise themselves. On shutdown the reader drains dispatches still in flight (bounded by `Dispose`'s existing wait).
 
 ### Subscription Storage
 

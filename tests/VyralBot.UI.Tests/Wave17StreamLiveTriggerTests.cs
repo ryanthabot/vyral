@@ -113,10 +113,12 @@ public class Wave17StreamLiveTriggerTests
                 TimeSpan.FromSeconds(10),
                 "exactly two transition events (live + offline)");
 
-            Assert.Equal("Twitch", received[0].Platform);
-            Assert.True(received[0].IsLive);
-            Assert.Equal("Twitch", received[1].Platform);
-            Assert.False(received[1].IsLive);
+            // Delivery order across events is not guaranteed: EventBus
+            // dispatch is concurrent (issue #13), so the offline transition
+            // may be handled before the live one. What matters here is that
+            // each transition published exactly once and repeats published none.
+            Assert.Contains(received, e => e.Platform == "Twitch" && e.IsLive);
+            Assert.Contains(received, e => e.Platform == "Twitch" && !e.IsLive);
         }
         finally
         {

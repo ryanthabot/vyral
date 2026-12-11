@@ -33,8 +33,8 @@ Channel-based event bus using `System.Threading.Channels` for decoupled communic
 - **PublishAsync:** Write `(event, typeof(TEvent))` to channel (non-blocking, fire-and-forget write)
 - **SubscribeAsync<TEvent>:** Creates new Guid, stores handler delegate keyed by event type → Guid
 - **Unsubscribe:** Iterates all type dictionaries, removes matching Guid
-- **ProcessEventsAsync:** Background `Task.Run` started in constructor, reads from channel via `ReadAllAsync`
-- **ProcessEventAsync:** For each event, snapshots all matching handlers, dispatches each via `Task.Run` + `DynamicInvoke` guarded by SemaphoreSlim, awaits all with `Task.WhenAll`
+- **ProcessEventsAsync:** Background `Task.Run` started in constructor, reads from channel via `ReadAllAsync` and dispatches each event concurrently without awaiting it, so a slow handler cannot block later events. In-flight dispatches are bounded (at most 4); beyond that the reader pauses and events stay in the bounded channel (DropOldest). On shutdown it drains in-flight dispatches.
+- **ProcessEventAsync:** For each event, snapshots all matching handlers, dispatches each via `Task.Run` + `DynamicInvoke` guarded by SemaphoreSlim (max 4 concurrent handlers across all events), awaits all with `Task.WhenAll`. Cross-event completion order is not guaranteed.
 - **Dispose:** Cancels CancellationTokenSource, completes channel writer, waits up to 5 seconds for processing task
 
 ---
