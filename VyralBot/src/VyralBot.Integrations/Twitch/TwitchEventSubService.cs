@@ -22,6 +22,13 @@ public class TwitchEventSubService : ITwitchEventSubService
     private readonly IDataService _dataService;
     private readonly EventSubWebsocketClient _eventSubClient;
     private readonly TwitchAPI _twitchApi;
+
+    // Serialises the follower/subscriber counter read-modify-write (#55).
+    // Handlers run concurrently as fire-and-forget, so two simultaneous
+    // follows (or subscribes) could otherwise read the same count across
+    // the Get/Update awaits and both write count+1, losing an increment.
+    // Only the RMW is gated; event publishing stays outside it.
+    private readonly SemaphoreSlim _counterGate = new(1, 1);
     private bool _isConnected;
     private string? _userId;
     private string? _accessToken;
@@ -253,23 +260,40 @@ public class TwitchEventSubService : ITwitchEventSubService
     }
 
     // Event Handlers
+    /// <summary>
+    /// Serialised read-modify-write increment of a persisted counter
+    /// variable (#55). The gate is held across both awaits so concurrent
+    /// handlers cannot interleave between the read and the write; faults
+    /// are caught and logged here (as before), never escaping to
+    /// <see cref="SafeHandleAsync"/>.
+    /// </summary>
+    private async Task IncrementCounterAsync(string variableName)
+    {
+        await _counterGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var currentVar = await _dataService.GetVariableByNameAsync(variableName);
+            if (currentVar?.Value != null && int.TryParse(currentVar.Value, out var count))
+            {
+                await _dataService.UpdateVariableValueAsync(variableName, (count + 1).ToString());
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to update {Variable} variable", variableName);
+        }
+        finally
+        {
+            _counterGate.Release();
+        }
+    }
+
     private async Task OnChannelFollow(object? sender, ChannelFollowArgs e)
     {
         // Note: EventSub doesn't provide follower count in the event
         // Would need to query Twitch API separately to get current count
         // For now, just increment existing value if present
-        try
-        {
-            var currentVar = await _dataService.GetVariableByNameAsync("twitch-followercount");
-            if (currentVar?.Value != null && int.TryParse(currentVar.Value, out var count))
-            {
-                await _dataService.UpdateVariableValueAsync("twitch-followercount", (count + 1).ToString());
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to update twitch-followercount variable");
-        }
+        await IncrementCounterAsync("twitch-followercount");
 
         var evt = new TwitchFollowEvent
         {
@@ -288,18 +312,7 @@ public class TwitchEventSubService : ITwitchEventSubService
         // Note: EventSub doesn't provide subscriber count in the event
         // Would need to query Twitch API separately to get current count
         // For now, just increment existing value if present
-        try
-        {
-            var currentVar = await _dataService.GetVariableByNameAsync("twitch-subscribercount");
-            if (currentVar?.Value != null && int.TryParse(currentVar.Value, out var count))
-            {
-                await _dataService.UpdateVariableValueAsync("twitch-subscribercount", (count + 1).ToString());
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to update twitch-subscribercount variable");
-        }
+        await IncrementCounterAsync("twitch-subscribercount");
 
         var evt = new TwitchSubscribeEvent
         {
@@ -443,6 +456,7 @@ public class TwitchEventSubService : ITwitchEventSubService
     {
         // Note: Cannot unsubscribe lambda event handlers
         // The EventSubWebsocketClient will be disposed by DI container
+        _counterGate.Dispose();
         _logger.LogInformation("TwitchEventSubService disposed");
     }
 }
