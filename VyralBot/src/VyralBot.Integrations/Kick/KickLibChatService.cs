@@ -5,6 +5,7 @@ using KickLib.Client.Models.Args;
 using Microsoft.Extensions.Logging;
 using System.Net.Http;
 using System.Text.Json;
+using System.Threading.Channels;
 using VyralBot.Core.Models;
 using VyralBot.Core.Services;
 using VyralBot.Core.Services.Chat;
@@ -27,6 +28,29 @@ public class KickLibChatService : IKickService, IDisposable
     private readonly IDataService _dataService;
     private readonly IEventBus _eventBus;
     private readonly IChatMessageStore? _chatMessageStore;
+
+    /// <summary>
+    /// Bounded chat-store queue (#54): SafeStoreAsync only enqueues here
+    /// (non-blocking TryWrite); one background consumer drains it serially.
+    /// Under sustained overload the OLDEST pending write is dropped instead
+    /// of queueing unbounded thread-pool work.
+    /// </summary>
+    private const int ChatStoreQueueCapacity = 1024;
+
+    // Fully qualified: this class has a string `Channel` property.
+    private readonly System.Threading.Channels.Channel<ChatStoreItem> _storeQueue =
+        System.Threading.Channels.Channel.CreateBounded<ChatStoreItem>(new BoundedChannelOptions(ChatStoreQueueCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleWriter = false,
+            SingleReader = true
+        });
+
+    private readonly CancellationTokenSource _storeShutdownCts = new();
+    private readonly Task? _storeConsumerTask;
+
+    private sealed record ChatStoreItem(string Platform, string Channel, IEvent Event);
+
     private readonly IKickClient _kickClient;
     private readonly IKickApi _kickApi;
 
@@ -51,6 +75,13 @@ public class KickLibChatService : IKickService, IDisposable
         _dataService = dataService;
         _eventBus = eventBus;
         _chatMessageStore = chatMessageStore;
+
+        // Single chat-store consumer (#54): started only when a store is
+        // present; it is the ONLY task that ever calls the store.
+        if (_chatMessageStore != null)
+        {
+            _storeConsumerTask = Task.Run(StoreWritesLoopAsync);
+        }
 
         // Create KickLib client (no authentication needed for reading chat)
         _kickClient = new KickClient(_logger);
@@ -490,29 +521,61 @@ public class KickLibChatService : IKickService, IDisposable
     }
 
     /// <summary>
-    /// Persists a chat event to the message store without blocking the Pusher callback
-    /// thread, swallowing and logging failures.
+    /// Enqueues a chat event for persistence without blocking the Pusher
+    /// callback thread (#54). This is a non-blocking TryWrite to the bounded
+    /// DropOldest store queue: it never spawns a task per message and never
+    /// blocks; under sustained overload the oldest PENDING write is dropped
+    /// instead of queueing unboundedly. The single background consumer
+    /// (<see cref="StoreWritesLoopAsync"/>) performs the real SQLite I/O
+    /// serially in arrival order — no per-message Task.Run racing the other
+    /// writes (the pre-#54 behaviour) — and logs failures exactly as the old
+    /// per-message task did, so a faulted write is never lost silently and
+    /// never faults the consumer or the caller.
     /// </summary>
     private void SafeStoreAsync(string platform, IEvent evt)
     {
-        if (_chatMessageStore == null)
+        if (_chatMessageStore == null || _disposed)
         {
             return;
         }
 
-        var store = _chatMessageStore;
-        var channel = _currentChannel ?? "Unknown";
-        _ = Task.Run(async () =>
+        // TryWrite returns false only once the queue is completed (Dispose);
+        // with DropOldest it otherwise always succeeds without blocking.
+        _storeQueue.Writer.TryWrite(new ChatStoreItem(platform, _currentChannel ?? "Unknown", evt));
+    }
+
+    /// <summary>
+    /// Single-consumer store loop (#54): drains <see cref="_storeQueue"/>
+    /// serially, awaiting each store write in arrival order. A faulting
+    /// write is caught and logged (same message as the old per-message
+    /// Task.Run) and the loop continues with the next item.
+    /// </summary>
+    private async Task StoreWritesLoopAsync()
+    {
+        var store = _chatMessageStore!;
+
+        try
         {
-            try
+            await foreach (var item in _storeQueue.Reader.ReadAllAsync(_storeShutdownCts.Token).ConfigureAwait(false))
             {
-                await store.AddAsync(platform, channel, evt);
+                try
+                {
+                    await store.AddAsync(item.Platform, item.Channel, item.Event).ConfigureAwait(false);
+                }
+                catch (Exception storeEx)
+                {
+                    _logger.LogError(storeEx, "❌ Failed to store {Event} in the message store", item.Event.GetType().Name);
+                }
             }
-            catch (Exception storeEx)
-            {
-                _logger.LogError(storeEx, "❌ Failed to store {Event} in the message store", evt.GetType().Name);
-            }
-        });
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown (Dispose cancels the token) - fall through.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ Kick chat-store consumer loop terminated unexpectedly");
+        }
     }
 
     #endregion
@@ -854,6 +917,20 @@ public class KickLibChatService : IKickService, IDisposable
             if (_kickClient.IsConnected)
             {
                 _kickClient.DisconnectAsync().GetAwaiter().GetResult();
+            }
+
+            // Stop the chat-store consumer (#54): complete the queue and
+            // cancel the loop WITHOUT waiting for it (no shutdown hang); the
+            // background consumer observes the cancellation and ends on its
+            // own. Any still-queued writes are dropped.
+            try
+            {
+                _storeQueue.Writer.TryComplete();
+                _storeShutdownCts.Cancel();
+            }
+            catch (Exception storeEx)
+            {
+                _logger.LogWarning(storeEx, "Error stopping Kick chat-store consumer");
             }
 
             _disposed = true;
