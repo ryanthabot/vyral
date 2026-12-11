@@ -9,12 +9,19 @@ LAN-only by design; every session is authenticated with a paired-device token.
 |---|---|---|
 | `GET /vyraldeck/info` | none | `{app:"VyralDeck", serverName, protocol, tcpPort, discoveryPort, pairedDevices}` |
 | `POST /vyraldeck/pair` | PIN | body `{pin, deviceName}` → `{ok:true, token, serverName, protocol}` or 403 `{ok:false, error}` (rate-limited: 5 failures/min) |
-| `GET /vyraldeck/ws?token=…` | token | the session WebSocket (401 when the token is unknown) |
+| `GET /vyraldeck/ws?token=…` | token | the session WebSocket (401 when the token is unknown); offer the `vyraldeck` subprotocol — the server echoes it when offered (see below) |
 | UDP :5198 | none | client broadcasts `VYRALDECK_DISCOVER` → server replies `{app:"VyralDeck", serverName, tcpPort}` |
 
 ## WebSocket messages
 
 All messages are single-frame JSON objects with a `type` field (camelCase keys).
+
+**Subprotocol handshake.** The client offers the `vyraldeck` WebSocket
+subprotocol (`Sec-WebSocket-Protocol: vyraldeck`). When the client offers it
+(matched case-insensitively), the server echoes `vyraldeck` back in the
+handshake reply; when the client offers no subprotocol, the handshake
+completes with none selected. Offer it: strict clients (e.g. browsers) may
+refuse a handshake that ignores an offered subprotocol.
 
 Server → client:
 
@@ -26,11 +33,27 @@ Server → client:
 
 { "type": "config", "layout": { … } }          // layout changed (phone or desktop edit)
 { "type": "state",  "state": { … } }           // live flags pushed on live/offline; context keys also refresh on a periodic pump (deduped)
-{ "type": "press_result", "buttonId": "…", "ok": true, "message": "✅ Clip created." }
+{ "type": "press_result", "buttonId": "…", "ok": true, "message": "✅ Clip created." }   // saved-button press (buttonId present)
+{ "type": "press_result", "ok": false, "message": "Unknown action 'Foo'." }               // ad-hoc action — no buttonId field
 { "type": "config_saved", "ok": true }
 { "type": "pong" }
 { "type": "error", "message": "…" }
 ```
+
+`press_result` has two shapes, depending on which client message it answers:
+
+- **Saved-button press** (client `press`): the frame includes `buttonId`,
+  echoing the pressed button — both on the button-not-found failure
+  (`ok:false`, "Button not found …") and on an executed press
+  (`ok`/`message` taken from the action result).
+- **Ad-hoc action** (client `action`, e.g. the mobile Tools tab — no saved
+  button): the frame **omits `buttonId` entirely**, both when the action-type
+  name is unknown (`ok:false`, "Unknown action '…'.") and when it executed
+  (`ok`/`message` from the action result).
+
+The remaining fields are the same on both paths: `ok` (boolean) and
+`message` (result/failure text). Treat `buttonId` as optional — use it to
+correlate a result with a button only when it is present.
 
 Client → server:
 
