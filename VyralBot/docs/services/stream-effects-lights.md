@@ -14,17 +14,32 @@ LIFX cloud style).
 - `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the flash debounce lock (one flash loop at a time — concurrent triggers are dropped, not queued)
 - `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`
 - `src/VyralBot.UI/Services/StreamEffectSubscriber.cs` — EventBus subscriber: `StreamEffectEvent` → `ILightsClient` / `IStreamDeckService`; started once at app startup, never throws
-- `src/VyralBot.Core/Services/StreamEffects/` — `StreamEffectEvent`, `StreamEffectPayloads`, `StreamEffectCommandRouter` (tier-gated `!flashlights` / `!lightson` / `!lightsoff` / `!streamdeck`, audited to ModActions)
+- `src/VyralBot.Core/Services/StreamEffects/` — `StreamEffectEvent`, `StreamEffectPayloads`, `StreamEffectCommandRouter` (`!flashlights` requires Mod, `!lightson`/`!lightsoff` require SeniorMod, `!streamdeck` requires Admin — see Discord gating below; audited to ModActions)
 
 ## How it works
 1. **Config** (per-profile config KV, category `StreamEffects`):
    `Lights.Provider`, `Lights.Hue.BridgeIp`, `Lights.Hue.AppKey`,
    `Lights.Hue.LightIds` (CSV), `Lights.Webhook.Url`, `Lights.Webhook.Token`,
    `Lights.Flash.Times`, `Lights.Flash.IntervalMs`, `Lights.Flash.Color`,
-   `StreamDeck.Actions`. Load/save round-trip via
+   `StreamDeck.Actions`. Defaults when a key is missing/empty (and, for the
+   two ints, unparseable), from `StreamEffectsConfigService`
+   (`DefaultProvider` / `DefaultFlashTimes` / `DefaultFlashIntervalMs` /
+   `DefaultFlashColor`): provider **None**, flash times **5**, flash
+   interval **250ms**, flash colour **#FF00AA**. Load/save round-trip via
    `StreamEffectsConfigService.GetSnapshotAsync` / `SaveSnapshotCoreSettingsAsync`;
    the Hue app key and webhook token are DPAPI-wrapped at rest by that facade
    (see Security).
+   - **Hue clamps its flash inputs** (`HueLightsClient.FlashAsync`):
+     times ≤ 0 falls back to the configured default (5 when none is wired),
+     then times is clamped to **1–20**; an interval < 50ms becomes 250ms,
+     then the interval is clamped to **50–5000ms**.
+   - **The webhook provider does not clamp** (`WebhookLightsClient.FlashAsync`):
+     it sends times/intervalMs **raw** — exactly as passed — in its JSON
+     payload (`{action:"flash", color, times, intervalMs}`), so e.g.
+     times 100 / interval 10 go out as 100 / 10. The only transformation is
+     non-positive values: times ≤ 0 or intervalMs ≤ 0 are sent as `null`.
+     The same Settings values therefore behave differently per provider:
+     clamped on Hue, passed through raw on webhook.
 2. **Hue discovery/pairing** (Settings page): Discover calls
    `https://discovery.meethue.com` (manual IP entry as fallback — no local
    SSDP/mDNS scan); Pair POSTs `{"devicetype":"vyralbot#streamfx"}` to
@@ -33,12 +48,63 @@ LIFX cloud style).
 3. **Triggers** (all funnel into the single `ILightsClient` singleton):
    - VyralDeck buttons `LightsFlash` / `LightsPower` → `DeckActionExecutor`
    - Discord mod commands (both `ModCommandEngine` and
-     `StreamEffectCommandRouter` entry points) → `StreamEffectEvent` on the
-     EventBus → `StreamEffectSubscriber`
+     `StreamEffectCommandRouter` entry points; tier and channel gating in
+     **Discord gating** below) → `StreamEffectEvent` on the EventBus →
+     `StreamEffectSubscriber`
    - Settings → Stream FX → Test Flash
 4. **Error handling**: provider offline → friendly `⚠️/❌` result string (never
    an exception); HTTP timeout is 5s so a dead bridge fails fast; a failed or
    cancelled flash still attempts to restore the pre-flash light state.
+
+### Discord gating (tiers and channels)
+
+Both Discord entry points build the same `StreamEffectEvent` via
+`StreamEffectPayloads.Build` and gate on the caller's effective tier,
+resolved by `IModTierResolver.ResolveTierAsync` (explicit assignment and/or
+Discord-role→tier mapping) against the `ModTiers` ladder
+(TrialMod rank 0 < Mod rank 1 < SeniorMod rank 2 < Admin rank 3, cumulative —
+TrialMod may run none of these four verbs):
+
+| Verb | Minimum tier |
+|---|---|
+| `flashlights` | Mod |
+| `lightson` | SeniorMod |
+| `lightsoff` | SeniorMod |
+| `streamdeck` | Admin |
+
+- **Direct commands** (`!flashlights` / `!lightson` / `!lightsoff` /
+  `!streamdeck`, optional `!`/`.` prefix) via `StreamEffectCommandRouter`:
+  a caller below the minimum gets
+  `⛔ {username}, '{verb}' requires {MinimumTier} tier or higher.` (for
+  example `requires Mod tier or higher`) — no event is published and nothing
+  is audited. An allowed run audits first (`streamfx:<verb>` in ModActions,
+  channel id as the target), then publishes the event.
+- **`!mod <verb>`** via `ModCommandEngine`: no resolved tier →
+  `❌ You are not a moderator.`; below the minimum →
+  `❌ '{verb}' requires {MinimumTier} or higher.` (note: no word "tier").
+  Executed runs are audited with the bare verb as the action.
+
+Channel restrictions are enforced at the entry points, not in the router
+itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
+
+- **Direct commands** (`ChatViewModel.TryHandleStreamEffectCommandAsync`):
+  guild-only — a DM (empty `GuildId`) is silently ignored, firing nothing
+  and sending no denial reply. The channel must also pass
+  `IsStreamEffectChannelAsync`: an empty channel never passes; otherwise it
+  passes when no connected-channel service is wired, or
+  `IConnectedChannelService.AcceptsCommandsAsync` accepts it (nothing
+  configured → every channel accepted, legacy rule; once configured, only
+  monitoring-enabled channels tagged Moderation or Admin), or it is the
+  configured mod channel (`Mod.ChannelId` config, falling back to the
+  primary bot's `DiscordBots.ModChannelId`). Anything else silently falls
+  through to other handlers.
+- **`!mod <verb>`** (`ModCommandEngine.HandleMessageAsync`): inert when no
+  mod channel is configured, and only the configured mod channel itself
+  (same `Mod.ChannelId` → `ModChannelId` resolution) carries `!mod`
+  commands — any other channel is silently dropped. (The App wiring
+  pre-filters to the mod channel or an `AcceptsCommandsAsync` channel, but
+  the engine then re-checks the exact mod channel, so `!mod` stream verbs
+  effectively run in the mod channel only.)
 
 ## Not implemented (honest gaps)
 - **No stream-event hooks**: follow/sub/raid events do NOT trigger light FX.
