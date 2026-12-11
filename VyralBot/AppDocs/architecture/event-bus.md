@@ -36,11 +36,11 @@ ChatEventSettingsService (ProfileSwitchedEvent → cache invalidation)
 
 | Producer | Events |
 |---|---|
-| `TwitchService` + `LightweightTwitchIrc` | `TwitchChatMessageEvent` and `ChatMessageReceivedEvent` (both published fire-and-forget — a former synchronous publish stalled the IRC read loop) |
+| `TwitchService` + `LightweightTwitchIrc` | `TwitchChatMessageEvent` and `ChatMessageReceivedEvent` (both published directly from the IRC callback, in arrival order — the channel write is non-blocking; a former `.GetResult()` publish stalled the read loop, #33) |
 | `TwitchEventSubService` | `TwitchFollowEvent`, `TwitchSubscribeEvent`, `TwitchResubEvent`, `TwitchGiftSubEvent`, `TwitchRaidEvent`, `TwitchCheerEvent`, `TwitchChannelPointsEvent`, `TwitchChannelPointsRedeemEvent` |
 | `KickLibChatService` (Pusher) | `KickChatMessageEvent` and `ChatMessageReceivedEvent` (MessageId `"kick:{id}"` for dedupe), `KickFollowEvent`, `KickSubscribeEvent`, `KickGiftSubEvent`, `KickHostEvent`, `KickKicksGiftedEvent`, `KickRewardRedeemedEvent`, `KickStreamStatusEvent`, `PlatformConnectionChangedEvent`; some events additionally emit a synthesized bot-authored `KickChatMessageEvent` for chat display |
 | `YouTubeChatService` | `YouTubeChatMessageEvent` and `ChatMessageReceivedEvent` (MessageId `"youtube:{id}"`), `PlatformConnectionChangedEvent` |
-| `DiscordService` (Discord.Net gateway — N instances, one per managed bot) | `DiscordChatMessageEvent` (guild/channel names, mod/broadcaster flags, **`BotId`** identifying the publishing instance) and `ChatMessageReceivedEvent` (Platform `"Discord"`, MessageId `"discord:{id}"`, no bot id) — both published fire-and-forget — plus `PlatformConnectionChangedEvent` on connect/disconnect |
+| `DiscordService` (Discord.Net gateway — N instances, one per managed bot) | `DiscordChatMessageEvent` (guild/channel names, mod/broadcaster flags, **`BotId`** identifying the publishing instance) and `ChatMessageReceivedEvent` (Platform `"Discord"`, MessageId `"discord:{id}"`, no bot id) — both published inline in arrival order, typed first (#33) — plus `PlatformConnectionChangedEvent` on connect/disconnect |
 | `WebhooksController` (Kestrel) | `KickFollowEvent`, `KickSubscribeEvent`, `KickGiftSubEvent`, and synthesized `KickChatMessageEvent`s for unfollows / stream status / moderation / kicks-gifted |
 | `EventTestingViewModel` | Any of the above, with realistic synthetic payloads — see [Event Testing](../chat-features/event-testing.md) |
 | `ProfileService` | `ProfileSwitchedEvent` (drives hot profile switching) |
@@ -68,9 +68,9 @@ Some producers also write [variables](../chat-features/variables.md) directly as
 
 `ChatMessageReceivedEvent` ([ChatMessageReceivedEvent.cs](../../src/VyralBot.Core/Models/ChatMessageReceivedEvent.cs)) is the generic "a chat message arrived" event that `ChatViewModel.OnChatMessageReceivedAsync` (`ChatViewModel.cs:3166`) consumes. That handler is the orchestrator for the entire command pipeline: `CommandService` (`!commands`), currency/giveaway/poll/watchtime/quote chat commands, watchtime activity tracking, and chat-activity currency.
 
-Since the 2026-08-15 fix, **all chat integrations publish it** — `TwitchService.OnMessageReceived`, `KickLibChatService.OnChatMessage` (MessageId `"kick:{id}"`), the `YouTubeChatService` polling loop (`"youtube:{id}"`), and `DiscordService.OnMessageReceivedAsync` (`"discord:{id}"`, Platform `"Discord"`) — fire-and-forget alongside their typed events. The consumer dedupes by `MessageId` (Kick's Pusher + webhook double delivery is safe) and skips the bot's own echoed messages. This was previously the single biggest wiring gap in the app (KI-1, resolved); see the [known issues ledger](../reference/known-issues.md) and [Commands](../chat-features/commands.md).
+Since the 2026-08-15 fix, **all chat integrations publish it** — `TwitchService.OnMessageReceived`, `KickLibChatService.OnChatMessage` (MessageId `"kick:{id}"`), the `YouTubeChatService` polling loop (`"youtube:{id}"`), and `DiscordService.OnMessageReceivedAsync` (`"discord:{id}"`, Platform `"Discord"`) — published inline in arrival order alongside their typed events (typed first, #33). The consumer dedupes by `MessageId` (Kick's Pusher + webhook double delivery is safe) and skips the bot's own echoed messages. This was previously the single biggest wiring gap in the app (KI-1, resolved); see the [known issues ledger](../reference/known-issues.md) and [Commands](../chat-features/commands.md).
 
-**Per-origin Discord routing.** With multiple Discord bots (2026-08-16), each `DiscordService` tags its typed `DiscordChatMessageEvent` with its `BotId` (the `DiscordBots` row id, or `"primary"` for the setup wizard's singleton), but the generic `ChatMessageReceivedEvent` carries no origin. `ChatViewModel` bridges the two: the typed handler records message-id→bot-id in a bounded map *before* anything else, and the generic handler looks the origin up by `MessageId` to route the reply through the receiving bot and to apply per-bot command filtering (`CommandContext.DiscordBotId`). Because both events are published concurrently, the generic handler can rarely lose that race and falls back to the Primary bot — a safe degradation (KI-38).
+**Per-origin Discord routing.** With multiple Discord bots (2026-08-16), each `DiscordService` tags its typed `DiscordChatMessageEvent` with its `BotId` (the `DiscordBots` row id, or `"primary"` for the setup wizard's singleton), but the generic `ChatMessageReceivedEvent` carries no origin. `ChatViewModel` bridges the two: the typed handler records message-id→bot-id in a bounded map *before* anything else, and the generic handler looks the origin up by `MessageId` to route the reply through the receiving bot and to apply per-bot command filtering (`CommandContext.DiscordBotId`). Both events are published inline in arrival order (typed first, #33), so the generic handler no longer loses that race; it can still miss only if the bounded map evicted the id, falling back to the Primary bot — a safe degradation (KI-38).
 
 ## Files & Code
 
@@ -94,7 +94,7 @@ public record TwitchCheerEvent : EventBase
     public int Bits { get; init; }
 }
 
-// Publishing (producer side — fire-and-forget is fine; the channel write is non-blocking)
+// Publishing (producer side — call/await PublishAsync directly; the channel write is non-blocking and synchronous in the normal path, so no Task.Run wrapper is needed, #33)
 await _eventBus.PublishAsync(new TwitchCheerEvent
 {
     Username = message.Username,
@@ -146,7 +146,7 @@ foreach (var (subscriptionId, handler) in handlers)
 ## Gotchas
 
 - **Events can be silently dropped.** With 500 capacity and DropOldest, a burst faster than four handlers can drain will lose the oldest events — sounds/alerts/currency for those events never fire. There is no drop counter or warning surfaced anywhere.
-- **`ChatMessageReceivedEvent` is published by all four chat integrations** (Twitch, Kick, YouTube, and Discord — KI-1 resolved 2026-08-15); the command pipeline it feeds is live. On Discord the typed twin event carries the `BotId` origin; the generic one does not, and the message-id bridge in ChatViewModel can rarely lose the race (KI-38).
+- **`ChatMessageReceivedEvent` is published by all four chat integrations** (Twitch, Kick, YouTube, and Discord — KI-1 resolved 2026-08-15); the command pipeline it feeds is live. On Discord the typed twin event carries the `BotId` origin; the generic one does not, and the message-id bridge in ChatViewModel depends on the typed event arriving first — guaranteed since #33 publishes inline in arrival order (typed first); only bounded-map eviction can still force the Primary fallback (KI-38).
 - **Exact-type matching cuts both ways** — adding a new event subtype without also publishing/subscribing it explicitly produces silently dead wiring, the same failure mode as the generic event.
 - **Handler order is not guaranteed.** Handlers run as concurrent `Task.Run` work items; anything requiring ordering across handlers must not rely on subscription order.
 - **`DynamicInvoke` reflection overhead** per handler is acceptable at chat scale but is not free; hot paths feel it at high message rates.

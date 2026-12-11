@@ -680,7 +680,7 @@ public class YouTubeChatService : IYouTubeService, IDisposable
         // empty-message gate below so it fires exactly once per event.
         if (messageType is "newSponsorEvent" or "memberMilestoneChatEvent")
         {
-            PublishMembershipEvent(messageType, channelId, displayName, snippet);
+            await PublishMembershipEventAsync(messageType, channelId, displayName, snippet);
         }
 
         // Super Chats / Super Stickers (YouTube's cheer equivalent) likewise
@@ -689,7 +689,7 @@ public class YouTubeChatService : IYouTubeService, IDisposable
         // display string. Same fire-before-the-gate pattern as membership.
         if (messageType is "superChatEvent" or "superStickerEvent")
         {
-            PublishSuperChatEvent(messageType, channelId, displayName, snippet, publishedAt);
+            await PublishSuperChatEventAsync(messageType, channelId, displayName, snippet, publishedAt);
         }
 
         if (string.IsNullOrEmpty(messageText))
@@ -712,19 +712,19 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             LiveChatId = _liveChatId
         };
 
-        // Publish to EventBus (fire-and-forget to avoid blocking poll thread)
-        _ = Task.Run(async () =>
+        // Publish inline, in arrival order (typed before generic): this handler
+        // is already async and PublishAsync is a non-blocking channel write
+        // (DropOldest, synchronous in the normal path), so awaiting it does not
+        // block the poll thread on handlers — Task.Run only lost the order (#33).
+        try
         {
-            try
-            {
-                await _eventBus.PublishAsync(chatEvent);
-                _logger.LogDebug("✅ Published YouTubeChatMessageEvent from {Username}", displayName);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "❌ Failed to publish YouTubeChatMessageEvent for {Username}", displayName);
-            }
-        });
+            await _eventBus.PublishAsync(chatEvent).ConfigureAwait(false);
+            _logger.LogDebug("✅ Published YouTubeChatMessageEvent from {Username}", displayName);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ Failed to publish YouTubeChatMessageEvent for {Username}", displayName);
+        }
 
         // Also publish the platform-agnostic chat message event so unified
         // pipelines (commands, currency, giveaways, polls, watchtime) run for
@@ -746,18 +746,15 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             MessageId = string.IsNullOrEmpty(messageId) ? null : $"youtube:{messageId}"
         };
 
-        _ = Task.Run(async () =>
+        try
         {
-            try
-            {
-                await _eventBus.PublishAsync(genericEvent);
-                _logger.LogDebug("✅ Published ChatMessageReceivedEvent from YouTube user {Username}", displayName);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "❌ Failed to publish ChatMessageReceivedEvent for {Username}", displayName);
-            }
-        });
+            await _eventBus.PublishAsync(genericEvent).ConfigureAwait(false);
+            _logger.LogDebug("✅ Published ChatMessageReceivedEvent from YouTube user {Username}", displayName);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ Failed to publish ChatMessageReceivedEvent for {Username}", displayName);
+        }
 
         // Store in database
         if (_platform?.YoutubeChatEnabled ?? true)
@@ -781,10 +778,11 @@ public class YouTubeChatService : IYouTubeService, IDisposable
     /// <summary>
     /// Publishes a structured <see cref="YouTubeMembershipEvent"/> for a new-member
     /// ("newSponsorEvent") or member-milestone ("memberMilestoneChatEvent") live chat
-    /// event. Fire-and-forget on the thread pool with the same try/catch logging the
-    /// chat message publishes use, so a publish failure never breaks the poll loop.
+    /// event. Awaited inline by the (already async) poll handler with the same
+    /// try/catch logging the chat message publishes use, so a publish failure never
+    /// breaks the poll loop and enqueue order matches arrival order (#33).
     /// </summary>
-    private void PublishMembershipEvent(string messageType, string channelId, string displayName, JsonElement snippet)
+    private async Task PublishMembershipEventAsync(string messageType, string channelId, string displayName, JsonElement snippet)
     {
         // newSponsorEvent → newSponsorDetails.memberLevelName;
         // memberMilestoneChatEvent → memberMilestoneChatDetails.memberLevelName.
@@ -807,29 +805,27 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             IsMilestone = messageType == "memberMilestoneChatEvent"
         };
 
-        _ = Task.Run(async () =>
+        try
         {
-            try
-            {
-                await _eventBus.PublishAsync(membershipEvent);
-                _logger.LogDebug("✅ Published YouTubeMembershipEvent for {Username} (milestone: {IsMilestone}, level: {Level})",
-                    displayName, membershipEvent.IsMilestone, membershipEvent.Level);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "❌ Failed to publish YouTubeMembershipEvent for {Username}", displayName);
-            }
-        });
+            await _eventBus.PublishAsync(membershipEvent).ConfigureAwait(false);
+            _logger.LogDebug("✅ Published YouTubeMembershipEvent for {Username} (milestone: {IsMilestone}, level: {Level})",
+                displayName, membershipEvent.IsMilestone, membershipEvent.Level);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ Failed to publish YouTubeMembershipEvent for {Username}", displayName);
+        }
     }
 
     /// <summary>
     /// Publishes a structured <see cref="YouTubeSuperChatEvent"/> for a Super Chat
     /// ("superChatEvent") or Super Sticker ("superStickerEvent") live chat event —
-    /// YouTube's cheer equivalent. Fire-and-forget on the thread pool with the same
-    /// try/catch logging the chat message publishes use, so a publish failure never
-    /// breaks the poll loop.
+    /// YouTube's cheer equivalent. Awaited inline by the (already async) poll
+    /// handler with the same try/catch logging the chat message publishes use, so a
+    /// publish failure never breaks the poll loop and enqueue order matches
+    /// arrival order (#33).
     /// </summary>
-    private void PublishSuperChatEvent(string messageType, string channelId, string displayName, JsonElement snippet, DateTime? publishedAt)
+    private async Task PublishSuperChatEventAsync(string messageType, string channelId, string displayName, JsonElement snippet, DateTime? publishedAt)
     {
         // superChatEvent → superChatDetails; superStickerEvent → superStickerDetails.
         var details = messageType == "superChatEvent"
@@ -884,19 +880,16 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             CheeredAt = publishedAt
         };
 
-        _ = Task.Run(async () =>
+        try
         {
-            try
-            {
-                await _eventBus.PublishAsync(superChatEvent);
-                _logger.LogDebug("✅ Published YouTubeSuperChatEvent for {Username} ({Amount} {Currency}, sticker: {IsSticker})",
-                    displayName, superChatEvent.AmountDisplayString, superChatEvent.Currency, superChatEvent.IsSuperSticker);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "❌ Failed to publish YouTubeSuperChatEvent for {Username}", displayName);
-            }
-        });
+            await _eventBus.PublishAsync(superChatEvent).ConfigureAwait(false);
+            _logger.LogDebug("✅ Published YouTubeSuperChatEvent for {Username} ({Amount} {Currency}, sticker: {IsSticker})",
+                displayName, superChatEvent.AmountDisplayString, superChatEvent.Currency, superChatEvent.IsSuperSticker);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ Failed to publish YouTubeSuperChatEvent for {Username}", displayName);
+        }
     }
 
     /// <summary>

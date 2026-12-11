@@ -468,23 +468,25 @@ public class KickLibChatService : IKickService, IDisposable
     #region Safe publish / store helpers
 
     /// <summary>
-    /// Publishes an event to the EventBus without blocking the Pusher callback thread,
-    /// swallowing and logging failures (a publish must never break the websocket handlers).
+    /// Publishes an event to the EventBus without blocking the Pusher callback
+    /// thread on handler execution, swallowing and logging failures (a publish
+    /// must never break the websocket handlers). Call sites invoke it directly
+    /// from the sync callbacks (no Task.Run): PublishAsync is a non-blocking
+    /// channel write that completes synchronously in the normal path, so the
+    /// enqueue happens on the callback thread, in callback order, before this
+    /// helper's first await that could suspend (#33).
     /// </summary>
-    private void SafePublishAsync<TEvent>(TEvent evt, string name) where TEvent : IEvent
+    private async Task SafePublishAsync<TEvent>(TEvent evt, string name) where TEvent : IEvent
     {
-        _ = Task.Run(async () =>
+        try
         {
-            try
-            {
-                await _eventBus.PublishAsync(evt);
-                _logger.LogDebug("✅ Published {Event} to EventBus", name);
-            }
-            catch (Exception pubEx)
-            {
-                _logger.LogError(pubEx, "❌ Failed to publish {Event} to EventBus", name);
-            }
-        });
+            await _eventBus.PublishAsync(evt).ConfigureAwait(false);
+            _logger.LogDebug("✅ Published {Event} to EventBus", name);
+        }
+        catch (Exception pubEx)
+        {
+            _logger.LogError(pubEx, "❌ Failed to publish {Event} to EventBus", name);
+        }
     }
 
     /// <summary>
@@ -540,9 +542,10 @@ public class KickLibChatService : IKickService, IDisposable
             MessageId = string.IsNullOrEmpty(msg.Id) ? null : msg.Id
         };
 
-        // Publish to EventBus (triggers ChatViewModel, TriggerEngine, etc.)
-        // SafePublishAsync offloads to avoid blocking the Pusher event thread
-        SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
+        // Publish to EventBus (triggers ChatViewModel, TriggerEngine, etc.).
+        // SafePublishAsync is invoked directly: its channel write enqueues
+        // synchronously in callback order without blocking this thread on handlers.
+        _ = SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
 
         // Also publish the platform-agnostic chat message event so unified
         // pipelines (commands, currency, giveaways, polls, watchtime) run for
@@ -562,7 +565,7 @@ public class KickLibChatService : IKickService, IDisposable
             MessageId = string.IsNullOrEmpty(msg.Id) ? null : $"kick:{msg.Id}"
         };
 
-        SafePublishAsync(genericEvent, nameof(ChatMessageReceivedEvent));
+        _ = SafePublishAsync(genericEvent, nameof(ChatMessageReceivedEvent));
 
         // Store in database (always store for history, regardless of KickChatEnabled)
         SafeStoreAsync("Kick", chatEvent);
@@ -591,7 +594,7 @@ public class KickLibChatService : IKickService, IDisposable
             UserId = "0", // KickLib's SubscriptionEvent doesn't provide user ID
             MonthsSubscribed = sub.Months
         };
-        SafePublishAsync(subscribeEvent, nameof(KickSubscribeEvent));
+        _ = SafePublishAsync(subscribeEvent, nameof(KickSubscribeEvent));
 
         // Also create chat message for display
         var chatEvent = new KickChatMessageEvent
@@ -604,7 +607,7 @@ public class KickLibChatService : IKickService, IDisposable
             Message = $"🎉 {sub.Username} just subscribed! (Month {sub.Months})"
         };
 
-        SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
+        _ = SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
 
         if (_platform?.KickChatEnabled ?? true)
         {
@@ -636,7 +639,7 @@ public class KickLibChatService : IKickService, IDisposable
             Count = gift.GiftedTo.Count,
             RecipientUsernames = gift.GiftedTo.ToList()
         };
-        SafePublishAsync(giftSubEvent, nameof(KickGiftSubEvent));
+        _ = SafePublishAsync(giftSubEvent, nameof(KickGiftSubEvent));
 
         // Also create chat message for display
         var chatEvent = new KickChatMessageEvent
@@ -649,7 +652,7 @@ public class KickLibChatService : IKickService, IDisposable
             Message = $"🎁 {gift.GifterUsername} gifted {gift.GiftedTo.Count} subscriptions to the community!"
         };
 
-        SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
+        _ = SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
 
         if (_platform?.KickChatEnabled ?? true)
         {
@@ -691,7 +694,7 @@ public class KickLibChatService : IKickService, IDisposable
             IsLive = e.IsLive,
             Title = e.Data?.SessionTitle ?? string.Empty
         };
-        SafePublishAsync(statusEvent, nameof(KickStreamStatusEvent));
+        _ = SafePublishAsync(statusEvent, nameof(KickStreamStatusEvent));
 
         if (e.IsLive && e.Data != null)
         {
@@ -705,7 +708,7 @@ public class KickLibChatService : IKickService, IDisposable
                 Message = $"🔴 Stream is now LIVE! - {e.Data.SessionTitle}"
             };
 
-            SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
+            _ = SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
             SafeStoreAsync("Kick", chatEvent);
         }
     }
@@ -724,7 +727,7 @@ public class KickLibChatService : IKickService, IDisposable
             HostUserId = "0", // KickLib limitation - user id not provided
             ViewerCount = host.NumberViewers
         };
-        SafePublishAsync(hostEvent, nameof(KickHostEvent));
+        _ = SafePublishAsync(hostEvent, nameof(KickHostEvent));
 
         var chatEvent = new KickChatMessageEvent
         {
@@ -736,7 +739,7 @@ public class KickLibChatService : IKickService, IDisposable
             Message = $"🎯 Hosted by {host.HostUsername} with {host.NumberViewers} viewers!"
         };
 
-        SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
+        _ = SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
         SafeStoreAsync("Kick", chatEvent);
     }
 
@@ -772,7 +775,7 @@ public class KickLibChatService : IKickService, IDisposable
             UserId = "0",
             FollowerCount = e.Data.FollowersCount
         };
-        SafePublishAsync(followEvent, nameof(KickFollowEvent));
+        _ = SafePublishAsync(followEvent, nameof(KickFollowEvent));
 
         _logger.LogInformation("👥 New follower! Total followers: {Count}", e.Data.FollowersCount);
     }
@@ -791,7 +794,7 @@ public class KickLibChatService : IKickService, IDisposable
             Cost = 0, // KickLib doesn't provide cost
             UserInput = reward.UserInput
         };
-        SafePublishAsync(rewardEvent, nameof(KickRewardRedeemedEvent));
+        _ = SafePublishAsync(rewardEvent, nameof(KickRewardRedeemedEvent));
 
         _logger.LogInformation("🏆 Reward redeemed: {Reward} by {Username}", reward.RewardTitle, reward.Username);
     }
@@ -809,7 +812,7 @@ public class KickLibChatService : IKickService, IDisposable
             Amount = gift.Gift.Amount,
             Message = gift.Message
         };
-        SafePublishAsync(kicksEvent, nameof(KickKicksGiftedEvent));
+        _ = SafePublishAsync(kicksEvent, nameof(KickKicksGiftedEvent));
 
         _logger.LogInformation("💰 Kicks gifted: {Amount} by {Username}", gift.Gift.Amount, gift.Sender.Username);
     }

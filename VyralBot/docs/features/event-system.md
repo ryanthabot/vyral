@@ -30,7 +30,7 @@ Channel-based event bus using `System.Threading.Channels` for decoupled communic
 - **Channel:** `Channel.CreateBounded<(IEvent, Type)>` with capacity **500**, `BoundedChannelFullMode.DropOldest`, `SingleReader=true`, `SingleWriter=false`
 - **Throttling:** `SemaphoreSlim(4, 4)` — max **4 concurrent handlers**
 - **Subscriptions storage:** `ConcurrentDictionary<Type, ConcurrentDictionary<Guid, Delegate>>`
-- **PublishAsync:** Write `(event, typeof(TEvent))` to channel (non-blocking, fire-and-forget write)
+- **PublishAsync:** Write `(event, typeof(TEvent))` to channel (non-blocking DropOldest write, synchronous in the normal path — chat publishers call/await it directly, never via `Task.Run`, so enqueue order matches arrival order, #33)
 - **SubscribeAsync<TEvent>:** Creates new Guid, stores handler delegate keyed by event type → Guid
 - **Unsubscribe:** Iterates all type dictionaries, removes matching Guid
 - **ProcessEventsAsync:** Background `Task.Run` started in constructor, reads from channel via `ReadAllAsync`
@@ -115,4 +115,4 @@ _eventBus.Unsubscribe(_chatSubId);
 - **Guid-based subscriptions** allow precise unsubscription without lambda reference issues
 - **DynamicInvoke** used for type-erased handler invocation from the `Delegate` storage
 - All events are **immutable records** extending `EventBase`
-- Events are **fire-and-forget** published (non-blocking write to channel)
+- Events are published with a **non-blocking channel write** (publishers await/call `PublishAsync` directly — no `Task.Run` wrapper, #33)
