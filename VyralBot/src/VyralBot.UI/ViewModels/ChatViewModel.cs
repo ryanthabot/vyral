@@ -1581,6 +1581,26 @@ public class ChatViewModel : ViewModelBase
 		}
 	}
 
+	/// <summary>
+	/// Persists a Discord DM to history, logging failures instead of letting
+	/// them fault a discarded task (#44). Safe to fire-and-forget from the sync
+	/// routing/dispatcher paths: it never throws.
+	/// </summary>
+	private async Task SaveDiscordDmMessageSafeAsync(DiscordDmMessage message)
+	{
+		try
+		{
+			if (_dataService != null)
+			{
+				await _dataService.SaveDiscordDmMessageAsync(message);
+			}
+		}
+		catch (Exception ex)
+		{
+			_logger.LogError(ex, "Failed to save Discord DM history message for {Username}", message.Username);
+		}
+	}
+
 	private void RouteDiscordDmToConversation(DiscordChatMessageEvent evt, ChatMessage chatMessage)
 	{
 		string username = evt.Username ?? "Unknown";
@@ -1634,7 +1654,7 @@ public class ChatViewModel : ViewModelBase
 			RememberRoutedDm(evt.MessageId);
 		}
 		AddCappedDmMessage(dmConversation, chatMessage);
-		_ = _dataService?.SaveDiscordDmMessageAsync(new DiscordDmMessage
+		_ = SaveDiscordDmMessageSafeAsync(new DiscordDmMessage
 		{
 			Id = (evt.MessageId ?? Guid.NewGuid().ToString()),
 			BotId = dmConversation.BotId ?? string.Empty,
@@ -1893,7 +1913,7 @@ public class ChatViewModel : ViewModelBase
 			};
 			chatMessage.InitializeBadges();
 			AddCappedDmMessage(conversation, chatMessage);
-			_dataService?.SaveDiscordDmMessageAsync(new DiscordDmMessage
+			_ = SaveDiscordDmMessageSafeAsync(new DiscordDmMessage
 			{
 				BotId = (conversation.BotId ?? string.Empty),
 				BotUsername = (bot.BotUsername ?? "Bot"),
@@ -4181,7 +4201,7 @@ public class ChatViewModel : ViewModelBase
 		{
 			return;
 		}
-		_dataService?.SaveDiscordDmMessageAsync(new DiscordDmMessage
+		_ = SaveDiscordDmMessageSafeAsync(new DiscordDmMessage
 		{
 			BotId = (botId ?? string.Empty),
 			BotUsername = (bot.BotUsername ?? "Bot"),

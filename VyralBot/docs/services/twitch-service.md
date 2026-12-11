@@ -54,7 +54,7 @@ Twitch chat integration using a custom WebSocket IRC client (`LightweightTwitchI
   - `OnConnected` → logging
   - `OnAuthenticationFailed` → `RefreshAndReconnectAsync()` using TwitchOAuthService
   - `OnDisconnected` → `ReconnectAsync()` with exponential backoff (max 5 retries, up to 30s)
-  - `OnMessageReceived` → publishes `TwitchChatMessageEvent` to EventBus, stores in IChatMessageStore (respects `TwitchChatEnabled` flag)
+  - `OnMessageReceived` → publishes `TwitchChatMessageEvent` to EventBus, stores in IChatMessageStore (respects `TwitchChatEnabled` flag) via the private `SafeStoreAsync` helper — the SQLite write runs on the thread pool and faults are logged, never discarded (#44)
 
 ## All Files
 | File | Description |

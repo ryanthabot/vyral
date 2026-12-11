@@ -39,21 +39,43 @@ public class TwitchEventSubService : ITwitchEventSubService
         
         _twitchApi = new TwitchAPI();
 
-        // Subscribe to connection events
-        _eventSubClient.WebsocketConnected += async (sender, args) => await OnWebsocketConnected(sender, args);
-        _eventSubClient.WebsocketDisconnected += async (sender, args) => await OnWebsocketDisconnected(sender, args);
-        _eventSubClient.ErrorOccurred += async (sender, args) => await OnErrorOccurred(sender, args);
+        // Subscribe to connection events. The client exposes void
+        // EventHandler delegates, so an async lambda here would be async-void:
+        // any fault after an await would escape to the SynchronizationContext
+        // unlogged (and crash a host with none). Every handler therefore goes
+        // through SafeHandleAsync, which logs and swallows faults (#44).
+        _eventSubClient.WebsocketConnected += (sender, args) => _ = SafeHandleAsync(nameof(OnWebsocketConnected), () => OnWebsocketConnected(sender, args));
+        _eventSubClient.WebsocketDisconnected += (sender, args) => _ = SafeHandleAsync(nameof(OnWebsocketDisconnected), () => OnWebsocketDisconnected(sender, args));
+        _eventSubClient.ErrorOccurred += (sender, args) => _ = SafeHandleAsync(nameof(OnErrorOccurred), () => OnErrorOccurred(sender, args));
 
         // Subscribe to Twitch events
-        _eventSubClient.ChannelFollow += async (sender, args) => await OnChannelFollow(sender, args);
-        _eventSubClient.ChannelSubscribe += async (sender, args) => await OnChannelSubscribe(sender, args);
-        _eventSubClient.ChannelSubscriptionMessage += async (sender, args) => await OnChannelSubscriptionMessage(sender, args);
-        _eventSubClient.ChannelSubscriptionGift += async (sender, args) => await OnChannelSubscriptionGift(sender, args);
-        _eventSubClient.ChannelRaid += async (sender, args) => await OnChannelRaid(sender, args);
-        _eventSubClient.ChannelCheer += async (sender, args) => await OnChannelCheer(sender, args);
-        _eventSubClient.ChannelPointsCustomRewardRedemptionAdd += async (sender, args) => await OnChannelPointsCustomRewardRedemptionAdd(sender, args);
-        _eventSubClient.StreamOnline += async (sender, args) => await OnStreamOnline(sender, args);
-        _eventSubClient.StreamOffline += async (sender, args) => await OnStreamOffline(sender, args);
+        _eventSubClient.ChannelFollow += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelFollow), () => OnChannelFollow(sender, args));
+        _eventSubClient.ChannelSubscribe += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelSubscribe), () => OnChannelSubscribe(sender, args));
+        _eventSubClient.ChannelSubscriptionMessage += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelSubscriptionMessage), () => OnChannelSubscriptionMessage(sender, args));
+        _eventSubClient.ChannelSubscriptionGift += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelSubscriptionGift), () => OnChannelSubscriptionGift(sender, args));
+        _eventSubClient.ChannelRaid += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelRaid), () => OnChannelRaid(sender, args));
+        _eventSubClient.ChannelCheer += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelCheer), () => OnChannelCheer(sender, args));
+        _eventSubClient.ChannelPointsCustomRewardRedemptionAdd += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelPointsCustomRewardRedemptionAdd), () => OnChannelPointsCustomRewardRedemptionAdd(sender, args));
+        _eventSubClient.StreamOnline += (sender, args) => _ = SafeHandleAsync(nameof(OnStreamOnline), () => OnStreamOnline(sender, args));
+        _eventSubClient.StreamOffline += (sender, args) => _ = SafeHandleAsync(nameof(OnStreamOffline), () => OnStreamOffline(sender, args));
+    }
+
+    /// <summary>
+    /// Runs one EventSub handler with faults caught and logged. The TwitchLib
+    /// events are void delegates, so the subscription lambdas cannot await —
+    /// without this wrapper a faulted handler would escape as an unhandled
+    /// async-void exception instead of reaching the log (#44).
+    /// </summary>
+    private async Task SafeHandleAsync(string handlerName, Func<Task> handler)
+    {
+        try
+        {
+            await handler().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Twitch EventSub handler {Handler} failed", handlerName);
+        }
     }
 
     public async Task ConnectAsync(string clientId, string accessToken, string userId)
