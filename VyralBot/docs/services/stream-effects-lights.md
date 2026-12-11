@@ -54,7 +54,16 @@ LIFX cloud style).
    - Discord mod commands (both `ModCommandEngine` and
      `StreamEffectCommandRouter` entry points; tier and channel gating in
      **Discord gating** below) → `StreamEffectEvent` on the EventBus →
-     `StreamEffectSubscriber`
+     `StreamEffectSubscriber`. Both entry points run their tier check
+     first, then funnel into the one shared
+     `StreamEffectPayloads.DispatchAsync` helper: it validates arguments
+     once (`streamdeck` needs a non-empty action; a `flashlights` colour,
+     when present, must be `#RRGGBB` — the subscriber drops an empty deck
+     action and Hue rejects a malformed colour, so neither may be reported
+     as triggered), replies `❌ Usage: …` with no event and no audit row on
+     invalid input, and on valid input writes the canonical
+     `streamfx:<verb>` ModActions audit row **before** publishing, so no
+     fired effect lacks an audit row on either path.
    - Settings → Stream FX → Test Flash
    - Workflow blocks `lights_flash` / `lights_power` (any trigger flow,
      including `rewardredeemed` event flows) → Core `ILightsService` →
@@ -65,8 +74,10 @@ LIFX cloud style).
 
 ### Discord gating (tiers and channels)
 
-Both Discord entry points build the same `StreamEffectEvent` via
-`StreamEffectPayloads.Build` and gate on the caller's effective tier,
+Both Discord entry points build the same `StreamEffectEvent` via the shared
+`StreamEffectPayloads.DispatchAsync` helper (which builds the payload with
+`StreamEffectPayloads.Build`, validates the arguments, audits, then
+publishes) and gate on the caller's effective tier,
 resolved by `IModTierResolver.ResolveTierAsync` (explicit assignment and/or
 Discord-role→tier mapping) against the `ModTiers` ladder
 (TrialMod rank 0 < Mod rank 1 < SeniorMod rank 2 < Admin rank 3, cumulative —
@@ -84,12 +95,18 @@ TrialMod may run none of these four verbs):
   a caller below the minimum gets
   `⛔ {username}, '{verb}' requires {MinimumTier} tier or higher.` (for
   example `requires Mod tier or higher`) — no event is published and nothing
-  is audited. An allowed run audits first (`streamfx:<verb>` in ModActions,
-  channel id as the target), then publishes the event.
+  is audited. An allowed run with invalid arguments (bare `streamdeck`, or a
+  `flashlights` colour that is not `#RRGGBB`) instead gets a `❌ Usage: …`
+  reply — still no event and no audit row. A valid run audits first
+  (`streamfx:<verb>` in ModActions, channel id as the target), then
+  publishes the event.
 - **`!mod <verb>`** via `ModCommandEngine`: no resolved tier →
   `❌ You are not a moderator.`; below the minimum →
   `❌ '{verb}' requires {MinimumTier} or higher.` (note: no word "tier").
-  Executed runs are audited with the bare verb as the action.
+  Valid runs go through the same shared helper as the direct commands, so
+  they are audited with the canonical `streamfx:<verb>` action (channel id
+  as the target) **before** publishing — not the bare verb — and invalid
+  arguments get a `❌ Usage: !mod …` reply with no event and no audit row.
 
 Channel restrictions are enforced at the entry points, not in the router
 itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
@@ -148,3 +165,8 @@ webhook payload + Bearer header, manager "None" routing.
 `lights_power` catalog/registry, substitution, defaults/clamping, power
 parsing, missing-service and failure routing, and the
 `LightsServiceAdapter` message-prefix mapping.
+`tests/VyralBot.UI.Tests/StreamEffectValidationTests.cs` — both Discord
+entry points (`StreamEffectCommandRouter`, `ModCommandEngine`): invalid
+arguments (bare `streamdeck`, malformed `flashlights` colour) get a ❌
+usage reply with zero events/audits, audit failure publishes nothing, and
+valid input produces identical event/reply/audit on both paths.

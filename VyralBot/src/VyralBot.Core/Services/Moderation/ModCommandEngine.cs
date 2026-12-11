@@ -289,7 +289,12 @@ public class ModCommandEngine : IModCommandEngine
 
         var (reply, target, executed) = await ExecuteAsync(action, args, message).ConfigureAwait(false);
 
-        if (executed)
+        // Stream-effect actions are validated, audited (canonical
+        // "streamfx:<verb>") and published inside
+        // StreamEffectPayloads.DispatchAsync — audit BEFORE publish, exactly
+        // like the router — so the generic audit below must not write a
+        // second, divergent row for them.
+        if (executed && !StreamEffectPayloads.Verbs.Contains(action))
         {
             await _dataService.SaveModActionAsync(new ModAction
             {
@@ -601,21 +606,22 @@ public class ModCommandEngine : IModCommandEngine
     private async Task<(string? Reply, string? TargetUsername, bool Executed)> HandleStreamEffectAsync(
         string verb, string[] args, ModChannelMessage message)
     {
-        // StreamEffectPayloads.Build expects tokens[0] to be the verb — the
-        // same tokenization shape the !/.-prefixed router messages have.
+        // DispatchAsync expects tokens[0] to be the verb — the same
+        // tokenization shape the !/.-prefixed router messages have. It
+        // validates the arguments (❌ usage reply, nothing published or
+        // audited), audits BEFORE publishing and constructs the event —
+        // the exact shared path the router uses. Tier checks already ran
+        // in HandleCoreAsync before this point.
         var tokens = new[] { verb }.Concat(args).ToArray();
-        var (effectType, payload) = StreamEffectPayloads.Build(verb, tokens);
+        var result = await StreamEffectPayloads.DispatchAsync(
+            _eventBus, _dataService, verb, tokens,
+            source: DiscordPlatform,
+            requestedBy: message.Username,
+            requestedByUserId: message.SenderUserId ?? "",
+            channelId: message.ChannelId ?? "",
+            commandPrefix: "!mod ").ConfigureAwait(false);
 
-        await _eventBus.PublishAsync(new StreamEffectEvent
-        {
-            Source = DiscordPlatform,
-            EffectType = effectType,
-            Payload = payload,
-            RequestedBy = message.Username,
-            ChannelId = message.ChannelId ?? ""
-        }).ConfigureAwait(false);
-
-        return ($"✨ '{verb}' triggered by {message.Username}.", null, true);
+        return (result.Reply, null, result.Executed);
     }
 
     // ------------------------------------------------------------------
