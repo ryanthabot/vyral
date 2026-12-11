@@ -145,6 +145,8 @@ The trigger call sites sit inside the same event handlers that produce the chat 
 
 `SoundService.UploadSoundAsync` validates the extension (.wav/.mp3/.ogg/.m4a), then copies the file into the sounds folder, renaming on collision (SoundService.cs:49-83):
 
+Every name that reaches the file system — upload, delete, play, exists — goes through the central `ResolveSoundPath`, which accepts plain file names only (rejects empty/rooted names, any `/` or `\` separator, `:` volume separators and `.`/`..`) and verifies the resolved full path stays inside the sounds directory. This matters because names can come from imported workflow content (a `play_sound` block's variable-substituted `SoundName`): previously `../` traversal or a rooted path escaped the library entirely. Each API keeps its existing failure mode for a rejected name — upload throws `ArgumentException`, delete/exists return `false`, play logs and returns without broadcasting.
+
 ```csharp
 // If file exists, append number to avoid overwrite
 if (File.Exists(destPath))
@@ -155,7 +157,7 @@ if (File.Exists(destPath))
     do
     {
         fileName = $"{nameWithoutExt}_{counter}{extension}";
-        destPath = Path.Combine(_soundsDirectory, fileName);
+        destPath = ResolveSoundPath(fileName)!;
         counter++;
     } while (File.Exists(destPath));
 }
