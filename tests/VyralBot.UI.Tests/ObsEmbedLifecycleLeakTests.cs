@@ -3,8 +3,10 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Microsoft.Extensions.Logging.Abstractions;
 using VyralBot.Integrations.Obs.Engine;
 using VyralBot.Integrations.Obs.Hosting;
+using VyralBot.UI.ViewModels;
 using Xunit;
 
 namespace VyralBot.UI.Tests;
@@ -25,6 +27,16 @@ namespace VyralBot.UI.Tests;
 ///    snapshot (redraw/containment happen outside the lock), so a Park
 ///    during that window cannot produce a stale Embedded notification
 ///    after the Parked one.
+/// Issue #53 probes (same file, below):
+/// 5. Leaving the Full OBS tab while a restore is in flight (state still
+///    Parked) must park/supersede it — the viewmodel guard must not skip
+///    Park just because the state has not become Embedded yet.
+/// 6. StatusChanged delivery must be ordered: an Embedded notification
+///    whose delivery is interrupted by a Park must never reach a later
+///    subscriber after that Park's Parked notification.
+/// 7. UnembedToDesktop on a dead non-zero handle must still do the
+///    detached bookkeeping Park does (IsDetachedByUser, ReadyToEmbed,
+///    generation bump, StatusChanged); a zero handle stays a no-op.
 /// </summary>
 public class ObsEmbedLifecycleLeakTests
 {
@@ -318,6 +330,265 @@ public class ObsEmbedLifecycleLeakTests
         finally
         {
             windows?.Dispose();
+            service.Dispose();
+            DeleteRoot(root);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Issue #53 leak 1: tab-leave during an in-flight restore
+    // ---------------------------------------------------------------------
+
+    private static ObsHostViewModel NewViewModel(ObsWindowHostService service, string root)
+    {
+        var locator = new ObsInstallLocator(root);
+        return new ObsHostViewModel(
+            service,
+            locator,
+            new ObsAcquisitionService(locator),
+            new Wave2TestDataService(),
+            NullLogger<ObsHostViewModel>.Instance);
+    }
+
+    [Fact]
+    public async Task TabLeaveDuringInFlightRestore_ParksAndSupersedesRestore()
+    {
+        var service = NewService(out string root);
+        var gate = (SemaphoreSlim)GetPrivateField(service, "embedGate")!;
+        bool gateHeld = false;
+        FakeWindows? windows = null;
+        Task? restore = null;
+        try
+        {
+            windows = FakeWindows.Create();
+            Assert.True(IsWindow(windows.ObsHwnd), $"precondition: fake OBS window must be a real window (creation error: {windows.CreationError})");
+            Assert.True(IsWindow(windows.OwnerHwnd), $"precondition: fake owner window must be a real window (creation error: {windows.CreationError})");
+
+            // Parked with a LIVE window: RestoreIntoAsync SwRestores it, then
+            // its embed queues behind the externally held gate — state stays
+            // Parked for the whole in-flight restore.
+            SetPrivateField(service, "obsHwnd", windows.ObsHwnd);
+            SetPrivateField(service, "processId", Environment.ProcessId);
+            SetPrivateField(service, "state", ObsHostState.Parked);
+
+            await gate.WaitAsync();
+            gateHeld = true;
+
+            restore = service.RestoreIntoAsync(windows.OwnerHwnd, 200, 200, 700, 500);
+            await Task.Delay(300);
+            Assert.False(restore.IsCompleted, "precondition: restore must still be in flight (queued behind the held gate)");
+            Assert.Equal(ObsHostState.Parked, service.GetStatus().State);
+
+            var viewModel = NewViewModel(service, root);
+            long generationBeforeLeave = GetGeneration(service);
+
+            // The user leaves the Full OBS tab mid-restore.
+            viewModel.OnFullObsTabVisibilityChanged(visible: false);
+
+            gate.Release();
+            gateHeld = false;
+
+            // The restore must be superseded (OperationCanceledException)
+            // instead of completing the embed over the now-hidden tab.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => restore!.WaitAsync(TimeSpan.FromSeconds(15)));
+            Assert.Equal(ObsHostState.Parked, service.GetStatus().State);
+            Assert.True(
+                GetGeneration(service) > generationBeforeLeave,
+                "tab-leave during an in-flight restore did not bump embedGeneration — Park was skipped " +
+                "because the state was still Parked, so the restore was never superseded");
+        }
+        finally
+        {
+            if (gateHeld)
+            {
+                gate.Release();
+            }
+
+            if (restore is not null && !restore.IsCompleted)
+            {
+                try { await restore.WaitAsync(TimeSpan.FromSeconds(15)); } catch { /* cleanup only */ }
+            }
+
+            windows?.Dispose();
+            service.Dispose();
+            DeleteRoot(root);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Issue #53 leak 2: StatusChanged ordering across the recheck gap
+    // ---------------------------------------------------------------------
+
+    [Fact]
+    public async Task ParkDuringEmbeddedDelivery_NeverDeliversStaleEmbeddedAfterParked()
+    {
+        var service = NewService(out string root);
+        FakeWindows? windows = null;
+        try
+        {
+            windows = FakeWindows.Create();
+            Assert.True(IsWindow(windows.ObsHwnd), $"precondition: fake OBS window must be a real window (creation error: {windows.CreationError})");
+            Assert.True(IsWindow(windows.OwnerHwnd), $"precondition: fake owner window must be a real window (creation error: {windows.CreationError})");
+
+            SetPrivateField(service, "obsHwnd", windows.ObsHwnd);
+            SetPrivateField(service, "processId", Environment.ProcessId);
+            SetPrivateField(service, "state", ObsHostState.ReadyToEmbed);
+
+            var statuses = new List<ObsHostStatus>();
+            var statusesGate = new object();
+
+            // FIRST subscriber: parks re-entrantly on the Embedded delivery,
+            // simulating a Park that lands after the embed result was
+            // revalidated but before the Embedded snapshot has reached the
+            // later subscribers (the invocation-list gap the #49 recheck
+            // cannot close on its own).
+            int parkStarted = 0;
+            service.StatusChanged += status =>
+            {
+                if (status.State == ObsHostState.Embedded
+                    && Interlocked.Exchange(ref parkStarted, 1) == 0)
+                {
+                    service.Park();
+                }
+            };
+
+            // SECOND subscriber: records what a real consumer observes.
+            service.StatusChanged += status =>
+            {
+                lock (statusesGate)
+                {
+                    statuses.Add(status);
+                }
+            };
+
+            Task embed = service.EmbedIntoAsync(windows.OwnerHwnd, 200, 200, 700, 500);
+            try
+            {
+                await embed.WaitAsync(TimeSpan.FromSeconds(15));
+            }
+            catch (OperationCanceledException)
+            {
+                // Acceptable once the embed is superseded by the Park.
+            }
+
+            Assert.Equal(1, parkStarted);
+
+            List<ObsHostStatus> observed;
+            lock (statusesGate)
+            {
+                observed = new List<ObsHostStatus>(statuses);
+            }
+
+            int parkedIndex = observed.FindIndex(s => s.State == ObsHostState.Parked);
+            Assert.True(
+                parkedIndex >= 0,
+                $"precondition: the delivery-triggered Park must have been delivered (statuses: {string.Join(", ", observed.Select(s => s.State))})");
+
+            int staleEmbeddedIndex = observed.FindIndex(
+                parkedIndex + 1, s => s.State == ObsHostState.Embedded);
+            Assert.True(
+                staleEmbeddedIndex < 0,
+                "an Embedded StatusChanged reached a subscriber after Parked — StatusChanged delivery " +
+                "is not serialized in state/generation order across the revalidation gap");
+            Assert.Equal(ObsHostState.Parked, service.GetStatus().State);
+        }
+        finally
+        {
+            windows?.Dispose();
+            service.Dispose();
+            DeleteRoot(root);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Issue #53 leak 3: UnembedToDesktop on a dead handle
+    // ---------------------------------------------------------------------
+
+    [Fact]
+    public void UnembedToDesktop_WithDeadHandle_StillDoesDetachedBookkeeping()
+    {
+        var service = NewService(out string root);
+        try
+        {
+            SeedDeadEmbeddedWindow(service);
+            Assert.False(service.IsDetachedByUser, "precondition: not detached before unembed");
+
+            var statuses = new List<ObsHostStatus>();
+            service.StatusChanged += statuses.Add;
+            long generationBefore = GetGeneration(service);
+
+            service.UnembedToDesktop();
+
+            Assert.True(
+                service.IsDetachedByUser,
+                "UnembedToDesktop on a dead handle did not set IsDetachedByUser — automatic embeds " +
+                "are not suspended for a window the host thinks is still embedded");
+            Assert.Equal(ObsHostState.ReadyToEmbed, service.GetStatus().State);
+            Assert.Equal("detached — running in its own window", service.GetStatus().Detail);
+            Assert.True(
+                GetGeneration(service) > generationBefore,
+                "UnembedToDesktop on a dead handle did not bump embedGeneration — an in-flight embed " +
+                "is not superseded by the detach");
+            Assert.Contains(statuses, s => s.State == ObsHostState.ReadyToEmbed);
+        }
+        finally
+        {
+            service.Dispose();
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    public async Task UnembedToDesktop_WithDeadHandle_SupersedesInFlightEmbed()
+    {
+        var service = NewService(out string root);
+        try
+        {
+            SeedDeadEmbeddedWindow(service);
+
+            // Attempt 1 fails on the dead handle; the embed is in its 1.2s
+            // inter-attempt wait when the detach runs.
+            Task embed = service.EmbedIntoAsync(new IntPtr(EmbedOwnerHwnd), 0, 0, 800, 600);
+            await Task.Delay(300);
+
+            service.UnembedToDesktop();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => embed.WaitAsync(TimeSpan.FromSeconds(15)));
+            Assert.True(service.IsDetachedByUser);
+            Assert.Equal(ObsHostState.ReadyToEmbed, service.GetStatus().State);
+        }
+        finally
+        {
+            service.Dispose();
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    public void UnembedToDesktop_WithZeroHandle_IsSilentNoOp()
+    {
+        var service = NewService(out string root);
+        try
+        {
+            SetPrivateField(service, "obsHwnd", IntPtr.Zero);
+            SetPrivateField(service, "processId", Environment.ProcessId);
+            SetPrivateField(service, "state", ObsHostState.ReadyToEmbed);
+
+            var statuses = new List<ObsHostStatus>();
+            service.StatusChanged += statuses.Add;
+            long generationBefore = GetGeneration(service);
+
+            service.UnembedToDesktop();
+
+            Assert.Equal(ObsHostState.ReadyToEmbed, service.GetStatus().State);
+            Assert.False(service.IsDetachedByUser);
+            Assert.Equal(generationBefore, GetGeneration(service));
+            Assert.Empty(statuses);
+        }
+        finally
+        {
             service.Dispose();
             DeleteRoot(root);
         }

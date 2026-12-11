@@ -574,8 +574,12 @@ public sealed class ObsWindowEmbedHost : HwndHost
         try
         {
             // Only an embedded window needs parking — Park would otherwise log
-            // a spurious "nothing to park" warning on every teardown.
-            if (current.GetStatus().State == ObsHostState.Embedded)
+            // a spurious "nothing to park" warning on every teardown. An
+            // in-flight restore also parks: its state is still Parked, so the
+            // Embedded check alone would let it finish and show OBS over a
+            // detached/destroyed host; Park supersedes it via the generation.
+            if (current.IsRestoreInFlight
+                || current.GetStatus().State == ObsHostState.Embedded)
             {
                 current.Park();
             }
