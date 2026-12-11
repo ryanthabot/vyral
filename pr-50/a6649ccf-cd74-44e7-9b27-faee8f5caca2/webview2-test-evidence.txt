@@ -1,0 +1,7 @@
+=== Regression tests after fix (webview2-regression-after2.txt) ===
+Passed!  - Failed:     0, Passed:     3, Skipped:     0, Total:     3, Duration: 91 ms - VyralBot.UI.Tests.dll (net10.0)
+=== Full solution build (webview2-build.txt) ===
+Build succeeded.
+0 Error(s)
+=== Full test suite (webview2-fulltest.txt) ===
+Passed!  - Failed:     0, Passed:  1690, Skipped:     3, Total:  1693, Duration: 4 m 27 s - VyralBot.UI.Tests.dll (net10.0)
