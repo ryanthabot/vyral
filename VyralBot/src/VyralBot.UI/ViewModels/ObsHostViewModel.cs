@@ -534,7 +534,14 @@ public partial class ObsHostViewModel : ViewModelBase, IDisposable
                 return; // user chose own-window mode — leave their window alone
             }
 
-            if (_host.GetStatus().State is ObsHostState.Embedded or ObsHostState.ReadyToEmbed)
+            // A restore in flight still reads Parked (it only becomes
+            // Embedded when its embed commits), so the state check alone
+            // would skip the Park that supersedes it and OBS would end up
+            // shown over this now-hidden tab. Read IsRestoreInFlight first
+            // so a restore settling between the two reads still parks.
+            bool restoreInFlight = _host.IsRestoreInFlight;
+            if (restoreInFlight
+                || _host.GetStatus().State is ObsHostState.Embedded or ObsHostState.ReadyToEmbed)
             {
                 _host.Park();
             }
