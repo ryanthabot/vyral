@@ -75,8 +75,10 @@ public class ModCommandEngine : IModCommandEngine
     /// <summary>
     /// Returns the configured mod-command channel snowflake id. Null (or a
     /// null/empty result) makes the engine inert. Set by the DI composition.
+    /// Async because resolution reads SQLite (config / bot rows) and runs on
+    /// every Discord chat message — callers must await it, never block on it.
     /// </summary>
-    public Func<string?>? ModChannelIdProvider { get; set; }
+    public Func<Task<string?>>? ModChannelIdProvider { get; set; }
 
     /// <summary>
     /// Maps an event's BotId to that bot's Discord service (wrapped in
@@ -153,7 +155,11 @@ public class ModCommandEngine : IModCommandEngine
             return;
         }
 
-        var modChannelId = ModChannelIdProvider?.Invoke();
+        string? modChannelId = null;
+        if (ModChannelIdProvider != null)
+        {
+            modChannelId = await ModChannelIdProvider().ConfigureAwait(false);
+        }
         if (string.IsNullOrWhiteSpace(modChannelId))
         {
             // No mod channel configured — the engine is intentionally inert.

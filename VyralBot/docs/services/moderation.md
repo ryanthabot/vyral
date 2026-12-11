@@ -125,7 +125,13 @@ in the ModActions log.
   polls, assignmod, stream effects) and delegates kick/ban/mute/unban/timeout/
   unmute/purge/slowmode to the Discord command handler; unknown verbs fall
   through to `IModWorkflowInvoker` (custom `!mod` workflows). Every executed
-  action is audited via `SaveModActionAsync`.
+  action is audited via `SaveModActionAsync`. The mod-channel id comes from
+  the async `ModChannelIdProvider` (`Func<Task<string?>>`, awaited at both
+  the App subscriber filter and `HandleMessageAsync` — never blocked on);
+  `ModChannelIdResolver.ResolveAsync` implements the precedence: explicit
+  `Mod.ChannelId` config wins (bot rows not queried), else the primary bot's
+  row `ModChannelId`, else the first bot row with one set, else null (engine
+  inert).
 - `ModTiers` — cumulative ladder TrialMod ⊂ Mod ⊂ SeniorMod ⊂ Admin.
 - `ModRoleService` — persisted `ModRoleAssignment` upsert + best-effort
   Discord role grant.

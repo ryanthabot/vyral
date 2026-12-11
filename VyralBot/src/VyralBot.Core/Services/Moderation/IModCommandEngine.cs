@@ -8,8 +8,11 @@ namespace VyralBot.Core.Services.Moderation;
 /// and replying into the mod channel.
 ///
 /// DI wiring (App.xaml.cs composition, all settable properties):
-///   - <see cref="ModCommandEngine.ModChannelIdProvider"/>: returns the
+///   - <see cref="ModCommandEngine.ModChannelIdProvider"/>: async; returns the
 ///     configured mod-command channel snowflake id (null = engine inert).
+///     Resolution lives in <see cref="ModChannelIdResolver"/> (explicit
+///     <c>Mod.ChannelId</c> config, else primary bot's ModChannelId, else
+///     first bot with one set).
 ///   - <see cref="ModCommandEngine.BotResolver"/>: maps an event's BotId to that
 ///     bot's Discord service wrapped in <see cref="IModDiscordBot"/>.
 ///   - <see cref="ModCommandEngine.DiscordChatSubscriber"/>: subscribes the
