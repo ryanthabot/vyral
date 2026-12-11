@@ -65,3 +65,29 @@ Failure semantics (all four): bridge outcomes map `Ok=false` onto
 replay buffer not running / Twitch disconnected or offline. Run-level
 cancellation is rethrown (WaitNode pattern) so the run records `"Cancelled"`.
 Both success and failure info-log through `ctx.Logger`.
+
+## Lights blocks + ILightsService
+
+Two "Lights" section blocks (`Nodes/BuiltIn/LightsNodes.cs`, catalog entries
+in `BlockCatalog`) let any flow — including a `rewardredeemed` event flow —
+drive the configured room lights: `lights_flash` (params `Color` color
+picker default `#FF00AA`, `Times` number default 5 clamped 1–20,
+`IntervalMs` number default 250 clamped 50–5000; all variable-substituted,
+unparsable numbers fall back to the defaults, empty color passes null) and
+`lights_power` (param `Action` = On/Off, substituted; anything else fails
+the node without touching the lights).
+
+Like `play_sound`, the nodes resolve a **Core** service lazily from
+`ctx.Services`: `VyralBot.Core.Services.StreamEffects.ILightsService`
+(`FlashAsync`/`SetPowerAsync` → `LightsResult`), so the Workflows project
+keeps its Core+Data-only references and never references Integrations. The
+**UI layer** registers `VyralBot.Integrations.Lights.LightsServiceAdapter`
+over the existing `ILightsClient` singleton (same `LightsManager` instance
+as the VyralDeck/chat triggers — shared provider config re-read per call and
+shared flash debounce; no new config keys or safety settings). The adapter
+maps the client's ❌/⚠️-prefixed messages (and any throw) to a failed
+`LightsResult`; the nodes map that onto `NodeResult.Fail(message)` so
+unconfigured lights, an offline bridge or an already-running effect route
+to the error branch. Run-level cancellation is rethrown (WaitNode pattern).
+Only the shipped surfaces exist today: Hue + generic webhook, flash and
+power — no scenes/groups/brightness.
