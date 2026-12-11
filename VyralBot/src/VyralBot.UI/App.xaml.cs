@@ -132,10 +132,6 @@ public partial class App : Application
         Log.Information("GC configured: LatencyMode={LatencyMode}, IsServerGC={IsServerGC}",
             GCSettings.LatencyMode, GCSettings.IsServerGC);
 
-        // Pre-warm WebView2 environment on background thread
-        // Per updated_performance_upgrade.md: TIER 2 optimization
-        WebView2EnvironmentManager.Instance.PreWarmAsync();
-
         // Build host with DI (Kestrel will be started on-demand by WebhookCoordinatorService).
         // A failure here (bad registration, missing assembly, type-load) means
         // the constructor throws BEFORE OnStartup can run its catch — WPF would
