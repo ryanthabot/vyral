@@ -19,6 +19,7 @@ Channel-based event bus using `System.Threading.Channels` for decoupled communic
 - **Methods:**
   - `Task PublishAsync<TEvent>(TEvent evt) where TEvent : IEvent`
   - `Task<Guid> SubscribeAsync<TEvent>(Func<TEvent, Task> handler) where TEvent : IEvent` — returns subscription Guid
+  - `Guid Subscribe<TEvent>(Func<TEvent, Task> handler) where TEvent : IEvent` — synchronous registration returning the Guid immediately (constructors/sync contexts; never block on `SubscribeAsync` with `.GetAwaiter().GetResult()`); shares one registration core with `SubscribeAsync`. Default interface implementation keeps legacy hand-written fakes compiling/working when their `SubscribeAsync` completes synchronously
   - `void Unsubscribe(Guid subscriptionId)`
   - `int SubscriptionCount { get; }`
 
@@ -31,7 +32,7 @@ Channel-based event bus using `System.Threading.Channels` for decoupled communic
 - **Throttling:** `SemaphoreSlim(4, 4)` — max **4 concurrent handlers**
 - **Subscriptions storage:** `ConcurrentDictionary<Type, ConcurrentDictionary<Guid, Delegate>>`
 - **PublishAsync:** Write `(event, typeof(TEvent))` to channel (non-blocking DropOldest write, synchronous in the normal path — chat publishers call/await it directly, never via `Task.Run`, so enqueue order matches arrival order, #33)
-- **SubscribeAsync<TEvent>:** Creates new Guid, stores handler delegate keyed by event type → Guid
+- **Subscribe<TEvent> / SubscribeAsync<TEvent>:** One shared registration core creates a new Guid and stores the handler delegate keyed by event type → Guid (`SubscribeAsync` wraps it in `Task.FromResult`)
 - **Unsubscribe:** Iterates all type dictionaries, removes matching Guid
 - **ProcessEventsAsync:** Background `Task.Run` started in constructor, reads from channel via `ReadAllAsync`
 - **ProcessEventAsync:** For each event, snapshots all matching handlers, dispatches each via `Task.Run` + `DynamicInvoke` guarded by SemaphoreSlim, awaits all with `Task.WhenAll`

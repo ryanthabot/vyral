@@ -8,7 +8,7 @@ Complete listing of all service interfaces in the application.
 ### EventBus
 | Interface | File | Key Methods |
 |---|---|---|
-| `IEventBus` | `src/VyralBot.Core/Services/EventBus/IEventBus.cs` | `PublishAsync<T>`, `SubscribeAsync<T>` → Guid, `Unsubscribe(Guid)`, `SubscriptionCount` |
+| `IEventBus` | `src/VyralBot.Core/Services/EventBus/IEventBus.cs` | `PublishAsync<T>`, `SubscribeAsync<T>` → Guid, `Subscribe<T>` → Guid (sync, default impl for legacy fakes), `Unsubscribe(Guid)`, `SubscriptionCount` |
 | `IEvent` | `src/VyralBot.Core/Services/EventBus/IEvent.cs` | `EventId`, `Timestamp`, `Source`, `Metadata` |
 
 ### Data Access
