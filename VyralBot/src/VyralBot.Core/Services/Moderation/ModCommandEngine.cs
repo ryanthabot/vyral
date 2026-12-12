@@ -75,8 +75,35 @@ public class ModCommandEngine : IModCommandEngine
     /// <summary>
     /// Returns the configured mod-command channel snowflake id. Null (or a
     /// null/empty result) makes the engine inert. Set by the DI composition.
+    /// Async because resolution reads SQLite (config + bot rows) — callers
+    /// must await it rather than block a handler thread on the database.
     /// </summary>
-    public Func<string?>? ModChannelIdProvider { get; set; }
+    public Func<Task<string?>>? ModChannelIdProvider { get; set; }
+
+    /// <summary>
+    /// Resolves the mod channel snowflake id from storage, preserving the
+    /// established precedence: the explicit <c>Mod.ChannelId</c> config wins;
+    /// otherwise the primary bot's <c>DiscordBots.ModChannelId</c> row (when a
+    /// primary bot id is supplied), else the first bot row with a
+    /// <c>ModChannelId</c> set; null/empty means no mod channel (engine inert).
+    /// Shared by the DI composition so the per-message resolution is awaited
+    /// end-to-end with no sync-over-async.
+    /// </summary>
+    public static async Task<string?> ResolveModChannelIdAsync(IDataService dataService, string? primaryBotId)
+    {
+        ArgumentNullException.ThrowIfNull(dataService);
+
+        var configured = await dataService.GetConfigValueAsync("Mod.ChannelId").ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            return configured;
+        }
+
+        var botRows = await dataService.GetDiscordBotsAsync().ConfigureAwait(false);
+        return !string.IsNullOrWhiteSpace(primaryBotId)
+            ? botRows.FirstOrDefault(b => string.Equals(b.Id, primaryBotId, StringComparison.Ordinal))?.ModChannelId
+            : botRows.FirstOrDefault(b => !string.IsNullOrWhiteSpace(b.ModChannelId))?.ModChannelId;
+    }
 
     /// <summary>
     /// Maps an event's BotId to that bot's Discord service (wrapped in
@@ -153,7 +180,9 @@ public class ModCommandEngine : IModCommandEngine
             return;
         }
 
-        var modChannelId = ModChannelIdProvider?.Invoke();
+        var modChannelId = ModChannelIdProvider != null
+            ? await ModChannelIdProvider().ConfigureAwait(false)
+            : null;
         if (string.IsNullOrWhiteSpace(modChannelId))
         {
             // No mod channel configured — the engine is intentionally inert.
