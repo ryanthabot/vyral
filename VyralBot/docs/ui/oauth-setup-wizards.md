@@ -116,6 +116,9 @@ Browser-based OAuth setup ViewModels and views for platform authentication.
   `ModalInput`, clears the box when the modal closes).
 - **Process handling:** all external processes (store deep link, `ngrok version`
   check) go through `IProcessManager` — no raw `Process.Start` in the wizard.
+  The version check uses the shared `NgrokVersionProbe` helper
+  (VyralBot.Core `ProcessManagement`, issue #152) — the same single probe
+  implementation `NgrokService` and the web-server settings page use.
 - **Test lifecycle:** the Step 4 test captures whether the web server / ngrok
   tunnel were already running and only stops what it started itself, so a live
   webhook tunnel is never torn down by the wizard. Distinct error states for

@@ -38,6 +38,7 @@ namespace VyralBot.UI.Tests;
 /// here so the fix cannot regress it (token must never ride the command
 /// line, which any local process can list).
 /// </summary>
+[Collection("NgrokVersionProbe")]
 public class NgrokServicePipeDrainTests
 {
     private const string NgrokServicePath =
@@ -96,22 +97,36 @@ public class NgrokServicePipeDrainTests
         var source = NgrokServiceSource();
         var probe = ExtractIsNgrokInstalledBlock(source);
 
-        // Tracked spawn (tunnel + probe = at least two StartProcessAsync
-        // call sites in the file; the probe block itself must use it).
-        Assert.Contains("StartProcessAsync", probe);
+        // Issue #152 consolidation: the probe implementation lives in the
+        // single shared NgrokVersionProbe helper; this service's probe
+        // block only delegates to it (no spawn or pumps of its own).
+        Assert.Contains("NgrokVersionProbe.ProbeAsync", probe);
         Assert.DoesNotContain("Process.Start(", probe);
+        Assert.DoesNotContain("Arguments = \"version\"", probe);
 
-        // The 5s bound must be honoured: a hung probe is killed through the
-        // manager rather than leaked. Accept WaitForExitAsync(timeout) with
-        // a kill, or an assigned WaitForExit(timeout) bool checked before
-        // any ExitCode read.
-        Assert.Contains("KillProcessAsync", probe);
-        Assert.DoesNotContain("WaitForExit(5000);", probe);
+        // The helper owns the tracked spawn: StartProcessAsync (never a
+        // direct Process.Start), the 5s bound honoured via a kill through
+        // the manager for a hung probe, and the ExitCode-unreadable
+        // fallback requiring real version output on stdout — mere
+        // non-empty output (e.g. a panicking binary's stderr/stdout noise)
+        // must not report installed.
+        var helper = File.ReadAllText(FindProbeHelperPath());
+        Assert.Contains("StartProcessAsync", helper);
+        Assert.DoesNotContain("Process.Start(", helper);
+        Assert.Contains("KillProcessAsync", helper);
+        Assert.DoesNotContain("WaitForExit(5000);", helper);
+        Assert.Contains("ngrok version", helper);
+    }
 
-        // The ExitCode-unreadable fallback must require real version output
-        // on stdout — mere non-empty output (e.g. a panicking binary's
-        // stderr/stdout noise) must not report installed.
-        Assert.Contains("ngrok version", probe);
+    private static string FindProbeHelperPath()
+    {
+        var root = FindRepoRoot()
+            ?? throw new InvalidOperationException(
+                "Could not locate the repo root from " + AppContext.BaseDirectory);
+        var path = Path.Combine(root,
+            "VyralBot/src/VyralBot.Core/Services/ProcessManagement/NgrokVersionProbe.cs");
+        Assert.True(File.Exists(path), $"Expected shared probe helper at {path}");
+        return path;
     }
 
     [Fact]

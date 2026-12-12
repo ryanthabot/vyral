@@ -132,11 +132,17 @@ KickWebhookValidationMiddleware → controllers → `/audio-ws` map.
   `ngrok version` install probe goes through the same manager too — async,
   reads started before a bounded 5 s wait, hung probes killed via the
   manager — so no process path in `NgrokService` bypasses tracking. The
-  post-exit pipe drain shares the same 5 s deadline (stdout is captured
-  line by line, so a grandchild holding the pipe open past ngrok's exit
-  cannot hang the probe or lose the version-line installed signal); the
-  settings-page and setup-wizard probes use the same captured-stdout
-  signal, since the manager disposes exited processes.
+  probe is implemented once in the shared **`NgrokVersionProbe`**
+  (VyralBot.Core `ProcessManagement`, issue #152) used by `NgrokService`,
+  the settings page and the setup wizard alike. The post-exit pipe drain
+  shares the same 5 s deadline (stdout is captured line by line, so a
+  grandchild holding the pipe open past ngrok's exit cannot hang the probe
+  or lose the version-line installed signal) — and once the version line
+  has been captured the drain only waits a short grace, so that case
+  returns in ~1 s instead of the previous ~7 s; a probe that never prints
+  the version line still waits the full deadline. All three call sites use
+  the same captured-stdout signal, since the manager disposes exited
+  processes.
 - The tunnel's stdout/stderr are **drained for the life of the process** by
   background pumps (Debug-level only, awaited at stop). ngrok logs
   continuously; undrained redirected pipes fill the OS buffer, ngrok blocks
