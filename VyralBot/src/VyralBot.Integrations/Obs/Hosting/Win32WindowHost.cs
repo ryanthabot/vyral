@@ -124,6 +124,11 @@ internal static class Win32WindowHost
     [DllImport("gdi32.dll", SetLastError = true)]
     internal static extern IntPtr CreateRectRgn(int x1, int y1, int x2, int y2);
 
+    // Only on SetWindowRgn failure — on success the system owns the region.
+    [DllImport("gdi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool DeleteObject(IntPtr hObject);
+
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern IntPtr GetDesktopWindow();
 
