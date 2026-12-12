@@ -75,20 +75,30 @@ public class EventBusFloodAndDisposeTests
                 await bus.PublishAsync(new FloodEvent { Source = "test" });
             }
 
-            // Let the reader saturate against the gate: 4 handler slots are
-            // running (blocked on the gate), 12 more dispatches are tracked
-            // waiting for a slot, and the reader is parked in
+            // Deadline-poll until saturation is actually observed (issue
+            // #199): 4 handler slots are running (blocked on the gate), 12
+            // more dispatches are tracked waiting for a slot (16 in-flight
+            // in total), and the reader is parked in
             // WaitForDispatchSlotAsync instead of draining the channel.
+            // A fixed sleep before asserting this flakes under parallel
+            // load; polling the observed counters (bounded, failing on
+            // expiry) removes the wall-clock dependence.
             var deadline = DateTime.UtcNow.AddSeconds(10);
-            while (Volatile.Read(ref entered) < 4 && DateTime.UtcNow < deadline)
+            var saturated = false;
+            while (DateTime.UtcNow < deadline)
             {
+                if (Volatile.Read(ref entered) == 4 && InFlightDispatchCount(bus) == 16)
+                {
+                    saturated = true;
+                    break;
+                }
+
                 await Task.Delay(20);
             }
 
             Assert.True(
-                Volatile.Read(ref entered) >= 4,
-                $"precondition: gated handlers never started (entered={Volatile.Read(ref entered)})");
-            await Task.Delay(600);
+                saturated,
+                $"precondition: saturation never observed within 10s (entered={Volatile.Read(ref entered)}, inFlight={InFlightDispatchCount(bus)})");
 
             Assert.Equal(16, InFlightDispatchCount(bus));
             Assert.Equal(4, Volatile.Read(ref entered));
