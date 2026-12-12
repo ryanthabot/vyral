@@ -55,6 +55,13 @@ LIFX cloud style).
 4. **Error handling**: provider offline → friendly `⚠️/❌` result string (never
    an exception); HTTP timeout is 5s so a dead bridge fails fast; a failed or
    cancelled flash still attempts to restore the pre-flash light state.
+   The Hue bridge answers HTTP 200 with an error array
+   (`[{"error":{"type":1,"description":"unauthorized user"}}]`) for a wrong app
+   key or a rejected state, so `HueLightsClient` parses Hue error arrays on
+   every call (state PUT, power PUT, light list, light snapshot) and treats
+   them as failures carrying the bridge's description — never as a false
+   "Flashed"/"Lights on." A failed restore PUT is counted and reported as
+   `restore(s) failed` without blocking the remaining lights' restores.
 
 ### Discord gating (tiers and channels)
 
@@ -136,4 +143,7 @@ itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
 ## Tests
 `tests/VyralBot.UI.Tests/LightsClientTests.cs` — Hue parse/flash/restore
 request shapes, color conversion, unconfigured + invalid-color messages,
-webhook payload + Bearer header, manager "None" routing.
+webhook payload + Bearer header, manager "None" routing, and Hue
+error-in-200 fault injection (PUT/power/list/snapshot error arrays report
+failure instead of false success; a failed mid-flash PUT still restores each
+light once; a failed restore is reported and does not block the rest).
