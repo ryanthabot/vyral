@@ -41,7 +41,11 @@ the name itself, e.g. `access%5Ftoken`), segment-glued forms
 sensitive word with no separator is **not** dropped (`Token Expired`,
 `Key Not Found` pass through), and neither is a benign colon
 (`Bad Request: missing field`); only the auth schemes drop their following
-spaced value (`Bearer <value>`, `Basic <value>`).
+spaced value (`Bearer <value>`, `Basic <value>`). The skip also continues
+through a scheme that is itself the spaced value of an empty assignment
+(`Authorization: Bearer <value>`, `token: Bearer <value>`, #205), so the
+scheme's own spaced value is dropped too — while a trailing benign word
+after the value survives.
 
 ## Callers
 
@@ -63,6 +67,9 @@ raw echo cannot creep in.
 - `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing189Tests.cs` — direct helper
   tests (benign unchanged, exotic redacted, null/empty, 128-char cap), the
   Discord call-site pin, and the whole-`src/` audit.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing205Tests.cs` — #205 spaced
+  auth-scheme value after an empty assignment (`Authorization: Bearer …`,
+  `token: Bearer …`) redacted without swallowing a trailing benign word.
 
 Note: this is deliberately distinct from `CrashReport.Scrub`
 (`VyralBot.UI/Services/CrashReport.cs`), which redacts secrets from exception
