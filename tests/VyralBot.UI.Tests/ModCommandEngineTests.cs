@@ -549,10 +549,15 @@ public class ModCommandEngineTests
 
         var reply = Assert.Single(t.Bot.SentMessages);
         Assert.Contains("✨", reply.Content);
+        // Canonical streamfx audit written by the shared StreamEffectPayloads
+        // helper BEFORE publishing (same shape as the router path) — exactly
+        // one row, not the engine's generic post-execution audit.
         var audit = Assert.Single(t.Data.ModActions);
-        Assert.Equal("flashlights", audit.Action);
+        Assert.Equal("streamfx:flashlights", audit.Action);
         Assert.Equal("lamps", audit.ModUsername);
         Assert.Equal(ModSender, audit.ModUserId);
+        Assert.Equal(ModChannelId, audit.TargetUsername);
+        Assert.Equal("", audit.TargetUserId);
     }
 
     // ------------------------------------------------------------------
@@ -715,8 +720,16 @@ public class FakeDataService : IDataService
 
     // ----- Mod system (real behavior) -----
 
+    /// <summary>When set, SaveModActionAsync throws (audit-outage simulation).</summary>
+    public bool ThrowOnSaveModAction { get; set; }
+
     public Task SaveModActionAsync(ModAction action)
     {
+        if (ThrowOnSaveModAction)
+        {
+            throw new InvalidOperationException("Audit store unavailable (test).");
+        }
+
         ModActions.Add(action);
         return Task.CompletedTask;
     }

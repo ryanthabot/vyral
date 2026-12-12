@@ -1,21 +1,37 @@
 using System.Text.Json;
+using VyralBot.Core.Services.EventBus;
+using VyralBot.Data;
+using VyralBot.Data.Entities;
 
 namespace VyralBot.Core.Services.StreamEffects;
 
+/// <summary>Outcome of <see cref="StreamEffectPayloads.DispatchAsync"/>.</summary>
+/// <param name="Reply">Chat-ready reply (the ✨ triggered claim, or a ❌ usage error).</param>
+/// <param name="Executed">True only when the effect was audited and published.</param>
+public sealed record StreamEffectDispatchResult(string Reply, bool Executed);
+
 /// <summary>
-/// Builds the effect type + JSON payload for the stream-effect command verbs
-/// (flashlights, lightson, lightsoff, streamdeck). Shared by
-/// <see cref="StreamEffectCommandRouter"/> and the ModCommandEngine so both
-/// entry points produce identical events.
+/// Builds, validates, audits and publishes the effect for the stream-effect
+/// command verbs (flashlights, lightson, lightsoff, streamdeck). This is the
+/// single shared path for both Discord entry points
+/// (<see cref="StreamEffectCommandRouter"/> and the ModCommandEngine streamfx
+/// actions) so both construct identical events, reply identically and audit
+/// with the same canonical action — validation runs once here, after each
+/// caller's existing tier check. Invalid arguments get a ❌ usage reply and
+/// publish/write nothing: a claim of firing must mean it fired.
 /// </summary>
 public static class StreamEffectPayloads
 {
     /// <summary>The stream-effect command verbs, matched case-insensitively.</summary>
     public static readonly string[] Verbs = { "flashlights", "lightson", "lightsoff", "streamdeck" };
 
+    /// <summary>Canonical audit action prefix for stream-effect runs (both entry points).</summary>
+    public const string AuditPrefix = "streamfx:";
+
     /// <summary>
     /// Builds the effect for <paramref name="verb"/>; tokens[0] is the verb and
     /// tokens[1..] are its arguments (the router's message tokenization shape).
+    /// Assumes the arguments are valid — see <see cref="IsValid"/>.
     /// </summary>
     public static (string EffectType, string Payload) Build(string verb, string[] tokens)
     {
@@ -35,5 +51,115 @@ public static class StreamEffectPayloads
             default: // "streamdeck" (the only remaining verb in Verbs)
                 return ("StreamDeckAction", JsonSerializer.Serialize(new { action = string.Join(' ', tokens.Skip(1)) }));
         }
+    }
+
+    /// <summary>
+    /// Argument validation derived from what the subscriber actually consumes:
+    /// streamdeck needs a non-empty action (an empty one is dropped
+    /// downstream with only a log warning); a flashlights colour, when an
+    /// argument is present, must be a #RRGGBB colour as Hue parses it
+    /// (exactly six hex digits after '#'). lightson/lightsoff take no
+    /// arguments and are always valid, as is a bare flashlights (the
+    /// subscriber applies the configured defaults).
+    /// </summary>
+    public static bool IsValid(string verb, string[]? tokens)
+    {
+        switch (verb)
+        {
+            case "flashlights":
+                return tokens is not { Length: > 1 } || IsValidHexColor(tokens[1]);
+            case "lightson":
+            case "lightsoff":
+                return true;
+            default: // "streamdeck" (the only remaining verb in Verbs)
+                return tokens is { Length: > 1 }
+                    && !string.IsNullOrWhiteSpace(string.Join(' ', tokens.Skip(1)));
+        }
+    }
+
+    /// <summary>❌ usage reply for invalid arguments to <paramref name="verb"/>.</summary>
+    /// <param name="commandPrefix">"!" for the router, "!mod " for the mod engine.</param>
+    public static string UsageReply(string verb, string commandPrefix)
+        => verb switch
+        {
+            "flashlights" => $"❌ Usage: {commandPrefix}flashlights [#RRGGBB] [times]",
+            "streamdeck" => $"❌ Usage: {commandPrefix}streamdeck <action name>",
+            _ => $"❌ Usage: {commandPrefix}{verb}"
+        };
+
+    /// <summary>
+    /// The one shared construct-event/audit/reply path: validates the
+    /// arguments (invalid → ❌ usage reply, nothing published or audited),
+    /// writes the canonical <c>streamfx:&lt;verb&gt;</c> audit row BEFORE
+    /// publishing so an audit failure can never produce a fired effect with
+    /// no audit row (the exception propagates like any other), publishes the
+    /// <see cref="StreamEffectEvent"/> and returns the ✨ triggered reply.
+    /// Callers run their existing tier checks before calling this.
+    /// </summary>
+    /// <param name="commandPrefix">"!" for the router, "!mod " for the mod engine (usage replies only).</param>
+    public static async Task<StreamEffectDispatchResult> DispatchAsync(
+        IEventBus eventBus,
+        IDataService data,
+        string verb,
+        string[] tokens,
+        string source,
+        string requestedBy,
+        string requestedByUserId,
+        string channelId,
+        string commandPrefix = "!")
+    {
+        ArgumentNullException.ThrowIfNull(eventBus);
+        ArgumentNullException.ThrowIfNull(data);
+
+        if (!IsValid(verb, tokens))
+        {
+            return new StreamEffectDispatchResult(UsageReply(verb, commandPrefix), false);
+        }
+
+        var (effectType, payload) = Build(verb, tokens);
+        var reply = $"✨ '{verb}' triggered by {requestedBy}.";
+
+        // Audit BEFORE publishing so an audit failure can never produce a
+        // fired effect with no audit row. Same insert shape on both entry
+        // points: caller as the mod, the channel as the target argument,
+        // Details = the chat reply.
+        await data.SaveModActionAsync(new ModAction
+        {
+            ModUsername = requestedBy ?? "",
+            ModUserId = requestedByUserId ?? "",
+            TargetUsername = channelId ?? "",
+            TargetUserId = "",
+            Action = AuditPrefix + verb,
+            Details = reply
+        }).ConfigureAwait(false);
+
+        await eventBus.PublishAsync(new StreamEffectEvent
+        {
+            Source = source,
+            EffectType = effectType,
+            Payload = payload,
+            RequestedBy = requestedBy,
+            ChannelId = channelId ?? ""
+        }).ConfigureAwait(false);
+
+        return new StreamEffectDispatchResult(reply, true);
+    }
+
+    private static bool IsValidHexColor(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length != 7 || value[0] != '#')
+        {
+            return false;
+        }
+
+        for (var i = 1; i < value.Length; i++)
+        {
+            if (!Uri.IsHexDigit(value[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }
