@@ -820,6 +820,34 @@ public partial class App : Application
                 var streamEffects = _host.Services.GetRequiredService<StreamEffectSubscriber>();
                 await streamEffects.StartAsync();
                 Log.Information("Stream effect subscriber started");
+
+                // Discord reply honesty (issue #139): wire the lights
+                // guardrail preflight into both Discord stream-effect entry
+                // points so a gated-off lights effect replies ⛔ blocked
+                // with the reason (and writes no audit row) instead of
+                // claiming "triggered". The preflight is the manager's
+                // non-consuming gate peek; execution re-gates there anyway.
+                // Best-effort in its own try: a wiring failure here must not
+                // masquerade as (or undo) the subscriber start above.
+                try
+                {
+                    var lightsClient = _host.Services.GetRequiredService<VyralBot.Integrations.Lights.ILightsClient>();
+                    Func<string, Task<string?>> lightsGateCheck = verb => verb switch
+                    {
+                        "flashlights" => lightsClient.CheckGateAsync(isFlash: true),
+                        "lightson" or "lightsoff" => lightsClient.CheckGateAsync(isFlash: false),
+                        _ => Task.FromResult<string?>(null),
+                    };
+                    _host.Services.GetRequiredService<VyralBot.Core.Services.StreamEffects.StreamEffectCommandRouter>()
+                        .LightsGateCheck = lightsGateCheck;
+                    _host.Services.GetRequiredService<VyralBot.Core.Services.Moderation.ModCommandEngine>()
+                        .LightsGateCheck = lightsGateCheck;
+                    Log.Information("Stream effect lights gate wired into Discord command entry points");
+                }
+                catch (Exception gateEx)
+                {
+                    Log.Warning(gateEx, "Failed to wire stream effect lights gate into Discord command entry points");
+                }
             }
             catch (Exception ex)
             {

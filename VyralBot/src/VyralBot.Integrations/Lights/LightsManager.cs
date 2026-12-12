@@ -32,7 +32,14 @@ public sealed record LightsConfig(
 /// unrecognised) blocks every path on every call — that is the instant
 /// kill; set it back to Hue/Webhook to re-enable. There is no separate
 /// kill-switch setting and no currency charge (tier gating is the chat
-/// cost; workflow authors charge explicitly via currency nodes).
+/// cost; workflow authors charge explicitly via currency nodes). The kill
+/// also reaches a Hue flash already running: the Hue client is handed a
+/// live provider check it polls between toggles (issue #139), so saving
+/// None mid-flash stops further toggles and restores the pre-flash state.
+/// <see cref="CheckGateAsync"/> is the non-consuming peek the Discord
+/// command path runs before audit/publish so its reply can honestly say
+/// "blocked" (with the reason) instead of claiming a gated-off effect
+/// triggered; execution through this manager re-gates authoritatively.
 ///
 /// Gate order per gated effect: provider configured → offline gate →
 /// per-action cooldown / SetPower debounce → delegate. A null live
@@ -63,6 +70,10 @@ public sealed class LightsManager(
     public const string OfflineMessage =
         "⚠️ Lights blocked while offline — no streaming platform is currently live.";
 
+    /// <summary>One-flash-at-a-time refusal (also the preflight answer while a flash runs).</summary>
+    public const string AlreadyRunningMessage =
+        "⚠️ A light effect is already running — skipped.";
+
     /// <summary>Flash debounce: one flash loop at a time. Rapid deck/chat
     /// triggers that arrive while a flash runs are dropped (not queued) so
     /// concurrent loops can never fight over light state or flood the bridge.
@@ -77,7 +88,7 @@ public sealed class LightsManager(
     {
         if (!await _flashLock.WaitAsync(0).ConfigureAwait(false))
         {
-            return "⚠️ A light effect is already running — skipped.";
+            return AlreadyRunningMessage;
         }
 
         try
@@ -89,7 +100,7 @@ public sealed class LightsManager(
                 return NotConfiguredMessage;
             }
 
-            if (!settingsManualTest && TryGate(snapshot, isFlash: true) is { } blocked)
+            if (!settingsManualTest && TryGate(snapshot, isFlash: true, admit: true) is { } blocked)
             {
                 return blocked;
             }
@@ -111,7 +122,7 @@ public sealed class LightsManager(
             return NotConfiguredMessage;
         }
 
-        if (!settingsManualTest && TryGate(snapshot, isFlash: false) is { } blocked)
+        if (!settingsManualTest && TryGate(snapshot, isFlash: false, admit: true) is { } blocked)
         {
             return blocked;
         }
@@ -128,12 +139,68 @@ public sealed class LightsManager(
     }
 
     /// <summary>
-    /// The single guardrail gate for gated (chat/workflow/deck) effects.
-    /// Returns a block message when the effect must not fire; otherwise
-    /// records the admission time (atomically, so concurrent repeats
-    /// cannot both pass) and returns null.
+    /// Guardrail preflight (issue #139): the same checks <see cref="FlashAsync"/>
+    /// / <see cref="SetPowerAsync"/> enforce, in the same order — provider
+    /// configured → flash lock free → offline → cooldown/debounce peek →
+    /// provider-level allow-list/configuration — but as a <i>peek</i>: it
+    /// never records an admission, so the cooldown/debounce window still
+    /// starts only when an effect is actually admitted at execution. The
+    /// Discord dispatch path runs this before audit/publish so a gated-off
+    /// effect gets a blocked reply (and no audit row) instead of a false
+    /// "triggered" claim; execution re-gates here authoritatively, which
+    /// also covers workflow/deck triggers that never preflight.
     /// </summary>
-    private string? TryGate(LightsConfig snapshot, bool isFlash)
+    public async Task<string?> CheckGateAsync(bool isFlash, CancellationToken ct = default)
+    {
+        _ = ct; // Config reads are local KV lookups; nothing here blocks on the network.
+        var snapshot = await config().ConfigureAwait(false);
+        if (!IsProvider(snapshot, "HUE") && !IsProvider(snapshot, "WEBHOOK"))
+        {
+            return NotConfiguredMessage;
+        }
+
+        if (isFlash && _flashLock.CurrentCount == 0)
+        {
+            return AlreadyRunningMessage;
+        }
+
+        if (TryGate(snapshot, isFlash, admit: false) is { } blocked)
+        {
+            return blocked;
+        }
+
+        // Delegate-level refusals the manager gate cannot see, mirrored so
+        // the Discord reply names the real block reason before publishing.
+        if (IsProvider(snapshot, "HUE"))
+        {
+            if (string.IsNullOrWhiteSpace(snapshot.HueBridgeIp) || string.IsNullOrWhiteSpace(snapshot.HueAppKey))
+            {
+                return HueLightsClient.UnconfiguredMessage;
+            }
+
+            if ((snapshot.HueLightIds?.Count ?? 0) == 0)
+            {
+                return HueLightsClient.NoLightsSelectedMessage;
+            }
+        }
+        else if (IsProvider(snapshot, "WEBHOOK")
+            && string.IsNullOrWhiteSpace(snapshot.WebhookUrl))
+        {
+            return WebhookLightsClient.UnconfiguredMessage;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The single guardrail gate for gated (chat/workflow/deck) effects.
+    /// Returns a block message when the effect must not fire; otherwise —
+    /// when <paramref name="admit"/> — records the admission time
+    /// (atomically, so concurrent repeats cannot both pass) and returns
+    /// null. The preflight peek (<see cref="CheckGateAsync"/>) passes
+    /// <c>admit: false</c> and records nothing.
+    /// </summary>
+    private string? TryGate(LightsConfig snapshot, bool isFlash, bool admit)
     {
         if (snapshot.RequireLive && !AnyPlatformLive())
         {
@@ -154,7 +221,7 @@ public sealed class LightsManager(
                     return $"⚠️ Light flash cooldown — wait {remaining}s before flashing again.";
                 }
 
-                _lastFlashAt = now;
+                if (admit) _lastFlashAt = now;
                 return null;
             }
 
@@ -166,7 +233,7 @@ public sealed class LightsManager(
                 return "⚠️ Lights power change debounced — ignored a rapid repeat.";
             }
 
-            _lastPowerAt = now;
+            if (admit) _lastPowerAt = now;
             return null;
         }
     }
@@ -177,6 +244,9 @@ public sealed class LightsManager(
          liveRegistry.IsLive("Kick") ||
          liveRegistry.IsLive("YouTube"));
 
+    private static bool IsProvider(LightsConfig snapshot, string provider) =>
+        string.Equals((snapshot.Provider ?? string.Empty).Trim(), provider, StringComparison.OrdinalIgnoreCase);
+
     private ILightsClient? CreateClient(LightsConfig snapshot)
     {
         switch ((snapshot.Provider ?? string.Empty).Trim().ToUpperInvariant())
@@ -184,7 +254,15 @@ public sealed class LightsManager(
             case "HUE":
                 return new HueLightsClient(
                     () => Task.FromResult((snapshot.HueBridgeIp, snapshot.HueAppKey, snapshot.HueLightIds ?? [])),
-                    handler);
+                    handler,
+                    // Mid-flash kill (issue #139): re-read the live provider
+                    // between toggles; saving anything other than Hue
+                    // (Provider=None above all) aborts the running flash.
+                    shouldAbort: async () =>
+                    {
+                        var live = await config().ConfigureAwait(false);
+                        return !IsProvider(live, "HUE");
+                    });
             case "WEBHOOK":
                 return new WebhookLightsClient(
                     () => Task.FromResult((snapshot.WebhookUrl ?? string.Empty, snapshot.WebhookToken)),

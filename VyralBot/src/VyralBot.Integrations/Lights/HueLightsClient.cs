@@ -7,17 +7,21 @@ namespace VyralBot.Integrations.Lights;
 /// <summary>
 /// Controls Philips Hue lights over the local bridge API (no SDK).
 /// Bridge credentials are re-read through <c>config</c> on every call so
-/// settings changes apply without a restart.
+/// settings changes apply without a restart. The optional
+/// <c>shouldAbort</c> check is polled between flash toggles (and in ≤50ms
+/// slices of the inter-cycle delay) so a mid-flash provider kill aborts the
+/// loop promptly and restores the pre-flash state (issue #139).
 /// </summary>
 public sealed class HueLightsClient(
     Func<Task<(string? BridgeIp, string? AppKey, IReadOnlyList<string> LightIds)>> config,
     HttpMessageHandler? handler = null,
-    Func<int>? defaultFlashTimes = null) : ILightsClient
+    Func<int>? defaultFlashTimes = null,
+    Func<Task<bool>>? shouldAbort = null) : ILightsClient
 {
-    private const string UnconfiguredMessage = "⚠️ Hue bridge is not configured (set it in Settings → Stream FX).";
+    public const string UnconfiguredMessage = "⚠️ Hue bridge is not configured (set it in Settings → Stream FX).";
 
     /// <summary>Allow-list refusal: an empty Hue light selection controls nothing — never every light on the bridge.</summary>
-    private const string NoLightsSelectedMessage =
+    public const string NoLightsSelectedMessage =
         "⚠️ No lights selected for Stream FX — pick lights in Settings → Stream FX (an empty selection controls nothing).";
 
     // A missing bridge / wrong IP must fail fast — the default HttpClient
@@ -49,15 +53,32 @@ public sealed class HueLightsClient(
                 originals.Add((id, await GetStateAsync(bridgeIp!, appKey!, id, ct).ConfigureAwait(false)));
 
             var restoreFailures = new List<string>();
+            // Mid-flash kill (issue #139): the abort check is polled between
+            // toggles — before each cycle and each PUT, and in ≤50ms slices
+            // of the inter-cycle delay — so saving Provider=None aborts the
+            // running flash promptly with no further toggles. LightsManager
+            // supplies the live provider check via shouldAbort; a caller
+            // cancellation (ct) aborts the same way. The finally restore
+            // below runs on every path.
+            string? abortReason = null;
             try
             {
-                for (var cycle = 0; cycle < times; cycle++)
+                for (var cycle = 0; cycle < times && abortReason is null; cycle++)
                 {
+                    abortReason = await GetAbortReasonAsync(ct).ConfigureAwait(false);
+                    if (abortReason is not null) break;
+
                     var body = FlashBody(xy);
                     foreach (var id in targets)
+                    {
+                        abortReason = await GetAbortReasonAsync(ct).ConfigureAwait(false);
+                        if (abortReason is not null) break;
                         await PutStateAsync(bridgeIp!, appKey!, id, body, ct).ConfigureAwait(false);
+                    }
+
+                    if (abortReason is not null) break;
                     if (cycle < times - 1)
-                        await Task.Delay(intervalMs, ct).ConfigureAwait(false);
+                        abortReason = await DelayUnlessAbortedAsync(intervalMs, ct).ConfigureAwait(false);
                 }
             }
             finally
@@ -79,6 +100,14 @@ public sealed class HueLightsClient(
                         restoreFailures.Add($"{id}: {ex.Message}");
                     }
                 }
+            }
+
+            if (abortReason is not null)
+            {
+                var stopped = $"⚠️ Hue flash stopped — {abortReason}; previous light state restored.";
+                return restoreFailures.Count > 0
+                    ? $"{stopped} ({restoreFailures.Count} restore(s) failed)"
+                    : stopped;
             }
 
             var message = $"💡 Flashed {targets.Count} light(s) {times}x.";
@@ -107,7 +136,13 @@ public sealed class HueLightsClient(
 
             var body = on ? "{\"on\":true}" : "{\"on\":false}";
             foreach (var id in targets)
+            {
+                // Same mid-effect kill as the flash loop (issue #139): a
+                // provider flip between lights stops the remaining toggles.
+                if (await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } abortReason)
+                    return $"⚠️ Hue power switch stopped — {abortReason}.";
                 await PutStateAsync(bridgeIp!, appKey!, id, body, ct).ConfigureAwait(false);
+            }
             return on ? "💡 Lights on." : "💡 Lights off.";
         }
         catch (Exception ex)
@@ -133,6 +168,56 @@ public sealed class HueLightsClient(
 
     private static bool IsConfigured(string? bridgeIp, string? appKey) =>
         !string.IsNullOrWhiteSpace(bridgeIp) && !string.IsNullOrWhiteSpace(appKey);
+
+    /// <summary>
+    /// Mid-effect abort check (issue #139): null means keep going; otherwise
+    /// the returned phrase completes "stopped — …". Caller cancellation wins
+    /// first. The injected <c>shouldAbort</c> check (LightsManager re-reads
+    /// the live provider each time) is fail-closed: if the check itself
+    /// faults, the effect aborts and restores rather than flashing on
+    /// unchecked.
+    /// </summary>
+    private async Task<string?> GetAbortReasonAsync(CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return "cancelled";
+        if (shouldAbort is null) return null;
+        try
+        {
+            return await shouldAbort().ConfigureAwait(false) ? "provider changed mid-effect" : null;
+        }
+        catch (Exception)
+        {
+            return "abort check failed";
+        }
+    }
+
+    /// <summary>
+    /// Inter-cycle delay in ≤50ms slices, polling the abort check between
+    /// slices so a long interval (up to the 5000ms clamp) still aborts
+    /// promptly instead of sitting out the whole pause.
+    /// </summary>
+    private async Task<string?> DelayUnlessAbortedAsync(int intervalMs, CancellationToken ct)
+    {
+        var remainingMs = intervalMs;
+        while (remainingMs > 0)
+        {
+            var sliceMs = Math.Min(remainingMs, 50);
+            try
+            {
+                await Task.Delay(sliceMs, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return "cancelled";
+            }
+
+            remainingMs -= sliceMs;
+            if (await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } abortReason)
+                return abortReason;
+        }
+
+        return null;
+    }
 
     /// <summary>
     /// The explicit allow-list: only the configured ids are ever controlled.

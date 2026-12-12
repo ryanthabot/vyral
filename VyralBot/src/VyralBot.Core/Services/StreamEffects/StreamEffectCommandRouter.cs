@@ -44,6 +44,16 @@ public sealed class StreamEffectCommandRouter
         _data = data ?? throw new ArgumentNullException(nameof(data));
     }
 
+    /// <summary>
+    /// Optional lights guardrail preflight (issue #139): given the verb,
+    /// returns the block reason when the effect must not fire, or null to
+    /// proceed. Set by the DI composition (App.xaml.cs) from the lights
+    /// manager's gate so a gated-off effect replies ⛔ blocked with the
+    /// reason instead of a false "triggered" claim. Null keeps the legacy
+    /// behaviour (the subscriber's manager gate still applies at execution).
+    /// </summary>
+    public Func<string, Task<string?>>? LightsGateCheck { get; set; }
+
     /// <summary>Chat reply when the message is a stream-effect command, or null to fall through to other handlers.</summary>
     public async Task<string?> TryHandleAsync(StreamEffectCommandContext ctx)
     {
@@ -76,7 +86,8 @@ public sealed class StreamEffectCommandRouter
             requestedBy: ctx.SenderUsername,
             requestedByUserId: ctx.SenderUserId,
             channelId: ctx.ChannelId,
-            commandPrefix: "!").ConfigureAwait(false);
+            commandPrefix: "!",
+            lightsGateCheck: LightsGateCheck).ConfigureAwait(false);
 
         return result.Reply;
     }

@@ -137,6 +137,17 @@ public class ModCommandEngine : IModCommandEngine
     /// </summary>
     public Func<string, string, string?, Task<string?>>? ModerationInvoker { get; set; }
 
+    /// <summary>
+    /// Optional lights guardrail preflight for stream-effect verbs
+    /// (issue #139): given the verb, returns the block reason when the
+    /// effect must not fire, or null to proceed. Set by the DI composition
+    /// from the lights manager's gate so a gated-off effect replies
+    /// ⛔ blocked with the reason (and writes no audit row) instead of a
+    /// false "triggered" claim. Null keeps the legacy behaviour (the
+    /// subscriber's manager gate still applies at execution).
+    /// </summary>
+    public Func<string, Task<string?>>? LightsGateCheck { get; set; }
+
     /// <inheritdoc />
     public async Task StartAsync()
     {
@@ -685,7 +696,8 @@ public class ModCommandEngine : IModCommandEngine
             requestedBy: message.Username,
             requestedByUserId: message.SenderUserId ?? "",
             channelId: message.ChannelId ?? "",
-            commandPrefix: "!mod ").ConfigureAwait(false);
+            commandPrefix: "!mod ",
+            lightsGateCheck: LightsGateCheck).ConfigureAwait(false);
 
         return (result.Reply, null, result.Executed);
     }
