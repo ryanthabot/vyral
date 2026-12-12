@@ -557,7 +557,7 @@ public class YouTubeChatService : IYouTubeService, IDisposable
                 // If we don't have a liveChatId, try to find one
                 if (string.IsNullOrEmpty(_liveChatId))
                 {
-                    _liveChatId = await FindActiveLiveChatIdAsync();
+                    _liveChatId = await FindActiveLiveChatIdAsync(ct);
                     if (!string.IsNullOrEmpty(_liveChatId))
                     {
                         _logger.LogInformation("🔴 Found active live broadcast! LiveChatId: {LiveChatId}", _liveChatId);
@@ -1044,24 +1044,29 @@ public class YouTubeChatService : IYouTubeService, IDisposable
 
     #region Live Broadcast Discovery
 
-    private async Task<string?> FindActiveLiveChatIdAsync()
+    private async Task<string?> FindActiveLiveChatIdAsync(CancellationToken cancellationToken = default)
     {
         try
         {
-            await EnsureTokenFreshAsync();
+            await EnsureTokenFreshAsync(cancellationToken);
 
             // First try active broadcasts
-            var chatId = await QueryBroadcastsForChatIdAsync("active");
+            var chatId = await QueryBroadcastsForChatIdAsync("active", cancellationToken);
             if (!string.IsNullOrEmpty(chatId))
                 return chatId;
 
             // Fall back to all broadcasts (upcoming, testing, etc. also have liveChatIds)
             _logger.LogInformation("🔍 No active broadcast found, checking all broadcasts...");
-            chatId = await QueryBroadcastsForChatIdAsync(null);
+            chatId = await QueryBroadcastsForChatIdAsync(null, cancellationToken);
             if (!string.IsNullOrEmpty(chatId))
                 return chatId;
 
             _logger.LogDebug("No YouTube live broadcasts with liveChatId found");
+            return null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug("YouTube broadcast discovery cancelled");
             return null;
         }
         catch (Exception ex)
@@ -1073,60 +1078,84 @@ public class YouTubeChatService : IYouTubeService, IDisposable
 
     /// <summary>
     /// Queries YouTube liveBroadcasts API for a liveChatId.
+    /// On 401/403 the token is refreshed and the query retried exactly once
+    /// (#95): a persistently rejected token fails cleanly instead of the
+    /// unbounded refresh-retry recursion this method used to perform.
     /// </summary>
     /// <param name="broadcastStatus">Status filter (active, upcoming, completed) or null for all broadcasts.</param>
-    private async Task<string?> QueryBroadcastsForChatIdAsync(string? broadcastStatus)
+    private async Task<string?> QueryBroadcastsForChatIdAsync(string? broadcastStatus, CancellationToken cancellationToken = default)
     {
         try
         {
-            var url = broadcastStatus != null
-                ? $"{YouTubeApiBase}/liveBroadcasts?part=snippet&broadcastStatus={broadcastStatus}&mine=true"
-                : $"{YouTubeApiBase}/liveBroadcasts?part=snippet&mine=true";
-
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
-
-            var response = await _httpClient.SendAsync(request);
-
-            if (!response.IsSuccessStatusCode)
+            // Bounded retry (#95): initial attempt + at most one retry after
+            // a successful token refresh, mirroring SendMessageAsync and
+            // SendYouTubeApiAsync.
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                var errorBody = await response.Content.ReadAsStringAsync();
-                _logger.LogWarning("⚠️ Failed to check live broadcasts (status={Status}): {HttpStatus} - {Error}",
-                    broadcastStatus ?? "all", response.StatusCode, errorBody);
+                cancellationToken.ThrowIfCancellationRequested();
 
-                // Try refresh and retry once
-                if ((response.StatusCode == System.Net.HttpStatusCode.Unauthorized ||
-                     response.StatusCode == System.Net.HttpStatusCode.Forbidden) &&
-                    await RefreshTokenAsync())
+                var url = broadcastStatus != null
+                    ? $"{YouTubeApiBase}/liveBroadcasts?part=snippet&broadcastStatus={broadcastStatus}&mine=true"
+                    : $"{YouTubeApiBase}/liveBroadcasts?part=snippet&mine=true";
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
+
+                using var response = await _httpClient.SendAsync(request, cancellationToken);
+
+                if (!response.IsSuccessStatusCode)
                 {
-                    return await QueryBroadcastsForChatIdAsync(broadcastStatus);
+                    var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                    _logger.LogWarning("⚠️ Failed to check live broadcasts (status={Status}): {HttpStatus} - {Error}",
+                        broadcastStatus ?? "all", response.StatusCode, errorBody);
+
+                    var authRejected = response.StatusCode == System.Net.HttpStatusCode.Unauthorized ||
+                                       response.StatusCode == System.Net.HttpStatusCode.Forbidden;
+                    if (authRejected && attempt == 0 && await RefreshTokenAsync(cancellationToken))
+                    {
+                        continue; // single retry with the refreshed token
+                    }
+
+                    if (authRejected)
+                    {
+                        _logger.LogWarning(
+                            "⚠️ YouTube still rejects the token after one refresh (status={Status}): {HttpStatus}; giving up broadcast discovery for now (#95).",
+                            broadcastStatus ?? "all", response.StatusCode);
+                    }
+
+                    return null;
+                }
+
+                var json = await response.Content.ReadAsStringAsync(cancellationToken);
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+
+                if (root.TryGetProperty("items", out var items))
+                {
+                    foreach (var item in items.EnumerateArray())
+                    {
+                        if (item.TryGetProperty("snippet", out var snippet) &&
+                            snippet.TryGetProperty("liveChatId", out var chatIdProp))
+                        {
+                            var chatId = chatIdProp.GetString();
+                            if (!string.IsNullOrEmpty(chatId))
+                            {
+                                _logger.LogInformation("🔴 Found broadcast (status={Status}) with liveChatId: {ChatId}",
+                                    broadcastStatus ?? "all", chatId);
+                                return chatId;
+                            }
+                        }
+                    }
                 }
 
                 return null;
             }
 
-            var json = await response.Content.ReadAsStringAsync();
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-
-            if (root.TryGetProperty("items", out var items))
-            {
-                foreach (var item in items.EnumerateArray())
-                {
-                    if (item.TryGetProperty("snippet", out var snippet) &&
-                        snippet.TryGetProperty("liveChatId", out var chatIdProp))
-                    {
-                        var chatId = chatIdProp.GetString();
-                        if (!string.IsNullOrEmpty(chatId))
-                        {
-                            _logger.LogInformation("🔴 Found broadcast (status={Status}) with liveChatId: {ChatId}",
-                                broadcastStatus ?? "all", chatId);
-                            return chatId;
-                        }
-                    }
-                }
-            }
-
+            return null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug("YouTube broadcast query cancelled (status={Status})", broadcastStatus ?? "all");
             return null;
         }
         catch (Exception ex)
@@ -1140,17 +1169,17 @@ public class YouTubeChatService : IYouTubeService, IDisposable
 
     #region Token Refresh
 
-    private async Task EnsureTokenFreshAsync()
+    private async Task EnsureTokenFreshAsync(CancellationToken cancellationToken = default)
     {
         if (_platform?.TokenExpiresAt.HasValue == true &&
             _platform.TokenExpiresAt.Value <= DateTime.UtcNow.AddMinutes(5))
         {
             _logger.LogInformation("🔄 YouTube access token expiring soon, refreshing...");
-            await RefreshTokenAsync();
+            await RefreshTokenAsync(cancellationToken);
         }
     }
 
-    private async Task<bool> RefreshTokenAsync()
+    private async Task<bool> RefreshTokenAsync(CancellationToken cancellationToken = default)
     {
         try
         {
@@ -1177,8 +1206,8 @@ public class YouTubeChatService : IYouTubeService, IDisposable
                 ["grant_type"] = "refresh_token"
             });
 
-            var response = await _httpClient.PostAsync(TokenEndpoint, formContent);
-            var responseBody = await response.Content.ReadAsStringAsync();
+            var response = await _httpClient.PostAsync(TokenEndpoint, formContent, cancellationToken);
+            var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
 
             if (!response.IsSuccessStatusCode)
             {
@@ -1231,6 +1260,11 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             }
 
             _logger.LogError("❌ YouTube token refresh response missing access_token");
+            return false;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug("YouTube token refresh cancelled");
             return false;
         }
         catch (Exception ex)
