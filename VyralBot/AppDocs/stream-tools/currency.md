@@ -130,6 +130,8 @@ Event bonus amounts come from `CurrencySetting`: follow 100, subscribe 500, gift
 
 Daily streaks use the `ViewerStreak` entity: once per UTC day, consecutive days increment the streak, a gap resets it to 1, and the bonus is `DailyBonusAmount` (100) plus a streak add-on — day 1 adds 50, day 5+ adds 100, day 10+ adds 250.
 
+**Chat hot-path throttling.** The two per-message earning streams above do not hit SQLite on every message (issue #91): chat activity checks its cooldown against a bounded in-memory stamp under the per-account gate **before** any SELECT, falling back to the persisted `LastChatActivityUpdate` on a stamp miss (so a restart mid-cooldown still honors it), and the first-chat bonus remembers each viewer's decision (paid, or a row already existed) so later messages skip the SELECT entirely. Fault behavior is pinned (issue #140): a **failed** chat-activity payout records no stamp — persisted or in-memory — so the next message retries and pays exactly once; if the payout lands but persisting the cooldown timestamp afterwards fails, the award stands and the in-memory stamp prevents a double-pay (the persisted stamp catches up on the next successful award). A failed first-chat payout is likewise not remembered and retries on the next message. All of these stamps are cleared when the profile switches, so nothing from one profile's wallet leaks into the next.
+
 ### Multipliers — the stack that now applies
 
 Earning paths apply the full multiplier stack, floored with `Math.Floor`:

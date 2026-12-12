@@ -134,6 +134,12 @@ active profile switches.
   miss the persisted `LastChatActivityUpdate` decides exactly as before and
   seeds the stamp — so a restart mid-cooldown still honors the persisted
   cooldown. When due, the award and the persisted stamp write are unchanged.
+  A **failed** payout records no stamp at all (persisted or in-memory), so
+  the next message retries and pays exactly once (issue #140). If the payout
+  lands but persisting the cooldown timestamp afterwards fails, the award
+  stands, the failure is logged, and the in-memory stamp still records the
+  award that process-wide — never a double-pay on the next message; the
+  persisted stamp catches up on the next successful award.
 - **First-chat bonus** (`CurrencyService.AwardFirstChatBonusAsync`): once a
   viewer's decision is known (bonus paid, or a currency row already existed)
   it is remembered and later messages return without a SELECT (re-checked
@@ -143,7 +149,10 @@ active profile switches.
 
 Pinned by `tests/VyralBot.UI.Tests/ChatHotPathDbThrottlingTests.cs` (counting
 fake `IDataService`: DB-call counts per repeated message, window-expiry
-credits, stream-id bypass, concurrent-exactly-once).
+credits, stream-id bypass, concurrent-exactly-once; issue #140 adds
+failed-payout retry/no-double-credit pins and profile-switch pins proving
+no stamp leaks into the new profile — watchtime first-message persistence
+included).
 
 ## Known gaps (W10 audit, not fixed here — outside file ownership)
 
