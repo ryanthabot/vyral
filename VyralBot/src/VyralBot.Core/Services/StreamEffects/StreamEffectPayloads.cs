@@ -6,7 +6,7 @@ using VyralBot.Data.Entities;
 namespace VyralBot.Core.Services.StreamEffects;
 
 /// <summary>Outcome of <see cref="StreamEffectPayloads.DispatchAsync"/>.</summary>
-/// <param name="Reply">Chat-ready reply (the ✨ triggered claim, or a ❌ usage error).</param>
+/// <param name="Reply">Chat-ready reply (the ✨ triggered claim, a ⛔ blocked refusal, or a ❌ usage error).</param>
 /// <param name="Executed">True only when the effect was audited and published.</param>
 public sealed record StreamEffectDispatchResult(string Reply, bool Executed);
 
@@ -18,7 +18,10 @@ public sealed record StreamEffectDispatchResult(string Reply, bool Executed);
 /// actions) so both construct identical events, reply identically and audit
 /// with the same canonical action — validation runs once here, after each
 /// caller's existing tier check. Invalid arguments get a ❌ usage reply and
-/// publish/write nothing: a claim of firing must mean it fired.
+/// publish/write nothing: a claim of firing must mean it fired. Lights
+/// verbs also run the guardrail preflight here (issue #139): a gated-off
+/// effect gets a ⛔ blocked reply with the reason and likewise
+/// publishes/writes nothing.
 /// </summary>
 public static class StreamEffectPayloads
 {
@@ -129,6 +132,17 @@ public static class StreamEffectPayloads
         }
     }
 
+    /// <summary>
+    /// ⛔ blocked reply for a lights verb the guardrail gate refuses
+    /// (issue #139): pinned format <c>⛔ '&lt;verb&gt;' blocked — &lt;reason&gt;</c>,
+    /// where <paramref name="reason"/> is the gate's own user-facing block
+    /// message (not configured / offline / cooldown / debounced / already
+    /// running / no lights selected / gate check failed). A blocked effect
+    /// publishes nothing and writes no audit row.
+    /// </summary>
+    public static string BuildBlockedReply(string verb, string reason)
+        => $"⛔ '{verb}' blocked — {reason}";
+
     /// <summary>❌ usage reply for invalid arguments to <paramref name="verb"/>.</summary>
     /// <param name="commandPrefix">"!" for the router, "!mod " for the mod engine.</param>
     public static string UsageReply(string verb, string commandPrefix)
@@ -142,13 +156,21 @@ public static class StreamEffectPayloads
     /// <summary>
     /// The one shared construct-event/audit/reply path: validates the
     /// arguments (invalid → ❌ usage reply, nothing published or audited),
-    /// writes the canonical <c>streamfx:&lt;verb&gt;</c> audit row BEFORE
-    /// publishing so an audit failure can never produce a fired effect with
-    /// no audit row (the exception propagates like any other), publishes the
-    /// <see cref="StreamEffectEvent"/> and returns the ✨ triggered reply.
-    /// Callers run their existing tier checks before calling this.
+    /// runs the lights guardrail preflight when one is supplied (blocked →
+    /// ⛔ blocked reply naming the reason, nothing published or audited —
+    /// issue #139: the gate used to reject only inside the subscriber,
+    /// after this reply had already claimed "triggered" and the audit row
+    /// was written), writes the canonical <c>streamfx:&lt;verb&gt;</c> audit
+    /// row BEFORE publishing so an audit failure can never produce a fired
+    /// effect with no audit row (the exception propagates like any other),
+    /// publishes the <see cref="StreamEffectEvent"/> and returns the ✨
+    /// triggered reply. Callers run their existing tier checks before
+    /// calling this. The preflight is a peek: execution through the lights
+    /// manager re-gates authoritatively (and covers workflow/deck paths
+    /// that never preflight).
     /// </summary>
     /// <param name="commandPrefix">"!" for the router, "!mod " for the mod engine (usage replies only).</param>
+    /// <param name="lightsGateCheck">Optional lights guardrail preflight: given the verb, returns the block reason when the effect must not fire, or null to proceed. Wired by the composition root to the lights manager's gate; lights verbs only (<c>streamdeck</c> is never gated). A throwing check fails closed with a blocked reply.</param>
     public static async Task<StreamEffectDispatchResult> DispatchAsync(
         IEventBus eventBus,
         IDataService data,
@@ -158,7 +180,8 @@ public static class StreamEffectPayloads
         string requestedBy,
         string requestedByUserId,
         string channelId,
-        string commandPrefix = "!")
+        string commandPrefix = "!",
+        Func<string, Task<string?>>? lightsGateCheck = null)
     {
         ArgumentNullException.ThrowIfNull(eventBus);
         ArgumentNullException.ThrowIfNull(data);
@@ -166,6 +189,26 @@ public static class StreamEffectPayloads
         if (!IsValid(verb, tokens))
         {
             return new StreamEffectDispatchResult(UsageReply(verb, commandPrefix), false);
+        }
+
+        if (lightsGateCheck is not null && verb != "streamdeck")
+        {
+            string? blocked;
+            try
+            {
+                blocked = await lightsGateCheck(verb).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // Fail closed: an unchecked effect must not be reported as
+                // triggered, and publishes/audits nothing.
+                blocked = $"⚠️ Lights gate check failed: {ex.Message}";
+            }
+
+            if (!string.IsNullOrWhiteSpace(blocked))
+            {
+                return new StreamEffectDispatchResult(BuildBlockedReply(verb, blocked), false);
+            }
         }
 
         var (effectType, payload) = Build(verb, tokens);

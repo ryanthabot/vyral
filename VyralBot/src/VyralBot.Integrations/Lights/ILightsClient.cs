@@ -18,4 +18,18 @@ public interface ILightsClient
     Task<string> FlashAsync(string? hexColor, int times, int intervalMs, CancellationToken ct = default, bool settingsManualTest = false);
     Task<string> SetPowerAsync(bool on, CancellationToken ct = default, bool settingsManualTest = false);
     Task<List<LightInfo>> GetLightsAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// Guardrail preflight for the gated (chat) path (issue #139): returns
+    /// the block message when an effect of this kind must not fire right
+    /// now (provider None/unrecognised, offline, cooldown/debounce, flash
+    /// already running, or the provider's allow-list/unconfigured refusal),
+    /// or null when it may proceed. <see cref="LightsManager"/> implements
+    /// the real gate as a <i>peek</i> — it never consumes the cooldown or
+    /// debounce window; the manager re-checks authoritatively at execution.
+    /// The default (provider clients and test doubles) is no preflight.
+    /// Never used by the Settings manual test.
+    /// </summary>
+    Task<string?> CheckGateAsync(bool isFlash, CancellationToken ct = default)
+        => Task.FromResult<string?>(null);
 }

@@ -2005,7 +2005,7 @@
                                               HorizontalAlignment="Left"
                                               Margin="0,0,0,12"/>
 
-                                    <TextBlock Text="Kill switch: provider None above blocks every light effect (chat, workflows, deck and test flash) until a provider is chosen and saved. Chat/workflow/deck effects also require a live stream and an explicit Hue light selection, and respect the flash cooldown / power debounce below. The test-flash button is exempt from the live/selection gates."
+                                    <TextBlock Text="Kill switch: provider None above blocks every light effect (chat, workflows, deck and test flash) until a provider is chosen and saved — saving None mid-flash also stops a running Hue flash and restores the lights. Chat/workflow/deck effects also require a live stream and an explicit Hue light selection, and respect the flash cooldown / power debounce below. The test-flash button is exempt from the live/selection gates."
                                                FontSize="11"
                                                Foreground="{DynamicResource TextMutedBrush}"
                                                TextWrapping="Wrap"

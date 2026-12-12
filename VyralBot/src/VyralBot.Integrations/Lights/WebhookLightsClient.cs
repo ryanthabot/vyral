@@ -12,7 +12,7 @@ public sealed class WebhookLightsClient(
     Func<Task<(string Url, string? Token)>> config,
     HttpMessageHandler? handler = null) : ILightsClient
 {
-    private const string UnconfiguredMessage = "⚠️ Lights webhook is not configured (set it in Settings → Stream FX).";
+    public const string UnconfiguredMessage = "⚠️ Lights webhook is not configured (set it in Settings → Stream FX).";
     // Fail fast against an unreachable endpoint (default HttpClient timeout is 100s).
     private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
