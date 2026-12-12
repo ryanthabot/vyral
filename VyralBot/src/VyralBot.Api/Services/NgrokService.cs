@@ -433,19 +433,26 @@ public class NgrokService : IDisposable
             }
 
             var stdout = await outputTask.ConfigureAwait(false);
-            var stderr = await errorTask.ConfigureAwait(false);
+            // Stderr is drained (above) so a chatty probe cannot block on a
+            // full pipe, but its content is never an installed signal: a
+            // broken binary's panic output must not count as success.
+            _ = await errorTask.ConfigureAwait(false);
 
             // Best-effort: with the real ProcessManager the ExitCode read
             // usually throws (the object was already disposed on exit — the
-            // same race RestreamEngine documents), in which case a timely
-            // exit that produced version output is the installed signal.
+            // same race RestreamEngine documents). In that case ExitCode is
+            // simply unavailable in the usual path, so the installed signal
+            // is stdout that actually looks like `ngrok version` output —
+            // any non-empty output is NOT enough, because a probe that
+            // writes an error and exits non-zero (e.g. a panicking binary)
+            // must still report not-installed.
             try
             {
                 return process.ExitCode == 0;
             }
             catch (Exception)
             {
-                return !string.IsNullOrWhiteSpace(stdout) || !string.IsNullOrWhiteSpace(stderr);
+                return stdout.Contains("ngrok version", StringComparison.OrdinalIgnoreCase);
             }
         }
         catch (Exception)

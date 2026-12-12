@@ -107,6 +107,11 @@ public class NgrokServicePipeDrainTests
         // any ExitCode read.
         Assert.Contains("KillProcessAsync", probe);
         Assert.DoesNotContain("WaitForExit(5000);", probe);
+
+        // The ExitCode-unreadable fallback must require real version output
+        // on stdout — mere non-empty output (e.g. a panicking binary's
+        // stderr/stdout noise) must not report installed.
+        Assert.Contains("ngrok version", probe);
     }
 
     [Fact]
@@ -134,6 +139,7 @@ public class NgrokServicePipeDrainTests
         Healthy,
         HangOnVersion,
         FailOnVersion,
+        FailOnVersionNoisy,
         Missing,
     }
 
@@ -277,6 +283,13 @@ public class NgrokServicePipeDrainTests
         {
             FakeNgrokBehavior.HangOnVersion => "ping -n 60 127.0.0.1 >nul\r\nexit /b 0",
             FakeNgrokBehavior.FailOnVersion => "exit /b 3",
+            // Noisy failure: writes errors to stderr (and a non-version line
+            // to stdout) before exiting non-zero — the broken-binary case
+            // the ExitCode fallback in the probe must not wave through.
+            FakeNgrokBehavior.FailOnVersionNoisy =>
+                "echo fatal: failed to start ngrok agent 1>&2\r\n" +
+                "echo panic: something broke\r\n" +
+                "exit /b 3",
             _ => "echo ngrok version 3.5.0\r\nexit /b 0",
         };
 
@@ -378,6 +391,28 @@ public class NgrokServicePipeDrainTests
 
         Assert.False(started);
         Assert.Single(manager.Captured);
+        Assert.Empty(manager.GetActiveProcesses());
+    }
+
+    [Fact]
+    public async Task StartTunnel_NoisyFailingVersionProbe_ReportsNotInstalled()
+    {
+        // The ExitCode-unreadable fallback must not treat error output as
+        // success: a probe that writes to stderr/stdout and exits non-zero
+        // (broken binary) reports not-installed and the tunnel never starts.
+        // The fake manager disposes on exit like the real one, so the probe
+        // really does take the fallback path here.
+        var marker = Path.Combine(Path.GetTempPath(), "vyral-ngrok-noisy-" + Guid.NewGuid().ToString("N") + ".txt");
+        var manager = new CapturingProcessManager(
+            WriteFakeNgrok(marker, FakeNgrokBehavior.FailOnVersionNoisy), FakeNgrokBehavior.FailOnVersionNoisy);
+        using var service = Service(manager);
+
+        var started = await service.StartTunnelAsync(5999, "test-token-123");
+
+        Assert.False(started);
+        Assert.False(service.IsConnected);
+        Assert.Single(manager.Captured); // probe only — tunnel never started
+        Assert.Single(manager.StartedPids); // probe process really ran and exited
         Assert.Empty(manager.GetActiveProcesses());
     }
 
