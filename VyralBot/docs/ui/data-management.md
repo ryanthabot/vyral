@@ -22,7 +22,10 @@ cleanup/backup/maintenance actions for the current profile.
 - **Import Profile Backup** — `OpenFileDialog` (zip) → `IProfileService.ImportProfileAsync`
   (wave-9: this was previously service-level only with no UI caller). The service
   reads the ZIP's `profile.json` and refuses with `InvalidOperationException`
-  when a profile with that name already exists; the refusal surfaces as a status
+  when a profile with that name already exists, when any `profile.json`-named
+  entry in the ZIP (root, nested, or duplicate) carries an invalid traversal
+  name, or when the ZIP has no single root `profile.json` (see
+  `docs/services/profile-service.md`); the refusal surfaces as a status
   message. Imported profiles appear in the selector on next start / profile switch.
 
 ## Conventions
