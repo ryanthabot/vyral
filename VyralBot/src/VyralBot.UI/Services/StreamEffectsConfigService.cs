@@ -104,6 +104,16 @@ public sealed class StreamEffectsConfigService
     }
 
     /// <summary>
+    /// Lightweight provider-only read (issue #191): the single
+    /// <see cref="LightsProviderKey"/> KV lookup with its default — no
+    /// other keys, no secret unwraps. This is the hot-path probe for the
+    /// mid-flash/mid-power abort check, which polls every ≤50ms during
+    /// long delays; callers needing anything beyond provider==Hue must
+    /// use <see cref="GetSnapshotAsync"/> instead.
+    /// </summary>
+    public Task<string> GetProviderAsync() => GetAsync(LightsProviderKey, DefaultProvider);
+
+    /// <summary>
     /// Reads all Stream FX settings with defaults applied (unparseable ints
     /// fall back to their defaults, LightIds are a trimmed CSV).
     /// </summary>
