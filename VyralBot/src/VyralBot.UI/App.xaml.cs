@@ -712,8 +712,10 @@ public partial class App : Application
             // Core-side IModDiscordBot mirror to IDiscordService (Core cannot
             // reference VyralBot.Integrations). The channel provider resolves
             // Config "Mod.ChannelId" (saved by the Moderator page / Settings →
-            // Moderator) first and falls back to the primary running bot's
-            // DiscordBots row. Best-effort — a failure here must not break
+            // Moderator) first and falls back to the ORIGIN bot's DiscordBots
+            // row (issue #126: per-bot, so a non-primary bot's mod channel
+            // matches its own messages and Primary's channel never authorizes
+            // another bot). Best-effort — a failure here must not break
             // startup.
             try
             {
@@ -727,9 +729,9 @@ public partial class App : Application
                 // Async end-to-end: this fires for every Discord chat message,
                 // so it must await SQLite instead of blocking a handler thread
                 // on a sync-over-async wait (issue #23).
-                modEngine.ModChannelIdProvider = () =>
+                modEngine.ModChannelIdProvider = botId =>
                     VyralBot.Core.Services.Moderation.ModCommandEngine.ResolveModChannelIdAsync(
-                        modData, modBotManager.Primary?.BotId);
+                        modData, botId);
 
                 modEngine.BotResolver = botId =>
                 {
@@ -749,7 +751,8 @@ public partial class App : Application
                     {
                         // Single-resolve per message (issue #117): the filter
                         // resolves the mod channel (exactly once, via
-                        // ModChannelFilter) and threads the result onto the
+                        // ModChannelFilter, for the message's origin bot —
+                        // issue #126) and threads the result onto the
                         // forwarded message, so the engine consumes it verbatim
                         // instead of hitting SQLite a second time. Fault paths
                         // fail closed at the filter (issue #144): during a

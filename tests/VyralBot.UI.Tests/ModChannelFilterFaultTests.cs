@@ -48,7 +48,7 @@ public class ModChannelFilterFaultTests
     [Fact]
     public async Task ProviderThrows_ModAttempt_ForwardedFaulted_EngineRepliesGeneric_NoExecution_NoThrow()
     {
-        var t = MakeEngine(() => throw new InvalidOperationException("SQLite busy (test)"));
+        var t = MakeEngine(_ => throw new InvalidOperationException("SQLite busy (test)"));
         t.Roles.Store[AdminSender] = "Admin";
         var handlerCalls = 0;
 
@@ -65,7 +65,7 @@ public class ModChannelFilterFaultTests
     [Fact]
     public async Task ProviderThrows_OrdinaryChatter_DroppedAtFilter_HandlerNotInvoked()
     {
-        var t = MakeEngine(() => throw new InvalidOperationException("SQLite busy (test)"));
+        var t = MakeEngine(_ => throw new InvalidOperationException("SQLite busy (test)"));
         var handlerCalls = 0;
 
         await RunFilterAsync(t, "hello", "hello everyone, nice stream", c => handlerCalls++);
@@ -80,7 +80,7 @@ public class ModChannelFilterFaultTests
     [Fact]
     public async Task ProviderThrows_StreamFxAttempt_ForwardedFaulted_EngineRepliesGeneric_NoExecution()
     {
-        var t = MakeEngine(() => throw new InvalidOperationException("SQLite busy (test)"));
+        var t = MakeEngine(_ => throw new InvalidOperationException("SQLite busy (test)"));
         t.Roles.Store[AdminSender] = "Admin";
         var handlerCalls = 0;
 
@@ -105,7 +105,7 @@ public class ModChannelFilterFaultTests
         Assert.True(ModChannelFilter.IsCommandAttempt("!flashlights #fff"));
         Assert.True(ModChannelFilter.IsCommandAttempt("!mod flashlights #fff"));
 
-        var t = MakeEngine(() => throw new InvalidOperationException("SQLite busy (test)"));
+        var t = MakeEngine(_ => throw new InvalidOperationException("SQLite busy (test)"));
         var handlerCalls = 0;
         await RunFilterAsync(t, "hello", "!moderator hello", c => handlerCalls++);
         await RunFilterAsync(t, "hello", "hey !flashlights wow", c => handlerCalls++);
@@ -121,7 +121,7 @@ public class ModChannelFilterFaultTests
     [Fact]
     public async Task ThrowingConnectedChannels_ModAttempt_FailClosed_EngineRepliesGeneric_NoThrow()
     {
-        var t = MakeEngine(() => Task.FromResult<string?>(ModChannelId));
+        var t = MakeEngine(_ => Task.FromResult<string?>(ModChannelId));
         t.Roles.Store[AdminSender] = "Admin";
         var handlerCalls = 0;
 
@@ -140,7 +140,7 @@ public class ModChannelFilterFaultTests
     [Fact]
     public async Task ThrowingConnectedChannels_StreamFxAttempt_FailClosed_NoThrow()
     {
-        var t = MakeEngine(() => Task.FromResult<string?>(ModChannelId));
+        var t = MakeEngine(_ => Task.FromResult<string?>(ModChannelId));
         var handlerCalls = 0;
 
         await RunFilterAsync(t, OtherChannelId, "!lightsoff", c => handlerCalls++,
@@ -155,7 +155,7 @@ public class ModChannelFilterFaultTests
     [Fact]
     public async Task ThrowingConnectedChannels_Ordinary_PassThrough_NoThrow()
     {
-        var t = MakeEngine(() => Task.FromResult<string?>(ModChannelId));
+        var t = MakeEngine(_ => Task.FromResult<string?>(ModChannelId));
         var handlerCalls = 0;
 
         // Ordinary messages pass through (forwarded normally; the engine
@@ -179,7 +179,7 @@ public class ModChannelFilterFaultTests
         var providerCalls = 0;
         var decision1 = await ModChannelFilter.DecideAsync(
             "!mod", ModChannelId, BotId,
-            () => { providerCalls++; return Task.FromResult<string?>(ModChannelId); },
+            _ => { providerCalls++; return Task.FromResult<string?>(ModChannelId); },
             new StubConnectedChannelService(accepts: false));
         Assert.Equal(ModChannelFilterDecisionKind.Forward, decision1.Kind);
         Assert.Equal(ModChannelId, decision1.ResolvedModChannelId);
@@ -190,7 +190,7 @@ public class ModChannelFilterFaultTests
         // Non-mod channel + AcceptsCommandsAsync false => drop at filter.
         var decision2 = await ModChannelFilter.DecideAsync(
             "!mod", OtherChannelId, BotId,
-            () => { providerCalls++; return Task.FromResult<string?>(ModChannelId); },
+            _ => { providerCalls++; return Task.FromResult<string?>(ModChannelId); },
             new StubConnectedChannelService(accepts: false));
         Assert.Equal(ModChannelFilterDecisionKind.Drop, decision2.Kind);
         Assert.Equal(2, providerCalls);
@@ -198,7 +198,7 @@ public class ModChannelFilterFaultTests
         // Non-mod channel + AcceptsCommandsAsync true => forward threaded.
         var decision3 = await ModChannelFilter.DecideAsync(
             "whatever", OtherChannelId, BotId,
-            () => { providerCalls++; return Task.FromResult<string?>(ModChannelId); },
+            _ => { providerCalls++; return Task.FromResult<string?>(ModChannelId); },
             new StubConnectedChannelService(accepts: true));
         Assert.Equal(ModChannelFilterDecisionKind.Forward, decision3.Kind);
         Assert.Equal(3, providerCalls);
@@ -248,7 +248,7 @@ public class ModChannelFilterFaultTests
 
     private sealed class Harness
     {
-        public Harness(Func<Task<string?>> modChannel)
+        public Harness(Func<string?, Task<string?>> modChannel)
         {
             Data = new FakeDataService();
             Currency = new FakeCurrencyService();
@@ -276,7 +276,7 @@ public class ModChannelFilterFaultTests
         public ModCommandEngine Engine { get; }
     }
 
-    private static Harness MakeEngine(Func<Task<string?>> modChannel) => new(modChannel);
+    private static Harness MakeEngine(Func<string?, Task<string?>> modChannel) => new(modChannel);
 
     private sealed class StubConnectedChannelService : IConnectedChannelService
     {

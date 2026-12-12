@@ -23,11 +23,14 @@ namespace VyralBot.UI.Tests;
 /// These tests are deliberately reflection/source based so they compile
 /// against both the old sync signature and the fixed async one: they fail
 /// while the provider is sync or the App wiring blocks, and pass once the
-/// provider is <c>Func&lt;Task&lt;string?&gt;&gt;</c> awaited at both call sites.
+/// provider is async and awaited at both call sites. Since issue #126 the
+/// provider also takes the ORIGIN bot id (<c>Func&lt;string?,
+/// Task&lt;string?&gt;&gt;</c>) so the mod channel resolves per bot.
 /// Resolution semantics (explicit Mod.ChannelId config wins; otherwise the
-/// primary bot's ModChannelId, else the first bot with one set; empty = inert)
-/// are pinned behaviourally by the Resolve_* tests below (via
-/// <see cref="ModCommandEngine.ResolveModChannelIdAsync"/>) and do not change.
+/// origin bot's ModChannelId; a missing bot id fails closed with no
+/// first-bot fallback; empty = inert) are pinned behaviourally by the
+/// Resolve_* tests below (via
+/// <see cref="ModCommandEngine.ResolveModChannelIdAsync"/>).
 /// </summary>
 public class ModChannelIdProviderAsyncTests
 {
@@ -43,8 +46,9 @@ public class ModChannelIdProviderAsyncTests
 
         // The provider backs onto SQLite (GetConfigValueAsync /
         // GetDiscordBotsAsync), so it must be awaitable rather than forcing
-        // callers into .GetAwaiter().GetResult().
-        Assert.Equal(typeof(Func<Task<string?>>), property!.PropertyType);
+        // callers into .GetAwaiter().GetResult(). Since #126 it also takes
+        // the origin bot id so the channel resolves per bot.
+        Assert.Equal(typeof(Func<string?, Task<string?>>), property!.PropertyType);
     }
 
     [Fact]
@@ -77,9 +81,10 @@ public class ModChannelIdProviderAsyncTests
     }
 
     // ------------------------------------------------------------------
-    // Resolution semantics (must not change when going async): explicit
-    // Mod.ChannelId config wins; otherwise the primary bot's ModChannelId,
-    // else (no primary id) the first bot with one set; empty = inert.
+    // Resolution semantics: explicit Mod.ChannelId config wins; otherwise
+    // the origin bot's ModChannelId; a missing bot id fails closed (null,
+    // no first-bot fallback — issue #126 supersedes the #23-preserved
+    // first-bot rule); empty = inert.
     // ------------------------------------------------------------------
 
     [Fact]
@@ -108,8 +113,12 @@ public class ModChannelIdProviderAsyncTests
     }
 
     [Fact]
-    public async Task Resolve_UnconfiguredNoPrimary_FirstNonEmptyBotWins()
+    public async Task Resolve_UnconfiguredNoBotId_FailsClosed_ReturnsNull()
     {
+        // Issue #126 supersedes the #23-preserved first-bot fallback: with
+        // no origin bot id there is no bot whose channel this could be, so
+        // resolution must fail closed (null) even when other bots have a
+        // ModChannelId set — never another bot's channel.
         var data = new FakeDataService();
         data.DiscordBots.Add(Bot("bot-1", null));
         data.DiscordBots.Add(Bot("bot-2", "  "));
@@ -118,7 +127,7 @@ public class ModChannelIdProviderAsyncTests
 
         var resolved = await ModCommandEngine.ResolveModChannelIdAsync(data, null);
 
-        Assert.Equal("first-set-channel", resolved);
+        Assert.Null(resolved);
     }
 
     [Fact]

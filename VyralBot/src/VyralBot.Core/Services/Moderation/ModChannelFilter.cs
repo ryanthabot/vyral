@@ -79,16 +79,17 @@ public static class ModChannelFilter
 
     /// <summary>
     /// Decides forwarding for one message. Calls
-    /// <paramref name="resolveModChannelId"/> exactly once (when supplied) so
-    /// the #117 single-resolve threading is preserved, and never throws: both
-    /// the resolution and the connected-channel check are wrapped, with
-    /// faults reported through <paramref name="onFault"/> for logging.
+    /// <paramref name="resolveModChannelId"/> exactly once (when supplied),
+    /// for the message's origin bot (issue #126), so the #117 single-resolve
+    /// threading is preserved, and never throws: both the resolution and the
+    /// connected-channel check are wrapped, with faults reported through
+    /// <paramref name="onFault"/> for logging.
     /// </summary>
     public static async Task<ModChannelFilterDecision> DecideAsync(
         string? message,
         string? channelId,
         string botId,
-        Func<Task<string?>>? resolveModChannelId,
+        Func<string?, Task<string?>>? resolveModChannelId,
         IConnectedChannelService? connectedChannels,
         Action<Exception, string>? onFault = null)
     {
@@ -97,7 +98,7 @@ public static class ModChannelFilter
         try
         {
             modChannelId = resolveModChannelId != null
-                ? await resolveModChannelId().ConfigureAwait(false)
+                ? await resolveModChannelId(botId).ConfigureAwait(false)
                 : null;
         }
         catch (Exception ex)

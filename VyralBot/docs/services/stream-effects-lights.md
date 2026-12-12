@@ -177,26 +177,32 @@ itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
 - **Direct commands** (`ChatViewModel.TryHandleStreamEffectCommandAsync`):
   guild-only — a DM (empty `GuildId`) is silently ignored, firing nothing
   and sending no denial reply. The channel must also pass
-  `IsStreamEffectChannelAsync`: an empty channel never passes; a missing
-  connected-channel service never allows by itself. Otherwise it passes when
-  the strict `IConnectedChannelService.AcceptsStreamEffectCommandsAsync`
-  accepts it (the channel must be configured for the origin bot, monitored,
-  and tagged Moderation or Admin — NO legacy allow-all: with nothing
-  configured streamfx is denied everywhere, unlike the general
-  `AcceptsCommandsAsync` legacy rule), or it is the origin bot's configured
-  mod channel (`Mod.ChannelId` config, falling back to that bot's
+  `IsStreamEffectChannelAsync`: an empty channel never passes, a missing
+  origin bot id never passes (fail closed — there is no bot whose channel
+  this could be, and resolution never falls back to another bot's channel);
+  a missing connected-channel service never allows by itself. Otherwise it
+  passes when the strict
+  `IConnectedChannelService.AcceptsStreamEffectCommandsAsync` accepts it
+  (the channel must be configured for the origin bot, monitored, and tagged
+  Moderation or Admin — NO legacy allow-all: with nothing configured
+  streamfx is denied everywhere, unlike the general `AcceptsCommandsAsync`
+  legacy rule), or it is the origin bot's configured mod channel
+  (`Mod.ChannelId` config, falling back to that bot's
   `DiscordBots.ModChannelId` row via
   `ModCommandEngine.ResolveModChannelIdAsync(data, botId)` — resolved
   per origin bot, so a non-primary bot's mod channel matches its own
   messages). Anything else silently falls through to other handlers.
 - **`!mod <verb>`** (`ModCommandEngine.HandleMessageAsync`): inert when no
-  mod channel is configured, and only the configured mod channel itself
-  (same `Mod.ChannelId` → `ModChannelId` resolution) carries `!mod`
-  commands — any other channel is silently dropped. (The App wiring
-  pre-filters via `ModChannelFilter.DecideAsync` to the mod channel or an
+  mod channel is configured, and only the ORIGIN bot's configured mod
+  channel itself (same `Mod.ChannelId` → that bot's `ModChannelId` row
+  resolution, resolved per origin bot since #126) carries `!mod` commands —
+  another bot's mod channel does not authorize this bot's commands, and a
+  missing origin bot id resolves no channel (inert); any other channel is
+  silently dropped. (The App wiring pre-filters via
+  `ModChannelFilter.DecideAsync` to the origin bot's mod channel or an
   `AcceptsCommandsAsync` channel and threads its single per-message
-  mod-channel resolution onto the forwarded message (issue #117); the
-  engine re-checks the exact mod channel against that threaded value
+  mod-channel resolution onto the forwarded message (issues #117/#126);
+  the engine re-checks the exact mod channel against that threaded value
   without resolving again, so `!mod` stream verbs effectively run in the
   mod channel only. During a resolution/`AcceptsCommandsAsync` outage the
   filter fails closed (issue #144): ordinary chatter is dropped at the

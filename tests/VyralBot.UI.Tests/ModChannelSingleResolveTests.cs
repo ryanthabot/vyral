@@ -39,7 +39,7 @@ public class ModChannelSingleResolveTests
     [Fact]
     public async Task ProviderFault_SurfacesAsEngineReply_NotUnhandled()
     {
-        var t = MakeEngine(() => throw new InvalidOperationException("SQLite busy (test)"));
+        var t = MakeEngine(_ => throw new InvalidOperationException("SQLite busy (test)"));
         t.Roles.Store[AdminSender] = "Admin";
 
         // Must not throw; the fault must surface through the reply path.
@@ -55,7 +55,7 @@ public class ModChannelSingleResolveTests
     public async Task FilterThenEngine_ResolvesModChannel_OncePerMessage()
     {
         var providerCalls = 0;
-        var t = MakeEngine(() =>
+        var t = MakeEngine(_ =>
         {
             providerCalls++;
             return Task.FromResult<string?>(ModChannelId);
@@ -68,7 +68,8 @@ public class ModChannelSingleResolveTests
         // again.
         async Task FilterAsync(ModChannelMessage e)
         {
-            var modChannelId = await t.Engine.ModChannelIdProvider!().ConfigureAwait(false);
+            // Per origin bot (issue #126): the filter resolves for e.BotId.
+            var modChannelId = await t.Engine.ModChannelIdProvider!(e.BotId).ConfigureAwait(false);
             var isModChannel = !string.IsNullOrWhiteSpace(e.ChannelId) &&
                 string.Equals(e.ChannelId.Trim(), modChannelId?.Trim(), StringComparison.OrdinalIgnoreCase);
             if (!isModChannel)
@@ -103,7 +104,7 @@ public class ModChannelSingleResolveTests
         // stay inert and must not call the provider again (a second call
         // could even observe a config changed mid-message).
         var providerCalls = 0;
-        var t = MakeEngine(() =>
+        var t = MakeEngine(_ =>
         {
             providerCalls++;
             return Task.FromResult<string?>(ModChannelId);
@@ -126,7 +127,7 @@ public class ModChannelSingleResolveTests
     public async Task ThreadedFault_SurfacesAsEngineReply_WithoutCallingProvider()
     {
         var providerCalls = 0;
-        var t = MakeEngine(() =>
+        var t = MakeEngine(_ =>
         {
             providerCalls++;
             return Task.FromResult<string?>(ModChannelId);
@@ -152,7 +153,7 @@ public class ModChannelSingleResolveTests
     {
         // A resolution outage must not spam ordinary chat with error replies:
         // only actual !mod attempts get the fault reply.
-        var t = MakeEngine(() => Task.FromResult<string?>(ModChannelId));
+        var t = MakeEngine(_ => Task.FromResult<string?>(ModChannelId));
 
         await t.Engine.HandleMessageAsync(new ModChannelMessage(
             ModChannelId, AdminSender, AdminName, "hello everyone", BotId)
@@ -171,7 +172,7 @@ public class ModChannelSingleResolveTests
         // per (unthreaded) message and the new value wins immediately.
         string? current = ModChannelId;
         var providerCalls = 0;
-        var t = MakeEngine(() =>
+        var t = MakeEngine(_ =>
         {
             providerCalls++;
             return Task.FromResult<string?>(current);
@@ -213,7 +214,7 @@ public class ModChannelSingleResolveTests
 
     private sealed class Harness
     {
-        public Harness(Func<Task<string?>> modChannel)
+        public Harness(Func<string?, Task<string?>> modChannel)
         {
             Data = new FakeDataService();
             Currency = new FakeCurrencyService();
@@ -241,7 +242,7 @@ public class ModChannelSingleResolveTests
         public ModCommandEngine Engine { get; }
     }
 
-    private static Harness MakeEngine(Func<Task<string?>> modChannel) => new(modChannel);
+    private static Harness MakeEngine(Func<string?, Task<string?>> modChannel) => new(modChannel);
 
     private static string? FindRepoRoot()
     {
