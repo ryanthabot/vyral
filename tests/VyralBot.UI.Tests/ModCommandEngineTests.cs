@@ -65,7 +65,7 @@ public class ModCommandEngineTests
     [Fact]
     public async Task Ignores_Messages_When_No_ModChannel_Configured()
     {
-        var t = MakeEngine(modChannel: () => null);
+        var t = MakeEngine(modChannel: () => Task.FromResult<string?>(null));
 
         await t.Engine.HandleMessageAsync(Msg("!mod kick @spammer"));
 
@@ -76,7 +76,7 @@ public class ModCommandEngineTests
     [Fact]
     public async Task Ignores_Messages_When_ModChannel_Id_Is_Empty()
     {
-        var t = MakeEngine(modChannel: () => "  ");
+        var t = MakeEngine(modChannel: () => Task.FromResult<string?>("  "));
 
         await t.Engine.HandleMessageAsync(Msg("!mod kick @spammer"));
 
@@ -643,7 +643,7 @@ public class ModCommandEngineTests
 
     private sealed class Harness
     {
-        public Harness(Func<string?>? modChannel = null, IEventBus? bus = null)
+        public Harness(Func<Task<string?>>? modChannel = null, IEventBus? bus = null)
         {
             Data = new FakeDataService();
             Currency = new FakeCurrencyService();
@@ -658,7 +658,7 @@ public class ModCommandEngineTests
                 Roles, new ModTierResolver(Roles, Bot), Data, Currency, Giveaways, Polls, Bus,
                 NullLogger<ModCommandEngine>.Instance)
             {
-                ModChannelIdProvider = modChannel ?? (() => ModChannelId),
+                ModChannelIdProvider = modChannel ?? (() => Task.FromResult<string?>(ModChannelId)),
                 BotResolver = _ => Bot,
             };
         }
@@ -673,7 +673,7 @@ public class ModCommandEngineTests
         public ModCommandEngine Engine { get; }
     }
 
-    private static Harness MakeEngine(Func<string?>? modChannel = null, IEventBus? bus = null)
+    private static Harness MakeEngine(Func<Task<string?>>? modChannel = null, IEventBus? bus = null)
         => new(modChannel, bus);
 
     private static void PromoteAdmin(Harness t) => t.Roles.Store[AdminSender] = "Admin";
@@ -715,6 +715,8 @@ public class FakeDataService : IDataService
     public Dictionary<string, ModRoleAssignment> ModRoleAssignments { get; } = new(StringComparer.Ordinal);
     public Dictionary<Guid, Giveaway> Giveaways { get; } = new();
     public Dictionary<Guid, Poll> Polls { get; } = new();
+    public Dictionary<string, string?> ConfigValues { get; } = new(StringComparer.Ordinal);
+    public List<DiscordBot> DiscordBots { get; } = new();
 
     private const string NotImplemented = "Not needed for mod engine tests.";
 
@@ -808,7 +810,8 @@ public class FakeDataService : IDataService
     public Task<Platform?> GetPlatformByIdAsync(Guid id) => throw new NotImplementedException(NotImplemented);
     public Task SavePlatformAsync(Platform platform) => throw new NotImplementedException(NotImplemented);
     public Task DeletePlatformAsync(Guid id) => throw new NotImplementedException(NotImplemented);
-    public Task<IEnumerable<DiscordBot>> GetDiscordBotsAsync() => throw new NotImplementedException(NotImplemented);
+    public Task<IEnumerable<DiscordBot>> GetDiscordBotsAsync()
+        => Task.FromResult<IEnumerable<DiscordBot>>(DiscordBots.ToList());
     public Task SaveDiscordBotAsync(DiscordBot bot) => throw new NotImplementedException(NotImplemented);
     public Task DeleteDiscordBotAsync(string id) => throw new NotImplementedException(NotImplemented);
     public Task<string?> GetAssignedChannelIdsAsync(string botId) => throw new NotImplementedException(NotImplemented);
@@ -818,7 +821,8 @@ public class FakeDataService : IDataService
     public Task DeleteWorkflowAsync(string id) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<WorkflowExecution>> GetWorkflowExecutionsAsync(string? workflowId = null, int limit = 50) => throw new NotImplementedException(NotImplemented);
     public Task SaveWorkflowExecutionAsync(WorkflowExecution execution) => throw new NotImplementedException(NotImplemented);
-    public Task<string?> GetConfigValueAsync(string key) => throw new NotImplementedException(NotImplemented);
+    public Task<string?> GetConfigValueAsync(string key)
+        => Task.FromResult(ConfigValues.TryGetValue(key, out var value) ? value : null);
     public Task SetConfigValueAsync(string key, string value, string? category = null) => throw new NotImplementedException(NotImplemented);
     public Task<bool> DeleteConfigValueAsync(string key, string? category = null) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<Config>> GetConfigsByCategoryAsync(string category) => throw new NotImplementedException(NotImplemented);

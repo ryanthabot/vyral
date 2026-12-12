@@ -711,20 +711,12 @@ public partial class App : Application
                 var modChannels = _host.Services.GetRequiredService<VyralBot.Core.Services.Channels.IConnectedChannelService>();
                 var modHandler = new DiscordModCommandHandler(); // stateless, no DI needed
 
+                // Async end-to-end: this fires for every Discord chat message,
+                // so it must await SQLite instead of blocking a handler thread
+                // on a sync-over-async wait (issue #23).
                 modEngine.ModChannelIdProvider = () =>
-                {
-                    var configured = modData.GetConfigValueAsync("Mod.ChannelId").GetAwaiter().GetResult();
-                    if (!string.IsNullOrWhiteSpace(configured))
-                    {
-                        return configured;
-                    }
-
-                    var primaryBotId = modBotManager.Primary?.BotId;
-                    var botRows = modData.GetDiscordBotsAsync().GetAwaiter().GetResult();
-                    return !string.IsNullOrWhiteSpace(primaryBotId)
-                        ? botRows.FirstOrDefault(b => string.Equals(b.Id, primaryBotId, StringComparison.Ordinal))?.ModChannelId
-                        : botRows.FirstOrDefault(b => !string.IsNullOrWhiteSpace(b.ModChannelId))?.ModChannelId;
-                };
+                    VyralBot.Core.Services.Moderation.ModCommandEngine.ResolveModChannelIdAsync(
+                        modData, modBotManager.Primary?.BotId);
 
                 modEngine.BotResolver = botId =>
                 {
@@ -742,7 +734,9 @@ public partial class App : Application
                 modEngine.DiscordChatSubscriber = handler =>
                     modEventBus.SubscribeAsync<VyralBot.Integrations.Discord.Events.DiscordChatMessageEvent>(async e =>
                     {
-                        var modChannelId = modEngine.ModChannelIdProvider?.Invoke();
+                        var modChannelId = modEngine.ModChannelIdProvider != null
+                            ? await modEngine.ModChannelIdProvider().ConfigureAwait(false)
+                            : null;
                         var isModChannel = !string.IsNullOrWhiteSpace(e.ChannelId) &&
                             string.Equals(e.ChannelId.Trim(), modChannelId?.Trim(), StringComparison.OrdinalIgnoreCase);
                         if (!isModChannel &&
