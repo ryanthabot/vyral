@@ -44,7 +44,7 @@ Complete listing of all service interfaces in the application.
 |---|---|---|
 | `ICurrencyService` | `src/VyralBot.Core/Services/Currency/ICurrencyService.cs` | `GetSettingsAsync`, `GetBalanceAsync`, `AddCurrencyAsync`, `RemoveCurrencyAsync`, `TransferCurrencyAsync`, `GetLeaderboardAsync`, `AwardChatActivityAsync`, `AwardWatchTimeAsync`, `AwardEventBonusAsync` |
 | `ICurrencyCommandService` | `src/VyralBot.Core/Services/Currency/ICurrencyCommandService.cs` | `ProcessCommandAsync` |
-| `ICurrencyRewardsService` | `src/VyralBot.Core/Services/Currency/ICurrencyRewardsService.cs` | Reward CRUD, `RedeemRewardAsync` (atomic: refund on save failure; publishes `CurrencyRewardRedeemedEvent` → workflow `rewardredeemed` only after durable save — on redeem, or on approval when approval-gated), `ApproveRedemptionAsync`, `RejectRedemptionAsync` |
+| `ICurrencyRewardsService` | `src/VyralBot.Core/Services/Currency/ICurrencyRewardsService.cs` | Reward CRUD, `RedeemRewardAsync` (atomic: refund on save failure; publishes `CurrencyRewardRedeemedEvent` → workflow `rewardredeemed` only after durable save — on redeem, or on approval when approval-gated), `ApproveRedemptionAsync` / `RejectRedemptionAsync` / `CompleteRedemptionAsync` (serialized per redemption; refund bools checked, Rejected claimed before refunding and reverted on refund failure — see `features/loyalty-commands.md`) |
 
 ### Audio
 | Interface | File | Key Methods |

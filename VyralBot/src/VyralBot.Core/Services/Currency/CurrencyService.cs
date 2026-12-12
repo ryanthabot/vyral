@@ -1089,6 +1089,12 @@ public class CurrencyService : ICurrencyService
                 return (false, 0, streak.CurrentStreak, "You've already claimed your daily bonus today!");
             }
 
+            // Captured before any mutation so a failed payout can revert the
+            // claim fields exactly (see below).
+            var previousCurrentStreak = streak.CurrentStreak;
+            var previousLongestStreak = streak.LongestStreak;
+            var previousLastDailyClaimDate = streak.LastDailyClaimDate;
+
             // Check streak continuity (must have claimed yesterday)
             if (streak.LastDailyClaimDate.HasValue &&
                 (DateTime.UtcNow.Date - streak.LastDailyClaimDate.Value.Date).Days == 1)
@@ -1118,13 +1124,64 @@ public class CurrencyService : ICurrencyService
                     bonus += settings.StreakBonusDay1;
             }
 
-            streak.LastDailyClaimDate = DateTime.UtcNow;
-            await _dataService.SaveViewerStreakAsync(streak);
-
             var currencyName = settings.CurrencyName;
+
+            // Claim BEFORE paying (same pattern as redemption Reject): the
+            // streak save is the claim — if it throws, nothing was paid and
+            // the attempt stays retryable. Only then pay, checking the bool
+            // (the add reports failure by false, never throws); on payout
+            // failure revert the claim fields and re-save so today stays
+            // retryable. A failed revert leaves the claim consumed with no
+            // payout (CRITICAL-logged) — never a second payment. (Saving the
+            // streak only AFTER a successful payout would instead mint a
+            // second bonus on a same-day retry whenever that save failed.)
+            streak.LastDailyClaimDate = DateTime.UtcNow;
+            try
+            {
+                await _dataService.SaveViewerStreakAsync(streak);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Daily bonus claim save failed for {Username} ({Platform}) — nothing paid, retry is safe",
+                    username, platform);
+                return (false, 0, previousCurrentStreak,
+                    "Daily bonus failed — please try again in a moment.");
+            }
+
             // Ungated add: this method already holds the account gate.
-            await AddCurrencyUngatedAsync(username, platform, bonus,
-                $"Daily bonus (streak: {streak.CurrentStreak})", "DailyBonus", platform, username);
+            bool paid;
+            try
+            {
+                paid = await AddCurrencyUngatedAsync(username, platform, bonus,
+                    $"Daily bonus (streak: {streak.CurrentStreak})", "DailyBonus", platform, username);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogCritical(ex, "CRITICAL: daily bonus payout of {Bonus} to {Username} ({Platform}) threw — reverting today's claim",
+                    bonus, username, platform);
+                paid = false;
+            }
+
+            if (!paid)
+            {
+                _logger.LogError("Daily bonus payout of {Bonus} to {Username} ({Platform}) failed — reverting today's claim",
+                    bonus, username, platform);
+                streak.CurrentStreak = previousCurrentStreak;
+                streak.LongestStreak = previousLongestStreak;
+                streak.LastDailyClaimDate = previousLastDailyClaimDate;
+                try
+                {
+                    await _dataService.SaveViewerStreakAsync(streak);
+                }
+                catch (Exception revertEx)
+                {
+                    _logger.LogCritical(revertEx,
+                        "CRITICAL: could not revert daily claim for {Username} ({Platform}) after its payout failed — claim consumed with no payout, manual adjustment may be needed",
+                        username, platform);
+                }
+                return (false, 0, previousCurrentStreak,
+                    "Daily bonus payout failed — please try again in a moment.");
+            }
 
             var streakText = streak.CurrentStreak > 1 ? $" 🔥 {streak.CurrentStreak}-day streak!" : "";
             return (true, bonus, streak.CurrentStreak,

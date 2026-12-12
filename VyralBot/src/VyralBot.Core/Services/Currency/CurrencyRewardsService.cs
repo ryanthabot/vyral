@@ -27,6 +27,17 @@ public class CurrencyRewardsService : ICurrencyRewardsService
     private static SemaphoreSlim GetRewardGate(string rewardId)
         => _rewardGates.GetOrAdd(rewardId, _ => new SemaphoreSlim(1, 1));
 
+    // Approve/Reject/Complete are check-then-act sequences over one redemption
+    // row (status guard -> refund/publish -> status save). Without holding a
+    // per-redemption gate across the whole sequence, two moderators racing
+    // (Approve + Reject, or Reject + Reject) both pass the status guard and
+    // the redemption is refunded AND published, or refunded twice. Serializing
+    // per redemption guarantees exactly one outcome wins.
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> _redemptionGates = new();
+
+    private static SemaphoreSlim GetRedemptionGate(string redemptionId)
+        => _redemptionGates.GetOrAdd(redemptionId, _ => new SemaphoreSlim(1, 1));
+
     public CurrencyRewardsService(
         ILogger<CurrencyRewardsService> logger,
         IDataService dataService,
@@ -163,15 +174,27 @@ public class CurrencyRewardsService : ICurrencyRewardsService
     {
         try
         {
-            await _currencyService.AddCurrencyAsync(
+            // AddCurrencyAsync reports failure by returning false (it never
+            // throws) — the bool MUST be checked: only claim "Refunded" when
+            // the credit actually landed.
+            var refunded = await _currencyService.AddCurrencyAsync(
                 username, platform, reward.Cost,
                 $"Refund: {reward.Name} (redeem failed)", "Refund");
-            _logger.LogWarning("Refunded {Cost} to {Username} ({Platform}) after failed redeem of {RewardName}",
-                reward.Cost, username, platform, reward.Name);
+            if (refunded)
+            {
+                _logger.LogWarning("Refunded {Cost} to {Username} ({Platform}) after failed redeem of {RewardName}",
+                    reward.Cost, username, platform, reward.Name);
+            }
+            else
+            {
+                _logger.LogCritical(
+                    "CRITICAL: refund of {Cost} to {Username} ({Platform}) failed after a failed redeem of {RewardName} — manual adjustment may be needed",
+                    reward.Cost, username, platform, reward.Name);
+            }
         }
         catch (Exception refundEx)
         {
-            _logger.LogError(refundEx,
+            _logger.LogCritical(refundEx,
                 "CRITICAL: refund of {Cost} to {Username} ({Platform}) failed after a failed redeem of {RewardName} — manual adjustment may be needed",
                 reward.Cost, username, platform, reward.Name);
         }
@@ -238,102 +261,212 @@ public class CurrencyRewardsService : ICurrencyRewardsService
 
     public async Task<bool> ApproveRedemptionAsync(string redemptionId, string approvedBy, string? notes = null)
     {
-        var redemption = await _dataService.GetCurrencyRedemptionAsync(redemptionId);
-        if (redemption == null)
+        // Held across read -> guard -> save -> publish so a concurrent Reject
+        // cannot also process this redemption (refund + publish).
+        var gate = GetRedemptionGate(redemptionId);
+        await gate.WaitAsync();
+        try
         {
-            return false;
-        }
+            var redemption = await _dataService.GetCurrencyRedemptionAsync(redemptionId);
+            if (redemption == null)
+            {
+                return false;
+            }
 
-        // Only pending redemptions can be approved — a second click (or two
-        // moderators racing) must not re-process an already handled row.
-        if (redemption.Status != "Pending")
+            // Only pending redemptions can be approved — a second click (or two
+            // moderators racing) must not re-process an already handled row.
+            if (redemption.Status != "Pending")
+            {
+                _logger.LogInformation("Redemption {RedemptionId} not approved: status is {Status}, not Pending",
+                    redemptionId, redemption.Status);
+                return false;
+            }
+
+            redemption.Status = "Approved";
+            redemption.ProcessedAt = DateTime.UtcNow;
+            redemption.ProcessedBy = approvedBy;
+            redemption.Notes = notes;
+
+            try
+            {
+                await _dataService.SaveCurrencyRedemptionAsync(redemption);
+            }
+            catch (Exception ex)
+            {
+                // Nothing is durable and nothing was published: retryable.
+                _logger.LogError(ex, "Failed to save approval for redemption {RedemptionId} — not approved, no event published",
+                    redemptionId);
+                return false;
+            }
+
+            _logger.LogInformation("Redemption {RedemptionId} approved by {ApprovedBy}",
+                redemptionId, approvedBy);
+
+            // The approval is durable — this is the one fan-out for an
+            // approval-gated redeem (nothing was published at redeem time).
+            await PublishRewardRedeemedAsync(redemption);
+
+            return true;
+        }
+        finally
         {
-            _logger.LogInformation("Redemption {RedemptionId} not approved: status is {Status}, not Pending",
-                redemptionId, redemption.Status);
-            return false;
+            gate.Release();
         }
-
-        redemption.Status = "Approved";
-        redemption.ProcessedAt = DateTime.UtcNow;
-        redemption.ProcessedBy = approvedBy;
-        redemption.Notes = notes;
-
-        await _dataService.SaveCurrencyRedemptionAsync(redemption);
-
-        _logger.LogInformation("Redemption {RedemptionId} approved by {ApprovedBy}",
-            redemptionId, approvedBy);
-
-        // The approval is durable — this is the one fan-out for an
-        // approval-gated redeem (nothing was published at redeem time).
-        await PublishRewardRedeemedAsync(redemption);
-
-        return true;
     }
 
     public async Task<bool> RejectRedemptionAsync(string redemptionId, string rejectedBy, string? notes = null)
     {
-        var redemption = await _dataService.GetCurrencyRedemptionAsync(redemptionId);
-        if (redemption == null)
+        // Held across read -> claim -> refund so a concurrent Approve/Reject
+        // cannot also process this redemption (double refund, or refund +
+        // publish).
+        var gate = GetRedemptionGate(redemptionId);
+        await gate.WaitAsync();
+        try
         {
-            return false;
-        }
+            var redemption = await _dataService.GetCurrencyRedemptionAsync(redemptionId);
+            if (redemption == null)
+            {
+                return false;
+            }
 
-        // Guard the refund: rejecting an already-rejected redemption refunded
-        // the cost EVERY time, so spamming the reject button minted points.
-        // Terminal states (Rejected/Completed) are never re-processed.
-        if (redemption.Status == "Rejected" || redemption.Status == "Completed")
+            // Guard the refund: rejecting an already-rejected redemption refunded
+            // the cost EVERY time, so spamming the reject button minted points.
+            // Only Pending rows can be rejected (symmetric with Approve): an
+            // already-Approved redemption has been published — its effects
+            // fired — so refunding it would hand the viewer the reward AND
+            // their points back, and a Reject racing an Approve would then
+            // produce both outcomes instead of exactly one.
+            if (redemption.Status != "Pending")
+            {
+                _logger.LogInformation("Redemption {RedemptionId} not rejected: status is {Status}, not Pending",
+                    redemptionId, redemption.Status);
+                return false;
+            }
+
+            // Claim the transition FIRST (the per-redemption gate makes this
+            // the CAS: only one caller can hold it and save Rejected). The
+            // refund happens only after the claim is durable, so a failed
+            // save refunds nothing and a retry cannot mint a second refund.
+            var previousStatus = redemption.Status;
+            var previousProcessedAt = redemption.ProcessedAt;
+            var previousProcessedBy = redemption.ProcessedBy;
+            var previousNotes = redemption.Notes;
+
+            redemption.Status = "Rejected";
+            redemption.ProcessedAt = DateTime.UtcNow;
+            redemption.ProcessedBy = rejectedBy;
+            redemption.Notes = notes;
+
+            try
+            {
+                await _dataService.SaveCurrencyRedemptionAsync(redemption);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to save rejection for redemption {RedemptionId} — no refund issued, retry is safe",
+                    redemptionId);
+                return false;
+            }
+
+            // AddCurrencyAsync reports failure by returning false (it never
+            // throws) — the bool MUST be checked before claiming the refund.
+            bool refunded;
+            try
+            {
+                refunded = await _currencyService.AddCurrencyAsync(
+                    redemption.Username, redemption.Platform, redemption.Cost,
+                    $"Refund: {redemption.RewardName} (rejected)", "Refund");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogCritical(ex,
+                    "CRITICAL: refund of {Cost} to {Username} ({Platform}) threw for rejected redemption {RedemptionId} — reverting claim",
+                    redemption.Cost, redemption.Username, redemption.Platform, redemptionId);
+                refunded = false;
+            }
+
+            if (!refunded)
+            {
+                _logger.LogCritical(
+                    "CRITICAL: refund of {Cost} to {Username} ({Platform}) failed for rejected redemption {RedemptionId} — reverting to {PreviousStatus} so the rejection stays retryable",
+                    redemption.Cost, redemption.Username, redemption.Platform, redemptionId, previousStatus);
+
+                redemption.Status = previousStatus;
+                redemption.ProcessedAt = previousProcessedAt;
+                redemption.ProcessedBy = previousProcessedBy;
+                redemption.Notes = previousNotes;
+                try
+                {
+                    await _dataService.SaveCurrencyRedemptionAsync(redemption);
+                }
+                catch (Exception revertEx)
+                {
+                    _logger.LogCritical(revertEx,
+                        "CRITICAL: could not revert redemption {RedemptionId} after its refund failed — row is Rejected without a refund, manual adjustment may be needed",
+                        redemptionId);
+                }
+                return false;
+            }
+
+            _logger.LogInformation("Redemption {RedemptionId} rejected by {RejectedBy}, currency refunded",
+                redemptionId, rejectedBy);
+
+            return true;
+        }
+        finally
         {
-            _logger.LogInformation("Redemption {RedemptionId} not rejected: already {Status}",
-                redemptionId, redemption.Status);
-            return false;
+            gate.Release();
         }
-
-        // Refund currency
-        await _currencyService.AddCurrencyAsync(
-            redemption.Username, redemption.Platform, redemption.Cost,
-            $"Refund: {redemption.RewardName} (rejected)", "Refund");
-
-        redemption.Status = "Rejected";
-        redemption.ProcessedAt = DateTime.UtcNow;
-        redemption.ProcessedBy = rejectedBy;
-        redemption.Notes = notes;
-
-        await _dataService.SaveCurrencyRedemptionAsync(redemption);
-
-        _logger.LogInformation("Redemption {RedemptionId} rejected by {RejectedBy}, currency refunded",
-            redemptionId, rejectedBy);
-
-        return true;
     }
 
     public async Task<bool> CompleteRedemptionAsync(string redemptionId, string? notes = null)
     {
-        var redemption = await _dataService.GetCurrencyRedemptionAsync(redemptionId);
-        if (redemption == null)
+        // Same per-redemption gate as Approve/Reject: completing must not race
+        // a reject (completed-vs-refunded) or an approve (double outcome).
+        var gate = GetRedemptionGate(redemptionId);
+        await gate.WaitAsync();
+        try
         {
-            return false;
-        }
+            var redemption = await _dataService.GetCurrencyRedemptionAsync(redemptionId);
+            if (redemption == null)
+            {
+                return false;
+            }
 
-        // Completing a rejected redemption (already refunded) would make the
-        // audit trail claim the reward was fulfilled — refuse instead.
-        if (redemption.Status == "Rejected" || redemption.Status == "Completed")
+            // Completing a rejected redemption (already refunded) would make the
+            // audit trail claim the reward was fulfilled — refuse instead.
+            if (redemption.Status == "Rejected" || redemption.Status == "Completed")
+            {
+                _logger.LogInformation("Redemption {RedemptionId} not completed: status is {Status}",
+                    redemptionId, redemption.Status);
+                return false;
+            }
+
+            redemption.Status = "Completed";
+            redemption.ProcessedAt = DateTime.UtcNow;
+            redemption.Notes = notes;
+
+            try
+            {
+                await _dataService.SaveCurrencyRedemptionAsync(redemption);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to save completion for redemption {RedemptionId} — not completed, retry is safe",
+                    redemptionId);
+                return false;
+            }
+
+            // No publish here: the "rewardredeemed" event fired exactly once —
+            // at redeem time (auto-approved) or at approval — never again.
+            _logger.LogInformation("Redemption {RedemptionId} marked as completed", redemptionId);
+
+            return true;
+        }
+        finally
         {
-            _logger.LogInformation("Redemption {RedemptionId} not completed: status is {Status}",
-                redemptionId, redemption.Status);
-            return false;
+            gate.Release();
         }
-
-        redemption.Status = "Completed";
-        redemption.ProcessedAt = DateTime.UtcNow;
-        redemption.Notes = notes;
-
-        await _dataService.SaveCurrencyRedemptionAsync(redemption);
-
-        // No publish here: the "rewardredeemed" event fired exactly once —
-        // at redeem time (auto-approved) or at approval — never again.
-        _logger.LogInformation("Redemption {RedemptionId} marked as completed", redemptionId);
-
-        return true;
     }
 
     public async Task<(bool CanRedeem, string? Reason)> CanRedeemAsync(string rewardId, string username, string platform)
