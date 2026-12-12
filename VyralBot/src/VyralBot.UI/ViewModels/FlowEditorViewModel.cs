@@ -1482,6 +1482,16 @@ public class FlowEditorSnapshotDto
 
     /// <summary>Pinned error-handler node (null = error port routing only).</summary>
     public string? ErrorHandlerEntryId { get; set; }
+
+    /// <summary>
+    /// Per-platform reply boxes (Twitch/Kick/YouTube/Discord) at snapshot
+    /// time, so drafts, undo/redo and exports carry them instead of dropping
+    /// them (issue #98). Non-null — even with blank values — is authoritative
+    /// snapshot state. Null means a legacy snapshot written before this field
+    /// existed: restore then falls back to loading the linked Command row
+    /// (draft branch) or leaves the boxes untouched (undo), never blanks them.
+    /// </summary>
+    public Dictionary<string, string>? PlatformResponses { get; set; }
 }
 
 // =====================================================================================
@@ -2105,6 +2115,18 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     [ObservableProperty]
     private string _platformResponseDiscord = string.Empty;
 
+    /// <summary>
+    /// True when the four boxes are authoritative for the linked Command row:
+    /// loaded from the row, restored from a snapshot that carries them, or
+    /// knowingly blank for a flow with no linked row yet (fresh/imported/new
+    /// row created on SAVE). False only when a load that should have happened
+    /// never completed (e.g. the row read failed) — the persist step then
+    /// refuses to overwrite the row with blanks from that unloaded state
+    /// (issue #98 never-loaded guard). An intentional clear after a
+    /// successful load stays loaded and still persists as null.
+    /// </summary>
+    private bool _platformResponsesLoaded;
+
     // ======================================================================
     // Toolbar popups (open-state is VM-owned; the view dismisses them)
     // ======================================================================
@@ -2437,6 +2459,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
         bool draftEnabled = true;
         string? draftEntryNodeId = null;
         string? draftErrorNodeId = null;
+        Dictionary<string, string>? draftPlatformResponses = null;
         bool restoredDraft = false;
 
         // Draft restore: existing flows restore {Id}.json; brand-new flows
@@ -2461,6 +2484,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 draftNodes = draft.Nodes;
                 draftEntryNodeId = draft.EntryNodeId;
                 draftErrorNodeId = draft.ErrorHandlerEntryId;
+                draftPlatformResponses = draft.PlatformResponses;
                 restoredDraft = true;
                 break;
             }
@@ -2477,6 +2501,30 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             _entryNodeId = draftEntryNodeId;
             _errorHandlerEntryId = draftErrorNodeId;
             LoadNodesIntoCanvas(draftNodes ?? new List<FlowNodeDto>());
+
+            // Per-platform replies (issue #98): a draft written after the
+            // snapshot carried them is authoritative wins. A legacy draft
+            // (null field) must fall back to the linked Command row exactly
+            // like the adopted branch below — ResetPlatformResponses blanked
+            // the boxes at init, and without this reload the next SAVE would
+            // persist those blanks over the row and wipe its overrides.
+            if (draftPlatformResponses != null)
+            {
+                LoadPlatformResponses(draftPlatformResponses);
+            }
+            else if (!string.IsNullOrWhiteSpace(existingWorkflow?.SourceCommandId)
+                && string.Equals(draftTrigger?.Type ?? existingWorkflow?.Trigger?.Type,
+                    WorkflowTriggerTypes.Command, StringComparison.OrdinalIgnoreCase))
+            {
+                await LoadPlatformResponsesAsync(existingWorkflow!.SourceCommandId!);
+            }
+            else
+            {
+                // No linked row to load from (new/unsaved flow): the blank
+                // boxes are authoritative for the row SAVE creates.
+                _platformResponsesLoaded = true;
+            }
+
             IsDirty = true; // restored work is by definition unsaved
             StatusText = "Restored your unsaved draft — SAVE to keep it.";
             _logger.LogInformation("Restored flow editor draft for workflow {WorkflowId}", _workflowId);
@@ -2508,6 +2556,12 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             {
                 await LoadPlatformResponsesAsync(existingWorkflow.SourceCommandId);
             }
+            else
+            {
+                // No linked Command row: blank boxes are authoritative for
+                // the row a SAVE of this command trigger creates.
+                _platformResponsesLoaded = true;
+            }
         }
         else
         {
@@ -2518,6 +2572,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             LoadOptionsIntoForm(null);
             LoadParametersIntoForm(null);
             LoadNodesIntoCanvas(new List<FlowNodeDto>());
+            _platformResponsesLoaded = true; // brand-new flow: blank boxes are authoritative
             IsDirty = false;
             StatusText = "New flow — drag a block from the left palette to get started.";
         }
@@ -2600,15 +2655,55 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
         PlatformResponseKick = map.GetValueOrDefault("Kick", string.Empty);
         PlatformResponseYouTube = map.GetValueOrDefault("YouTube", string.Empty);
         PlatformResponseDiscord = map.GetValueOrDefault("Discord", string.Empty);
+        _platformResponsesLoaded = true;
     }
 
-    /// <summary>Clears every per-platform box (a fresh/foreign flow starts blank).</summary>
+    /// <summary>
+    /// Maps snapshot-carried per-platform replies onto the four boxes
+    /// (missing/blank entries become blank; keys match case-insensitively).
+    /// Marks the boxes loaded: a snapshot that carries the field is
+    /// authoritative state, including an intentional all-blank clear.
+    /// </summary>
+    private void LoadPlatformResponses(IDictionary<string, string> perPlatform)
+    {
+        var map = new Dictionary<string, string>(perPlatform.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var (platform, reply) in perPlatform)
+        {
+            var key = platform?.Trim();
+            if (!string.IsNullOrWhiteSpace(key))
+            {
+                map[key] = reply?.Trim() ?? string.Empty;
+            }
+        }
+
+        PlatformResponseTwitch = map.GetValueOrDefault("Twitch", string.Empty);
+        PlatformResponseKick = map.GetValueOrDefault("Kick", string.Empty);
+        PlatformResponseYouTube = map.GetValueOrDefault("YouTube", string.Empty);
+        PlatformResponseDiscord = map.GetValueOrDefault("Discord", string.Empty);
+        _platformResponsesLoaded = true;
+    }
+
+    /// <summary>The four boxes as a snapshot map (all four keys, values verbatim).</summary>
+    private Dictionary<string, string> CurrentPlatformResponses() => new(StringComparer.Ordinal)
+    {
+        ["Twitch"] = PlatformResponseTwitch ?? string.Empty,
+        ["Kick"] = PlatformResponseKick ?? string.Empty,
+        ["YouTube"] = PlatformResponseYouTube ?? string.Empty,
+        ["Discord"] = PlatformResponseDiscord ?? string.Empty
+    };
+
+    /// <summary>
+    /// Clears every per-platform box and marks them NOT loaded (a
+    /// fresh/foreign flow starts blank until its own load path runs — the
+    /// persist guard then refuses to write those blanks over a real row).
+    /// </summary>
     private void ResetPlatformResponses()
     {
         PlatformResponseTwitch = string.Empty;
         PlatformResponseKick = string.Empty;
         PlatformResponseYouTube = string.Empty;
         PlatformResponseDiscord = string.Empty;
+        _platformResponsesLoaded = false;
     }
 
     /// <summary>Row-id variant of <see cref="LoadPlatformResponses"/> (best-effort; never throws).</summary>
@@ -2621,9 +2716,18 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             {
                 LoadPlatformResponses(row);
             }
+            else
+            {
+                // No linked row exists yet — blank boxes are authoritative
+                // for the row SAVE creates, so loaded stays true.
+                _platformResponsesLoaded = true;
+            }
         }
         catch (Exception ex)
         {
+            // Load never completed: keep the guard closed so SAVE cannot
+            // overwrite the row's existing replies with these blanks.
+            _platformResponsesLoaded = false;
             _logger.LogWarning(ex, "Could not load per-platform responses for command row {CommandId}", commandId);
         }
     }
@@ -2634,6 +2738,14 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     /// <see cref="EnsureCommandRowAsync"/> guaranteed the linkage. Only
     /// prefix-command triggers carry overrides; every failure is logged and
     /// swallowed — never fails the save.
+    /// <para>
+    /// Never-loaded guard (issue #98): when the boxes were never loaded from
+    /// the row, a snapshot or an authoritative blank start, they still hold
+    /// init blanks that must not overwrite the row's existing
+    /// PlatformResponsesJson (BuildPlatformResponsesJson(null-able blanks)
+    /// would otherwise silently clear it). Clearing every box AFTER a
+    /// successful load is intentional and still persists as null.
+    /// </para>
     /// </summary>
     private async Task PersistPlatformResponsesAsync(Workflow workflow)
     {
@@ -2642,6 +2754,14 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             if (!string.Equals(workflow.Trigger?.Type, WorkflowTriggerTypes.Command, StringComparison.OrdinalIgnoreCase)
                 || string.IsNullOrWhiteSpace(workflow.SourceCommandId))
             {
+                return;
+            }
+
+            if (!_platformResponsesLoaded)
+            {
+                _logger.LogWarning(
+                    "Skipping per-platform response persist for command row {CommandId}: the boxes were never loaded, so blanks must not overwrite the saved replies",
+                    workflow.SourceCommandId);
                 return;
             }
 
@@ -5007,6 +5127,10 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             }).ToList(),
             EntryNodeId = _entryNodeId,
             ErrorHandlerEntryId = _errorHandlerEntryId,
+            // Only a loaded/authoritative box state may enter a snapshot:
+            // writing init blanks here would make a later draft restore
+            // treat them as an intentional clear and wipe the row (#98).
+            PlatformResponses = _platformResponsesLoaded ? CurrentPlatformResponses() : null,
             Nodes = Nodes.Select(ToNodeDto).ToList()
         };
     }
@@ -5064,6 +5188,12 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             _entryNodeId = dto.EntryNodeId;
             _errorHandlerEntryId = dto.ErrorHandlerEntryId;
             LoadNodesIntoCanvas(dto.Nodes ?? new List<FlowNodeDto>());
+            // Undo/redo carries the boxes with the rest of the snapshot; a
+            // legacy snapshot without the field leaves them untouched.
+            if (dto.PlatformResponses != null)
+            {
+                LoadPlatformResponses(dto.PlatformResponses);
+            }
             SelectedNode = null;
             IsDirty = true;
             OnPropertyChanged(nameof(TriggerSummaryText));
@@ -6282,6 +6412,20 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 ResetParameterEditor();
                 _entryNodeId = string.IsNullOrWhiteSpace(dto.EntryNodeId) ? null : dto.EntryNodeId;
                 _errorHandlerEntryId = string.IsNullOrWhiteSpace(dto.ErrorHandlerEntryId) ? null : dto.ErrorHandlerEntryId;
+
+                // Per-platform replies travel with the document (issue #98).
+                // Reset first so a legacy document (no field) cannot inherit
+                // the previous flow's boxes; an import is a fresh working
+                // copy with no linked row, so blank is authoritative then.
+                ResetPlatformResponses();
+                if (dto.PlatformResponses != null)
+                {
+                    LoadPlatformResponses(dto.PlatformResponses);
+                }
+                else
+                {
+                    _platformResponsesLoaded = true;
+                }
 
                 var nodes = dto.Nodes ?? new List<FlowNodeDto>();
                 LoadNodesIntoCanvas(nodes);
