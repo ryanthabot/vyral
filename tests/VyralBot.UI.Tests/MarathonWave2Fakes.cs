@@ -218,7 +218,7 @@ public class Wave2TestDataService : IDataService
     public Task<IEnumerable<UserBankAccount>> GetAllBankAccountsAsync()
         => Task.FromResult<IEnumerable<UserBankAccount>>(BankAccounts.Values.ToList());
 
-    public Task SaveUserBankAccountAsync(UserBankAccount account)
+    public virtual Task SaveUserBankAccountAsync(UserBankAccount account)
     {
         BankAccounts[account.Username + "|" + account.Platform] = account;
         return Task.CompletedTask;
@@ -403,7 +403,7 @@ public class Wave2TestCurrencyService : ICurrencyService
 
     public Task<CurrencySetting?> GetSettingsAsync() => Task.FromResult<CurrencySetting?>(Settings);
 
-    public Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
+    public virtual Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
     {
         Adds.Add((username, platform, amount, transactionType));
         var before = GetSync(username, platform);

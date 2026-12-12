@@ -239,17 +239,77 @@ public class CurrencyBankService : ICurrencyBankService
 
             // Calculate penalty
             var penalty = (int)(amount * bankSettings.WithdrawalPenaltyPercent / 100.0);
-            var netAmount = amount - penalty;
+            var netAmount = Math.Max(0, amount - penalty);
 
-            // Deduct from bank
+            // Deduct from bank (the claim). If the save faults, no wallet
+            // credit has been issued yet, so the withdrawal simply fails
+            // retryable — never report success for money that did not move.
+            var bankBalanceBefore = account.BankBalance;
+            var totalWithdrawnBefore = account.TotalWithdrawn;
             account.BankBalance -= amount;
             account.TotalWithdrawn += amount;
             account.UpdatedAt = DateTime.UtcNow;
-            await _dataService.SaveUserBankAccountAsync(account);
+            try
+            {
+                await _dataService.SaveUserBankAccountAsync(account);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex,
+                    "Failed to save bank deduction for withdrawal of {Amount} by {Username} ({Platform}) — no wallet credit issued, retry is safe",
+                    amount, username, platform);
+                account.BankBalance = bankBalanceBefore;
+                account.TotalWithdrawn = totalWithdrawnBefore;
+                return (false, "Withdrawal failed — please try again in a moment.");
+            }
 
-            // Add net amount to wallet
-            await _currencyService.AddCurrencyAsync(
-                username, platform, netAmount, "Bank withdrawal", "BankWithdrawal");
+            // Add net amount to wallet. AddCurrencyAsync reports failure by
+            // returning false (it never throws) — the bool MUST be checked
+            // (issue #162, same pattern as auction refunds in #130): the
+            // bank deduction above already landed, so an unchecked failed
+            // credit would silently destroy the viewer's banked points
+            // while reporting a successful withdrawal. A net amount of 0
+            // (penalty consumed the whole withdrawal) needs no credit.
+            var credited = netAmount <= 0;
+            if (!credited)
+            {
+                try
+                {
+                    credited = await _currencyService.AddCurrencyAsync(
+                        username, platform, netAmount, "Bank withdrawal", "BankWithdrawal");
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogCritical(ex,
+                        "CRITICAL: wallet credit of {NetAmount} for withdrawal by {Username} ({Platform}) threw after the bank deduction of {Amount} landed — reverting the bank deduction",
+                        netAmount, username, platform, amount);
+                }
+            }
+
+            if (!credited)
+            {
+                _logger.LogCritical(
+                    "CRITICAL: wallet credit of {NetAmount} for withdrawal by {Username} ({Platform}) did not land after the bank deduction of {Amount} — reverting the bank deduction so the withdrawal stays retryable",
+                    netAmount, username, platform, amount);
+
+                account.BankBalance = bankBalanceBefore;
+                account.TotalWithdrawn = totalWithdrawnBefore;
+                account.UpdatedAt = DateTime.UtcNow;
+                try
+                {
+                    await _dataService.SaveUserBankAccountAsync(account);
+                }
+                catch (Exception revertEx)
+                {
+                    _logger.LogCritical(revertEx,
+                        "CRITICAL: could not revert bank deduction of {Amount} for {Username} ({Platform}) after its wallet credit failed — bank row is deducted without a wallet credit, manual adjustment may be needed",
+                        amount, username, platform);
+                }
+
+                // The cooldown stamp below is only set on a landed credit,
+                // so this failed attempt stays immediately retryable.
+                return (false, "Withdrawal failed — please try again in a moment.");
+            }
 
             _lastWithdrawalUtc[GetWithdrawalKey(username, platform)] = DateTime.UtcNow;
 
