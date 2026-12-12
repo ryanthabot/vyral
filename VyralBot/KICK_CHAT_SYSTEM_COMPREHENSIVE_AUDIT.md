@@ -258,6 +258,7 @@ public async Task InitializeAsync()
         
         // Each WebView2 view creates its own CoreWebView2Environment
         // (no shared environment manager — the former singleton was removed, #46/PR #50)
+        var tempFolder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "VyralBot_WebView2_Temp");
         var env = await CoreWebView2Environment.CreateAsync(userDataFolder: tempFolder);
         await _webView.EnsureCoreWebView2Async(env);
         
