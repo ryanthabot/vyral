@@ -490,7 +490,10 @@ public sealed class ObsWindowHostService : IDisposable
     /// Thread.Sleep(1200) inside the lock froze the WPF dispatcher for up to
     /// ~2.4s. Each attempt re-reads and revalidates the window handle under
     /// the lock; a park/unembed/dispose during the wait supersedes the
-    /// in-flight embed (<see cref="OperationCanceledException"/>).
+    /// in-flight embed (<see cref="OperationCanceledException"/>). A Parked
+    /// host is refused (<see cref="InvalidOperationException"/>): bringing a
+    /// parked window back is <see cref="RestoreIntoAsync"/>'s job, and its
+    /// pre-show generation capture is what keeps a racing Park sticky.
     /// </remarks>
     public async Task EmbedIntoAsync(
         IntPtr ownerHwnd, int x, int y, int width, int height,
@@ -516,6 +519,19 @@ public sealed class ObsWindowHostService : IDisposable
         lock (stateLock)
         {
             generation = embedGeneration;
+
+            // State precondition (#93): a Parked host must come back through
+            // RestoreIntoAsync, never through this plain embed. Capturing the
+            // generation fresh AFTER Park()'s bump and embedding anyway is
+            // exactly how the 1 Hz health tick laundered a mid-tick Park into
+            // a resurrection over the hidden tab. Atomic with the capture: a
+            // Park landing afterwards bumps the generation and the core's
+            // superseded check aborts the embed.
+            if (state == ObsHostState.Parked)
+            {
+                throw new InvalidOperationException(
+                    "OBS is parked — call RestoreIntoAsync to bring it back into Vyral.");
+            }
         }
 
         await EmbedIntoAsyncCore(ownerHwnd, x, y, width, height, generation, cancellationToken)
@@ -815,6 +831,15 @@ public sealed class ObsWindowHostService : IDisposable
             embedGate.Release();
         }
     }
+
+    /// <summary>
+    /// True when the health tick's Embedded snapshot is still the live state:
+    /// same embed generation (no Park/unembed/dispose since the snapshot) and
+    /// still Embedded. Caller must hold <c>stateLock</c>. Used to revalidate
+    /// before every outside-lock Win32 action the tick takes (#93).
+    /// </summary>
+    private bool IsEmbedSnapshotCurrentLocked(long generation) =>
+        embedGeneration == generation && state == ObsHostState.Embedded;
 
     /// <summary>Throws when a park/unembed/dispose superseded the in-flight embed. Caller must hold stateLock.</summary>
     private void ThrowIfEmbedSupersededLocked(long generation, CancellationToken cancellationToken)
@@ -1436,6 +1461,7 @@ public sealed class ObsWindowHostService : IDisposable
         int y;
         int width;
         int height;
+        long generation;
         lock (stateLock)
         {
             if (state != ObsHostState.Embedded || obsHwnd == IntPtr.Zero || ownerHwnd == IntPtr.Zero)
@@ -1449,6 +1475,15 @@ public sealed class ObsWindowHostService : IDisposable
             y = lastEmbedY;
             width = lastEmbedWidth;
             height = lastEmbedHeight;
+
+            // Captured WITH the snapshot (#93): every action below (rediscovery
+            // bookkeeping, zombie failure, rect self-heal, SwShow, re-embed)
+            // revalidates this generation before acting. Previously the tick
+            // snapshotted no generation and finished through the PUBLIC
+            // EmbedIntoAsync, which captured the generation fresh — a Park
+            // landing mid-tick bumped it and was thereby laundered into a
+            // license to re-embed over the hidden tab.
+            generation = embedGeneration;
         }
 
         if (!Win32WindowHost.IsWindow(hwnd))
@@ -1465,22 +1500,41 @@ public sealed class ObsWindowHostService : IDisposable
                 int missingTicks;
                 lock (stateLock)
                 {
+                    // A Park mid-tick superseded this snapshot — stand down
+                    // instead of counting toward (or firing) a zombie failure
+                    // over the parked state.
+                    if (!IsEmbedSnapshotCurrentLocked(generation))
+                    {
+                        return;
+                    }
+
                     missingTicks = ++windowMissingTicks;
                 }
 
                 if (missingTicks >= ZombieWindowTicks)
                 {
+                    ObsHostStatus zombieSnapshot;
                     lock (stateLock)
                     {
+                        if (!IsEmbedSnapshotCurrentLocked(generation))
+                        {
+                            return;
+                        }
+
                         windowMissingTicks = 0;
+
+                        // Transition under the same lock (SetState would race a
+                        // Park between revalidation and its own lock): a Park
+                        // landing here must win over the zombie failure.
+                        state = ObsHostState.Failed;
+                        detail = "OBS is running but its window is gone (crashed UI). Close OBS via its tray icon or Task Manager, then press Relaunch.";
+                        zombieSnapshot = SnapshotLocked();
                     }
 
                     logger.LogWarning(
                         "OBS host: obs64 (pid {Pid}) has had no window for {Seconds}s — zombie UI, giving up the embed",
                         processId, ZombieWindowTicks);
-                    SetState(
-                        ObsHostState.Failed,
-                        "OBS is running but its window is gone (crashed UI). Close OBS via its tray icon or Task Manager, then press Relaunch.");
+                    RaiseStatusChanged(zombieSnapshot);
                 }
 
                 return;
@@ -1488,6 +1542,15 @@ public sealed class ObsWindowHostService : IDisposable
 
             lock (stateLock)
             {
+                // Parked/unembedded while rediscovering — the snapshot this
+                // tick is healing no longer exists; do not adopt the fresh
+                // handle into a parked host (it would be shown and embedded
+                // below over the hidden tab).
+                if (!IsEmbedSnapshotCurrentLocked(generation))
+                {
+                    return;
+                }
+
                 windowMissingTicks = 0;
                 if (obsHwnd != fresh)
                 {
@@ -1505,10 +1568,18 @@ public sealed class ObsWindowHostService : IDisposable
         {
             lock (stateLock)
             {
+                // Parked mid-tick: the window may have looked healthy at the
+                // check above, but the snapshot is superseded — do not move
+                // or clip a parked window.
+                if (!IsEmbedSnapshotCurrentLocked(generation))
+                {
+                    return;
+                }
+
                 windowMissingTicks = 0;
             }
 
-            SelfHealRectIfDrifted(hwnd, x, y, width, height);
+            SelfHealRectIfDrifted(hwnd, generation, x, y, width, height);
             EnsureContained(hwnd); // a refused resize must never linger unclipped
             return; // healthy
         }
@@ -1519,13 +1590,50 @@ public sealed class ObsWindowHostService : IDisposable
                 hwnd.ToInt64());
         }
 
+        // Revalidate BEFORE showing anything: a Park that landed anywhere
+        // since the initial snapshot already minimized the window — showing
+        // it here would resurrect OBS over the hidden tab.
+        lock (stateLock)
+        {
+            if (!IsEmbedSnapshotCurrentLocked(generation) || obsHwnd != hwnd || ownerHwnd != owner)
+            {
+                return;
+            }
+        }
+
         // Show first — a window minimized from outside (taskbar) would not
         // paint at the rect until restored.
         _ = Win32WindowHost.ShowWindow(hwnd, Win32WindowHost.SwShow);
 
+        // Revalidate AFTER the show (mirrors RestoreIntoAsync's superseded
+        // handling): a Park landing during/just after the SwShow bumped the
+        // generation, so hide the window again and stand down — never fall
+        // through to a re-embed.
+        bool superseded;
+        lock (stateLock)
+        {
+            superseded = !IsEmbedSnapshotCurrentLocked(generation)
+                || obsHwnd != hwnd
+                || ownerHwnd != owner;
+            if (superseded && state == ObsHostState.Parked && Win32WindowHost.IsWindow(hwnd))
+            {
+                _ = Win32WindowHost.ShowWindow(hwnd, Win32WindowHost.SwMinimize);
+            }
+        }
+
+        if (superseded)
+        {
+            return;
+        }
+
         try
         {
-            await EmbedIntoAsync(owner, x, y, width, height, cancellationToken).ConfigureAwait(false);
+            // The embed CORE with the snapshot-captured generation — never the
+            // public EmbedIntoAsync, whose fresh capture laundered a mid-tick
+            // Park into a re-embed license (#93). The core revalidates this
+            // generation at gate entry, per retry attempt and at commit.
+            await EmbedIntoAsyncCore(owner, x, y, width, height, generation, cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -1553,7 +1661,7 @@ public sealed class ObsWindowHostService : IDisposable
     /// puts it back and redraws; a spill then survives at most one poll tick.
     /// Runs on the poll thread.
     /// </summary>
-    private void SelfHealRectIfDrifted(IntPtr hwnd, int x, int y, int width, int height)
+    private void SelfHealRectIfDrifted(IntPtr hwnd, long generation, int x, int y, int width, int height)
     {
         if (!Win32WindowHost.GetWindowRect(hwnd, out Win32WindowHost.RECT live))
         {
@@ -1578,9 +1686,16 @@ public sealed class ObsWindowHostService : IDisposable
             live.Left, live.Top, liveWidth, liveHeight, x, y, width, height);
 
         // Persist the clamped rect — the next tick must compare against the
-        // contained target, not the oversized one.
+        // contained target, not the oversized one. Guarded by the health
+        // tick's snapshot generation (#93): a Park landing since the rect was
+        // measured must not be followed by a MoveWindow of the parked window.
         lock (stateLock)
         {
+            if (!IsEmbedSnapshotCurrentLocked(generation))
+            {
+                return;
+            }
+
             lastEmbedX = x;
             lastEmbedY = y;
             lastEmbedWidth = width;
