@@ -136,6 +136,17 @@ per-profile SQLite table `DiscordDmMessages` (`DapperDataService`).
   through that ephemeral interaction path instead of a channel send; the flag
   is silently ignored for normal channel sends, Buttons/Menu messages,
   platform overrides and non-Discord platforms (see BlockCatalog).
+- **Invoker identity seeding (issue #87):** both handlers populate `UserId`,
+  `ChannelId` and `RoleNames` on the invocation records (`ExtractWorkflowRoleNames`:
+  guild role names by RoleId lookup, excluding @everyone, plus synthesized
+  `moderator`/`broadcaster` badges from ManageMessages / owner+Administrator —
+  the same synthesis the text path uses; DMs seed an empty list). The bridge
+  copies all three to the engine records (null `RoleNames` stays null =
+  unseeded), and `WorkflowTriggerService` seeds `{userId}`/`{userRoles}` +
+  `userRolesSeeded` from them. The generic
+  `ChatMessageReceivedEvent.RoleNames` carries the same list for Discord text
+  commands, merged with the badge names in `ChatViewModel` (which also now
+  passes `evt.UserId` and `evt.ChannelId` into `TryHandleCommand`).
 
 ## Guild member events (joins & boosts)
 
@@ -214,6 +225,14 @@ ids of the channels a bot answers commands in.
   check, and the built-in `!mod` family routes through `IDiscordCommandHandler`
   (`ChatViewModel.TryHandleDiscordModCommandAsync`) — a separate path the
   allowlist never gates, so mod commands always work for mods.
+  **Workflow commands are gated too (issue #87):** `WorkflowTriggerService`
+  applies the same list (its own 30-second TTL cache over the same Configs
+  key, parsed via `DiscordBotAllowedChannels`) to Discord text commands
+  (silent skip, like the other option blocks), slash commands and component
+  interactions (ephemeral denial). The mod bypass uses the seeded
+  moderator/broadcaster role names; a null/unknown channel id does not pass
+  a restricted list, and a Configs read failure denies Discord bot-scoped
+  workflow commands (fail-closed) rather than letting them through.
 - **Model:** `DiscordBotAllowedChannels` (Integrations) owns the key/JSON
   helpers; Core cannot reference Integrations, so `CommandService` parses the
   same JSON inline (the `DisabledBuiltIns` precedent).

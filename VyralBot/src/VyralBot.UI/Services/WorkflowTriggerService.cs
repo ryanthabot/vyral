@@ -107,6 +107,19 @@ namespace VyralBot.UI.Services;
 /// publishing platforms (case-insensitive; null/empty = all platforms).
 /// Every command/slash/component trigger seeds its context with identity
 /// variables (userRoles/userId/isBot) supplied by the caller when available.
+/// Seeding is explicit (issue #87): a caller that KNOWS the invoking user's
+/// roles passes a non-null userRoles — "" meaning "seeded, holds no roles" —
+/// and BuildContext records that as "userRolesSeeded"="true", distinct from an
+/// unseeded null. Role conditions treat a seeded list as authoritative (an
+/// unseeded IfUserHasRoleNode may still consult the Discord bridge), and
+/// permission options FAIL CLOSED on user-invoked Discord triggers whenever
+/// the required role/moderator standing is not positively seeded — the old
+/// fail-open on empty roles let every Discord user through slash/component
+/// and non-badged Discord text users through role-gated commands. The
+/// fail-open path now applies only to unseeded NON-Discord / non-user-invoked
+/// contexts (timer/event/manual, legacy callers). Discord workflow commands
+/// (text, slash, component) additionally honor the per-bot AllowedChannels
+/// list for non-moderators, mirroring CommandService.
 ///
 /// SLASH AUTO-REGISTRATION: after every workflow cache load (start + editor
 /// reloads) every enabled slash workflow's command name is registered
@@ -190,6 +203,12 @@ public class WorkflowTriggerService
     private readonly Dictionary<string, DateTime> _lastOptionRun = new(StringComparer.Ordinal);
     // Slash dedup guard: "botId|command|username|channel" → first delivery (UTC).
     private readonly ConcurrentDictionary<string, DateTime> _recentSlashInvocations = new(StringComparer.Ordinal);
+    // Per-bot AllowedChannels cache (Discord workflow commands; mirrors
+    // CommandService's 30s TTL so bot-detail edits apply promptly without a
+    // Configs read on every chat message).
+    private static readonly TimeSpan AllowedChannelsCacheTtl = TimeSpan.FromSeconds(30);
+    private readonly Dictionary<string, (DiscordBotAllowedChannels Allowed, DateTime ExpiresAt)> _allowedChannelsCache = new(StringComparer.Ordinal);
+    private readonly object _allowedChannelsCacheLock = new();
 
     private WorkflowRuntime? _runtime;
     private bool _runtimeResolved;
@@ -454,12 +473,22 @@ public class WorkflowTriggerService
     /// Optional comma-separated role names of the sender ("moderator,broadcaster",
     /// Discord author role names, Twitch/Kick badge-derived roles). Seeds the
     /// context's "userRoles"/"isModerator" variables for the permission option.
-    /// Null where unavailable — permission checks then allow (documented V1).
+    /// NULL = roles not seeded by this caller (unseeded); an EMPTY string =
+    /// "seeded, holds no roles" — the distinction BuildContext records as
+    /// "userRolesSeeded" (issue #87). Permission options fail closed on
+    /// user-invoked Discord triggers unless the required standing is seeded;
+    /// unseeded non-Discord callers keep the legacy fail-open.
     /// </param>
     /// <param name="userId">Optional platform user id of the sender; seeds the "userId" variable.</param>
     /// <param name="isBot">
     /// Whether the sender is a known bot account; seeds the "isBot" variable.
     /// Callers already filter their own echoes upstream, so false is the safe default.
+    /// </param>
+    /// <param name="discordChannelId">
+    /// Discord snowflake id of the channel the message arrived in (Discord
+    /// text path only). Feeds the per-bot AllowedChannels gate for
+    /// non-moderators, mirroring CommandService's DiscordChannelId check;
+    /// null while a bot has channels picked does not pass the gate.
     /// </param>
     public bool TryHandleCommand(
         string platform,
@@ -470,7 +499,8 @@ public class WorkflowTriggerService
         Func<string, Task>? reply = null,
         string? userRoles = null,
         string? userId = null,
-        bool isBot = false)
+        bool isBot = false,
+        string? discordChannelId = null)
     {
         try
         {
@@ -527,44 +557,18 @@ public class WorkflowTriggerService
                 ["command"] = name
             };
 
-            // Discord reports DM conversations with the channel name
-            // "DirectMessage"; every other platform is a public chat channel.
-            var isDirectMessage = IsDirectMessageChannel(channel);
-
             foreach (var workflow in matches)
             {
-                // Command-level options (cooldowns / channel restrictions /
-                // DM-guild scoping) gate each workflow BEFORE it runs. A
-                // blocked cooldown answers through the origin reply when one
-                // exists; every other block is silent.
-                var (allowed, blockReply) = EvaluateOptions(workflow, username, channel, isDirectMessage);
-                if (!allowed)
-                {
-                    _ = SendOptionReplyAsync(reply, blockReply, workflow);
-                    continue;
-                }
-
-                var context = BuildContext(
-                    workflow, platform, channel, username, message, discordBotId, reply, variables,
+                // Per-workflow gating + execution runs fire-and-forget: the
+                // per-bot AllowedChannels check reads the Configs table
+                // (async, cached), which this synchronous hook cannot await.
+                // The message is still claimed synchronously (return true
+                // below) exactly as for the other silent option blocks; only
+                // the execution itself defers by that one cached read.
+                _ = ExecuteTextCommandWorkflowAsync(
+                    workflow, platform, username, message, channel,
+                    discordBotId, discordChannelId, reply, variables,
                     userRoles, userId, isBot);
-
-                // Permission option ("Moderator" / role names) is enforced
-                // post-context against the seeded identity variables.
-                if (!TryAllowPermission(workflow, context))
-                {
-                    continue;
-                }
-
-                // Cooldown is stamped only now — after permission passed, so a
-                // denied user never burns it (see TryStampOptionCooldown).
-                var (stamped, cooldownReply) = TryStampOptionCooldown(workflow, username);
-                if (!stamped)
-                {
-                    _ = SendOptionReplyAsync(reply, cooldownReply, workflow);
-                    continue;
-                }
-
-                ExecuteInBackground(workflow, context);
             }
 
             _logger.LogInformation("Workflow command trigger {Token} matched {Count} workflow(s) on {Platform}",
@@ -575,6 +579,80 @@ public class WorkflowTriggerService
         {
             _logger.LogError(ex, "Workflow command trigger matching failed for message: {Message}", message);
             return false; // never break the existing command pipeline
+        }
+    }
+
+    /// <summary>
+    /// Gating + execution for one matched text-command workflow (fire-and-
+    /// forget from <see cref="TryHandleCommand"/>; never throws). Order
+    /// mirrors CommandService: per-bot AllowedChannels (Discord, non-mods)
+    /// first, then the authored command options, then the permission option
+    /// post-context, with the cooldown stamped only after permission passes.
+    /// </summary>
+    private async Task ExecuteTextCommandWorkflowAsync(
+        Workflow workflow,
+        string platform,
+        string username,
+        string message,
+        string channel,
+        string? discordBotId,
+        string? discordChannelId,
+        Func<string, Task>? reply,
+        Dictionary<string, string> variables,
+        string? userRoles,
+        string? userId,
+        bool isBot)
+    {
+        try
+        {
+            var isDirectMessage = IsDirectMessageChannel(channel);
+
+            if (!await IsDiscordBotChannelAllowedAsync(
+                    platform, discordBotId, discordChannelId,
+                    RolesIndicateModerator(userRoles)).ConfigureAwait(false))
+            {
+                _logger.LogDebug(
+                    "Workflow '{Name}' ({WorkflowId}) skipped: channel {ChannelId} is not in bot {BotId}'s allowed-channel list (user {Username})",
+                    workflow.Name, workflow.Id, discordChannelId ?? "(unknown)", discordBotId, username);
+                return; // silent, like CommandService's allowed-channel skip
+            }
+
+            // Command-level options (cooldowns / channel restrictions /
+            // DM-guild scoping) gate BEFORE the run. A blocked cooldown
+            // answers through the origin reply; every other block is silent.
+            var (allowed, blockReply) = EvaluateOptions(workflow, username, channel, isDirectMessage);
+            if (!allowed)
+            {
+                await SendOptionReplyAsync(reply, blockReply, workflow).ConfigureAwait(false);
+                return;
+            }
+
+            var context = BuildContext(
+                workflow, platform, channel, username, message, discordBotId, reply, variables,
+                userRoles, userId, isBot);
+
+            // Permission option ("Moderator" / role names) is enforced
+            // post-context against the seeded identity variables.
+            if (!TryAllowPermission(workflow, context))
+            {
+                return;
+            }
+
+            // Cooldown is stamped only now — after permission passed, so a
+            // denied user never burns it (see TryStampOptionCooldown).
+            var (stamped, cooldownReply) = TryStampOptionCooldown(workflow, username);
+            if (!stamped)
+            {
+                await SendOptionReplyAsync(reply, cooldownReply, workflow).ConfigureAwait(false);
+                return;
+            }
+
+            ExecuteInBackground(workflow, context);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Workflow text-command execution failed for '{Name}' ({WorkflowId})",
+                workflow?.Name, workflow?.Id);
         }
     }
 
@@ -904,6 +982,16 @@ public class WorkflowTriggerService
                 return;
             }
 
+            // Per-bot AllowedChannels (Discord, non-mods) — same gate
+            // CommandService applies to built-in text commands.
+            if (!await IsDiscordBotChannelAllowedAsync(
+                    "Discord", invocation.BotId, invocation.ChannelId,
+                    RolesIndicateModerator(invocation.RoleNames)).ConfigureAwait(false))
+            {
+                await SendOptionReplyAsync(invocation.Reply, $"⛔ You are not allowed to use /{name}.", workflow).ConfigureAwait(false);
+                return;
+            }
+
             var variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["args"] = args,
@@ -921,7 +1009,8 @@ public class WorkflowTriggerService
             }
 
             var context = BuildContext(
-                workflow, "Discord", channel, username, message, invocation.BotId, invocation, variables);
+                workflow, "Discord", channel, username, message, invocation.BotId, invocation, variables,
+                userRoles: JoinRoleNames(invocation.RoleNames), userId: invocation.UserId);
             if (!string.IsNullOrEmpty(invocation.GuildName))
             {
                 context.GuildName = invocation.GuildName;
@@ -975,6 +1064,15 @@ public class WorkflowTriggerService
                 return;
             }
 
+            // Per-bot AllowedChannels (Discord, non-mods), as on the other paths.
+            if (!await IsDiscordBotChannelAllowedAsync(
+                    "Discord", interaction.BotId, interaction.ChannelId,
+                    RolesIndicateModerator(interaction.RoleNames)).ConfigureAwait(false))
+            {
+                await SendOptionReplyAsync(interaction.Reply, "⛔ You are not allowed to use this.", workflow).ConfigureAwait(false);
+                return;
+            }
+
             var variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["customId"] = customId,
@@ -983,7 +1081,8 @@ public class WorkflowTriggerService
             };
 
             var context = BuildContext(
-                workflow, "Discord", channel, username, customId, interaction.BotId, interaction, variables);
+                workflow, "Discord", channel, username, customId, interaction.BotId, interaction, variables,
+                userRoles: JoinRoleNames(interaction.RoleNames), userId: interaction.UserId);
             if (!string.IsNullOrEmpty(interaction.GuildName))
             {
                 context.GuildName = interaction.GuildName;
@@ -1279,13 +1378,122 @@ public class WorkflowTriggerService
         return 0;
     }
 
+    // ======================================================================
+    // PER-BOT ALLOWED CHANNELS + SEEDED-ROLE HELPERS (issue #87)
+    // ======================================================================
+
+    /// <summary>
+    /// Per-bot AllowedChannels gate for Discord workflow commands (text,
+    /// slash, component), mirroring CommandService: with channels picked for
+    /// the origin bot ("DiscordBot.{botId}.AllowedChannels"), only those
+    /// channel ids pass — except moderators/broadcasters, who are never
+    /// restricted. An empty/unrestricted list allows every channel (legacy
+    /// behavior); a null/unknown channel id does NOT pass a restricted list.
+    /// Non-Discord origins and bot-less legacy callers are ungated. A Configs
+    /// read failure fails CLOSED for Discord bot-scoped calls (the early
+    /// returns above never throw, so reaching the catch implies a Discord
+    /// bot-scoped non-mod check).
+    /// </summary>
+    private async Task<bool> IsDiscordBotChannelAllowedAsync(
+        string? platform, string? botId, string? channelId, bool isModeratorOrBroadcaster)
+    {
+        try
+        {
+            if (!string.Equals(platform, "Discord", StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrEmpty(botId)
+                || isModeratorOrBroadcaster)
+            {
+                return true;
+            }
+
+            DiscordBotAllowedChannels? allowed;
+            lock (_allowedChannelsCacheLock)
+            {
+                allowed = _allowedChannelsCache.TryGetValue(botId, out var entry) && entry.ExpiresAt > DateTime.UtcNow
+                    ? entry.Allowed
+                    : null;
+            }
+
+            if (allowed == null)
+            {
+                var json = await _dataService
+                    .GetConfigValueAsync(DiscordBotAllowedChannels.ConfigKey(botId))
+                    .ConfigureAwait(false);
+                allowed = DiscordBotAllowedChannels.FromJson(json);
+
+                lock (_allowedChannelsCacheLock)
+                {
+                    _allowedChannelsCache[botId] = (allowed, DateTime.UtcNow.Add(AllowedChannelsCacheTtl));
+                }
+            }
+
+            return allowed.Allows(channelId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Workflow AllowedChannels check failed for bot {BotId} — denying (fail-closed)", botId);
+            return false;
+        }
+    }
+
+    /// <summary>True when a seeded role list (array form) names moderator/broadcaster — the AllowedChannels bypass + moderator derivation.</summary>
+    private static bool RolesIndicateModerator(IEnumerable<string>? roleNames)
+        => roleNames != null && roleNames.Any(role =>
+            string.Equals(role?.Trim(), "moderator", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(role?.Trim(), "broadcaster", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>True when a seeded role list (comma-separated form) names moderator/broadcaster.</summary>
+    private static bool RolesIndicateModerator(string? userRoles)
+    {
+        if (string.IsNullOrWhiteSpace(userRoles))
+        {
+            return false;
+        }
+
+        return userRoles.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Any(role => string.Equals(role, "moderator", StringComparison.OrdinalIgnoreCase)
+                      || string.Equals(role, "broadcaster", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Joins a seeded role-name array into the comma-separated {userRoles}
+    /// form. NULL (unseeded legacy invocation) stays NULL; a seeded empty
+    /// array joins to "" — seeded-with-no-roles, distinct from unseeded.
+    /// </summary>
+    private static string? JoinRoleNames(IEnumerable<string>? roleNames)
+        => roleNames == null
+            ? null
+            : string.Join(",", roleNames.Where(role => !string.IsNullOrWhiteSpace(role)));
+
+    /// <summary>True for a user-invoked trigger (command/slash/button/select) actually invoked on Discord.</summary>
+    private static bool IsDiscordUserInvokedTrigger(Workflow workflow, ExecutionContext context)
+    {
+        if (!string.Equals(context.Platform, "Discord", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var triggerType = (workflow.Trigger?.Type ?? string.Empty).Trim().ToLowerInvariant();
+        return triggerType == WorkflowTriggerTypes.Command
+            || triggerType == WorkflowTriggerTypes.SlashCommand
+            || triggerType == WorkflowTriggerTypes.ButtonClick
+            || triggerType == WorkflowTriggerTypes.SelectMenu;
+    }
+
     /// <summary>
     /// Post-context enforcement of the permission option. Value "Everyone"
     /// (or unset) allows; "Moderator" requires the seeded "userRoles" to name
     /// moderator/broadcaster OR an "isModerator" variable of "true"; any other
-    /// value is treated as a role name checked against "userRoles". When the
-    /// caller could not seed roles (unknown platform payload) the check
-    /// ALLOWS with a debug log — documented V1 fail-open for unseeded contexts.
+    /// value is treated as a role name checked against "userRoles".
+    ///
+    /// Seeded vs unseeded (issue #87): BuildContext records "userRolesSeeded".
+    /// A SEEDED context (including seeded-empty) is authoritative — the
+    /// required standing is denied unless positively present. An UNSEEDED
+    /// context on a user-invoked Discord trigger FAILS CLOSED (the Discord
+    /// paths always seed now; reaching permission enforcement unseeded means
+    /// seeding was lost, and allowing would be the old fail-open hole). Only
+    /// unseeded non-Discord / non-user-invoked contexts (timer/event/manual,
+    /// legacy callers) keep the documented fail-open.
     /// </summary>
     private bool TryAllowPermission(Workflow workflow, ExecutionContext context)
     {
@@ -1313,8 +1521,16 @@ public class WorkflowTriggerService
             }
 
             var rolesRaw = context.GetVariable("userRoles");
-            var hasRoles = !string.IsNullOrWhiteSpace(rolesRaw);
-            var roles = hasRoles
+            // Seeded = the caller positively supplied the role list (possibly
+            // empty). BuildContext always records the flag; contexts built
+            // without it (legacy/manual) count a present "userRoles" variable
+            // as seeded, preserving their previous authoritative behavior.
+            var seededRaw = context.GetVariable("userRolesSeeded");
+            var rolesSeeded = seededRaw != null
+                ? string.Equals(seededRaw, "true", StringComparison.OrdinalIgnoreCase)
+                : rolesRaw != null;
+            var failClosedUnseeded = !rolesSeeded && IsDiscordUserInvokedTrigger(workflow, context);
+            var roles = !string.IsNullOrWhiteSpace(rolesRaw)
                 ? rolesRaw!.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                     .Select(r => r.ToLowerInvariant())
                     .ToArray()
@@ -1327,46 +1543,63 @@ public class WorkflowTriggerService
                     return true;
                 }
 
-                if (!hasRoles)
+                if (rolesSeeded)
                 {
-                    _logger.LogDebug("Workflow '{Name}' ({WorkflowId}) moderator check skipped: no roles seeded for {Username}",
+                    if (roles.Contains("moderator") || roles.Contains("broadcaster"))
+                    {
+                        return true;
+                    }
+
+                    _logger.LogInformation("Workflow '{Name}' ({WorkflowId}) denied for {Username}: moderator permission required",
                         workflow.Name, workflow.Id, context.Username);
-                    return true; // unseeded context — fail-open (documented)
+                    return false;
                 }
 
-                if (roles.Contains("moderator") || roles.Contains("broadcaster"))
+                if (failClosedUnseeded)
+                {
+                    _logger.LogInformation("Workflow '{Name}' ({WorkflowId}) denied for {Username}: moderator permission required but no roles were seeded on this Discord trigger (fail-closed)",
+                        workflow.Name, workflow.Id, context.Username);
+                    return false;
+                }
+
+                _logger.LogDebug("Workflow '{Name}' ({WorkflowId}) moderator check skipped: no roles seeded for {Username}",
+                    workflow.Name, workflow.Id, context.Username);
+                return true; // unseeded non-Discord/non-user-invoked — legacy fail-open
+            }
+
+            // Role-name membership (Discord/Twitch role authored verbatim).
+            if (rolesSeeded)
+            {
+                var requiredRoleSeeded = required.ToLowerInvariant();
+                if (roles.Contains(requiredRoleSeeded))
                 {
                     return true;
                 }
 
-                _logger.LogInformation("Workflow '{Name}' ({WorkflowId}) denied for {Username}: moderator permission required",
-                    workflow.Name, workflow.Id, context.Username);
+                _logger.LogInformation("Workflow '{Name}' ({WorkflowId}) denied for {Username}: role '{Role}' required",
+                    workflow.Name, workflow.Id, context.Username, required);
                 return false;
             }
 
-            // Role-name membership (Discord/Twitch role authored verbatim).
-            if (!hasRoles)
+            if (failClosedUnseeded)
             {
-                _logger.LogDebug("Workflow '{Name}' ({WorkflowId}) role check skipped: no roles seeded for {Username}",
-                    workflow.Name, workflow.Id, context.Username);
-                return true; // unseeded context — fail-open (documented)
+                _logger.LogInformation("Workflow '{Name}' ({WorkflowId}) denied for {Username}: role '{Role}' required but no roles were seeded on this Discord trigger (fail-closed)",
+                    workflow.Name, workflow.Id, context.Username, required);
+                return false;
             }
 
-            var requiredRole = required.ToLowerInvariant();
-            if (roles.Contains(requiredRole))
-            {
-                return true;
-            }
-
-            _logger.LogInformation("Workflow '{Name}' ({WorkflowId}) denied for {Username}: role '{Role}' required",
-                workflow.Name, workflow.Id, context.Username, required);
-            return false;
+            _logger.LogDebug("Workflow '{Name}' ({WorkflowId}) role check skipped: no roles seeded for {Username}",
+                workflow.Name, workflow.Id, context.Username);
+            return true; // unseeded non-Discord/non-user-invoked — legacy fail-open
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Workflow permission check failed for '{Name}' ({WorkflowId}) — allowing",
-                workflow.Name, workflow.Id);
-            return true; // never let a check bug break a trigger
+            // A check bug must not become a fail-open on Discord user-invoked
+            // triggers; elsewhere keep the never-break-a-trigger allowance.
+            var failClosed = IsDiscordUserInvokedTrigger(workflow, context);
+            _logger.LogWarning(ex, "Workflow permission check failed for '{Name}' ({WorkflowId}) — {Outcome}",
+                workflow.Name, workflow.Id, failClosed ? "denying (fail-closed on a Discord user-invoked trigger)" : "allowing");
+            return !failClosed;
         }
     }
 
@@ -2258,6 +2491,12 @@ public class WorkflowTriggerService
     /// available) seed "userRoles", "userId", "isBot" and a derived
     /// "isModerator" variable so the permission option can be enforced
     /// post-context; null/false defaults keep every other call site unchanged.
+    /// A NON-NULL <paramref name="userRoles"/> records "userRolesSeeded"="true"
+    /// (authoritative, even when empty); null records "false" (unseeded — role
+    /// conditions may consult the Discord bridge and permission enforcement
+    /// decides fail-closed vs legacy fail-open by trigger origin). The seeded
+    /// flag is also honored when a caller supplies "userRoles" /
+    /// "userRolesSeeded" through <paramref name="extra"/> instead.
     /// </summary>
     private ExecutionContext BuildContext(
         Workflow workflow,
@@ -2290,8 +2529,10 @@ public class WorkflowTriggerService
         context.Variables["channel"] = channel ?? string.Empty;
         context.Variables["message"] = message ?? string.Empty;
 
-        // Identity seeding (permission option + node conditions). An empty
-        // "userRoles" means "unseeded" — TryAllowPermission then fails open.
+        // Identity seeding (permission option + node conditions). The
+        // "userRoles" variable itself is ALWAYS set ("" when unseeded) so
+        // {userRoles} substitution renders empty rather than a literal token;
+        // the seeded/unseeded distinction lives in "userRolesSeeded" instead.
         context.Variables["userRoles"] = userRoles ?? string.Empty;
         context.Variables["userId"] = userId ?? string.Empty;
         context.Variables["isBot"] = isBot ? "true" : "false";
@@ -2306,6 +2547,21 @@ public class WorkflowTriggerService
                 context.Variables[kvp.Key] = kvp.Value ?? string.Empty;
             }
         }
+
+        // Record seeded-ness AFTER extra so an extra-supplied "userRoles" /
+        // "userRolesSeeded" is honored; an explicit extra flag wins over the
+        // parameter-derived default.
+        bool rolesSeeded;
+        if (extra != null && extra.TryGetValue("userRolesSeeded", out var seededExtra))
+        {
+            rolesSeeded = string.Equals(seededExtra, "true", StringComparison.OrdinalIgnoreCase);
+        }
+        else
+        {
+            rolesSeeded = userRoles != null
+                || (extra != null && extra.ContainsKey("userRoles"));
+        }
+        context.Variables["userRolesSeeded"] = rolesSeeded ? "true" : "false";
 
         return context;
     }

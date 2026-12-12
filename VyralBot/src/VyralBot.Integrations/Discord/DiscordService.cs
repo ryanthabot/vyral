@@ -1847,6 +1847,7 @@ public class DiscordService : IDiscordService, IDisposable
                 ChannelId = channelId,
                 Username = username,
                 UserId = message.Author?.Id.ToString(),
+                RoleNames = ExtractWorkflowRoleNames(message.Author),
                 Message = content,
                 IsModerator = isModerator,
                 IsSubscriber = false,
@@ -4817,7 +4818,10 @@ public class DiscordService : IDiscordService, IDisposable
                 Arguments = ExtractSlashArguments(command),
                 OptionValues = BuildSlashOptionValues(command),
                 Username = command?.User?.Username ?? "Unknown",
+                UserId = command?.User?.Id.ToString() ?? string.Empty,
+                RoleNames = ExtractWorkflowRoleNames(command?.User),
                 ChannelName = ResolveWorkflowChannelName(command?.Channel),
+                ChannelId = command?.Channel?.Id.ToString(),
                 GuildName = guild?.Name,
                 Respond = BuildInteractionResponder(command)
             };
@@ -4866,7 +4870,10 @@ public class DiscordService : IDiscordService, IDisposable
                 BotId = BotId,
                 CustomId = component.Data.CustomId,
                 Username = component.User?.Username ?? "Unknown",
+                UserId = component.User?.Id.ToString() ?? string.Empty,
+                RoleNames = ExtractWorkflowRoleNames(component.User),
                 ChannelName = ResolveWorkflowChannelName(component.Channel),
+                ChannelId = component.Channel?.Id.ToString(),
                 GuildName = guild?.Name,
                 Values = component.Data.Values != null
                     ? component.Data.Values.ToArray()
@@ -4996,6 +5003,86 @@ public class DiscordService : IDiscordService, IDisposable
         catch (Exception)
         {
             return value.ToString() ?? string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// Authoritative workflow role list for a Discord user (issue #87): the
+    /// guild role NAMES the user holds (excluding @everyone, resolved from
+    /// RoleIds against the guild's role table), plus the same synthesized
+    /// badge names the chat pipeline uses — "moderator" for ManageMessages
+    /// and "broadcaster" for guild owner / Administrator — so
+    /// moderator/broadcaster derivations and the AllowedChannels mod bypass
+    /// behave identically on the text, slash and component paths. Non-guild
+    /// users (DMs) seed an EMPTY list: seeded-with-no-roles is authoritative
+    /// and deliberately distinct from an unseeded (null) caller. Best-effort:
+    /// never throws.
+    /// </summary>
+    private string[] ExtractWorkflowRoleNames(IUser? user)
+    {
+        try
+        {
+            if (user is not IGuildUser guildUser)
+            {
+                return Array.Empty<string>();
+            }
+
+            var names = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var guild = guildUser.Guild;
+
+            Dictionary<ulong, string>? namesById = null;
+            try
+            {
+                namesById = guild?.Roles.ToDictionary(role => role.Id, role => role.Name);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Workflow role-name lookup skipped for Discord user {UserId}", user.Id);
+            }
+
+            foreach (var roleId in guildUser.RoleIds)
+            {
+                if (guild != null && roleId == guild.EveryoneRole.Id)
+                {
+                    continue; // @everyone is implicit membership, not a named role
+                }
+
+                if (namesById != null
+                    && namesById.TryGetValue(roleId, out var roleName)
+                    && !string.IsNullOrWhiteSpace(roleName)
+                    && seen.Add(roleName))
+                {
+                    names.Add(roleName);
+                }
+            }
+
+            try
+            {
+                var permissions = guildUser.GuildPermissions;
+                if (permissions.Has(GuildPermission.ManageMessages) && seen.Add("moderator"))
+                {
+                    names.Add("moderator");
+                }
+
+                var isBroadcaster = (guild != null && guildUser.Id == guild.OwnerId)
+                    || permissions.Has(GuildPermission.Administrator);
+                if (isBroadcaster && seen.Add("broadcaster"))
+                {
+                    names.Add("broadcaster");
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Workflow moderator/broadcaster badge synthesis skipped for Discord user {UserId}", user.Id);
+            }
+
+            return names.ToArray();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Workflow role extraction failed for a Discord user — seeding no roles");
+            return Array.Empty<string>();
         }
     }
 

@@ -160,7 +160,12 @@ public class WorkflowDiscordBridge : IDiscordWorkflowBridge
                 Arguments = e?.Arguments ?? string.Empty,
                 OptionValues = e?.OptionValues ?? new Dictionary<string, string>(),
                 Username = e?.Username ?? string.Empty,
+                UserId = e?.UserId ?? string.Empty,
+                // Null stays null: "unseeded" must survive the bridge distinct
+                // from a seeded (possibly empty) authoritative role list.
+                RoleNames = e?.RoleNames == null ? null : e.RoleNames.ToArray(),
                 ChannelName = e?.ChannelName ?? string.Empty,
+                ChannelId = e?.ChannelId,
                 GuildName = e?.GuildName,
                 Reply = e?.Respond
             };
@@ -188,7 +193,10 @@ public class WorkflowDiscordBridge : IDiscordWorkflowBridge
                 BotId = e?.BotId ?? string.Empty,
                 CustomId = e?.CustomId ?? string.Empty,
                 Username = e?.Username ?? string.Empty,
+                UserId = e?.UserId ?? string.Empty,
+                RoleNames = e?.RoleNames == null ? null : e.RoleNames.ToArray(),
                 ChannelName = e?.ChannelName ?? string.Empty,
+                ChannelId = e?.ChannelId,
                 GuildName = e?.GuildName,
                 Values = e?.Values ?? Array.Empty<string>(),
                 Reply = e?.Respond
