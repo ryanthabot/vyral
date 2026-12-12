@@ -772,7 +772,7 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             }
         }
 
-        _logger.LogInformation("💬 YouTube chat: {Username}: {Message}", displayName, messageText);
+        _logger.LogDebug("💬 YouTube chat: {Username}: {Message}", displayName, messageText);
     }
 
     /// <summary>
