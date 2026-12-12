@@ -1309,6 +1309,27 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             _logger.LogWarning(ex, "Error stopping YouTube chat-store consumer");
         }
 
+        // Dispose the shutdown CTS (#115): cancel-only leaked it. Disposing
+        // while ReadAllAsync is still registered on its token could surface
+        // ObjectDisposedException in the consumer loop, so when a consumer
+        // is running, dispose on its completion instead — still without
+        // waiting for it (a stuck store write must not hang shutdown; its
+        // CTS is then freed the moment the write unwinds). With no consumer
+        // task (no store attached) dispose right away. This sits outside
+        // the try/catch above so a failed TryComplete/Cancel cannot skip it.
+        if (_storeConsumerTask is null || _storeConsumerTask.IsCompleted)
+        {
+            _storeShutdownCts.Dispose();
+        }
+        else
+        {
+            _ = _storeConsumerTask.ContinueWith(
+                _ => _storeShutdownCts.Dispose(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
         _httpClient.Dispose();
         _disposed = true;
 

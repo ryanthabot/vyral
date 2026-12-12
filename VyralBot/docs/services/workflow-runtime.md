@@ -14,7 +14,11 @@ WorkflowExecutions history table).
 The linked token carries the caller's `ctx.CancellationToken` **plus** the
 run's own cancel signal, and is threaded through the interpreter
 (`RunChainAsync`/`RunLoopAsync` check it between nodes; a cancelled run ends
-with Status `"Cancelled"`). The run unregisters in a `finally`.
+with Status `"Cancelled"`). The run unregisters in a `finally` and then
+disposes its linked CTS (#115) — unregister-first so a concurrent
+`CancelWorkflowRuns` can never surface an `ObjectDisposedException` (it
+already catches that race); disposal runs on success, fault and
+cancellation exits alike, so no linked source leaks per run.
 
 Public API for hosts (the runtime is a singleton, so every caller shares the
 registry):
