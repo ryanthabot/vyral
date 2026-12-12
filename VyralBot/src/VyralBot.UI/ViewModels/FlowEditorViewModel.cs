@@ -6230,7 +6230,13 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 _componentSubNodes.Clear();
 
                 FlowName = dto.Name ?? string.Empty;
-                FlowEnabled = dto.Enabled;
+                // Imports always arrive disabled — a shared/imported document
+                // must never gain execution authority just because it claims
+                // enabled=true. ParseDocument already strips the flag; force
+                // it here too so every caller of the import path is covered
+                // regardless of how the snapshot was produced. (Opening an
+                // existing workflow and undo restore keep their stored flag.)
+                FlowEnabled = false;
                 TriggerDescription = dto.Description ?? string.Empty;
                 LoadTriggerIntoForm(dto.Trigger ?? new FlowTriggerDto { Type = WorkflowTriggerTypes.Manual });
                 LoadOptionsIntoForm(dto.Options?.Select(o => new WorkflowOption { Type = o.Type, Value = o.Value }));
@@ -6256,7 +6262,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             FitCanvasAfterLayout();
             UpdateTriggerCard();
             RefreshParameterCards();
-            StatusText = $"Imported {sourceLabel} — review and SAVE to persist it.";
+            StatusText = $"Imported {sourceLabel} — imported disabled; review it, enable it deliberately if you trust it, then SAVE to persist it.";
             return true;
         }
         catch (Exception ex)
