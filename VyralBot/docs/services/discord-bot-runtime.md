@@ -81,7 +81,12 @@ used by announcements); `AssignedChannelIds` gates currency earning only.
   never fault the gateway handler or the loop; under sustained overload the
   oldest pending write is dropped. `ChatViewModel` no longer awaits the
   store before the UI add. `Dispose()` completes the queue and cancels the
-  consumer without waiting for it. Storage is unconditional for published
+  consumer without waiting for it, then disposes the shutdown CTS exactly
+  once — immediately when no consumer is running, otherwise on the
+  consumer's completion (success/fault/cancel) so disposal cannot surface
+  `ObjectDisposedException` in the loop; a gated in-flight write still
+  cannot hang shutdown (#185, mirroring YouTube #115). Storage is
+  unconditional for published
   user messages (self/system/bot-authored messages are already filtered in
   the service); the view model's `DiscordFilterEnabled`/auto-mod/stream-effect
   handling controls display and consumption, not storage — mirroring Twitch.

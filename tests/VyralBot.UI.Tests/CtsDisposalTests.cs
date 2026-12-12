@@ -5,6 +5,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 using VyralBot.Core.Models;
 using VyralBot.Core.Services.Chat;
 using VyralBot.Core.Services.EventBus;
+using VyralBot.Integrations.Discord;
+using VyralBot.Integrations.Discord.Events;
 using VyralBot.Integrations.YouTube;
 using VyralBot.Workflows.Models;
 using VyralBot.Workflows.Nodes;
@@ -25,6 +27,11 @@ namespace VyralBot.UI.Tests;
 /// (b) YouTubeChatService cancelled <c>_storeShutdownCts</c> on Dispose but
 ///     never disposed it (mirroring Twitch/Kick) — dispose on the shutdown
 ///     path.
+/// (c) #185: DiscordService has the same cancel-only shape after #90 —
+///     cancelled on Dispose but never disposed. Mirror the YouTube pin:
+///     dispose exactly once on every dispose path without surfacing
+///     ObjectDisposedException in the consumer and without hanging
+///     shutdown behind a gated in-flight store write.
 ///
 /// Disposal is observed by reflection: a disposed CTS throws
 /// ObjectDisposedException from its Token getter; an undisposed one does not.
@@ -157,6 +164,47 @@ public class CtsDisposalTests
                     ?? throw new InvalidOperationException("_storeShutdownCts field moved — update the #115 tests");
         return (CancellationTokenSource)field.GetValue(service)!;
     }
+
+    private static CancellationTokenSource DiscordShutdownCts(DiscordService service)
+    {
+        var field = typeof(DiscordService).GetField(
+                        "_storeShutdownCts", BindingFlags.NonPublic | BindingFlags.Instance)
+                    ?? throw new InvalidOperationException("_storeShutdownCts field moved — update the #185 tests");
+        return (CancellationTokenSource)field.GetValue(service)!;
+    }
+
+    private static DiscordService CreateDiscordService(IChatMessageStore? store = null)
+        => new(
+            NullLogger<DiscordService>.Instance,
+            new Wave2TestDataService(),
+            new NoOpBus115(),
+            chatMessageStore: store);
+
+    /// <summary>
+    /// Invokes the private enqueue the Discord message callback uses
+    /// (SafeStoreAsync(DiscordChatMessageEvent)) so a gated write can be
+    /// in flight in the single store consumer when Dispose runs.
+    /// </summary>
+    private static void SafeStoreDiscord(DiscordService service, DiscordChatMessageEvent evt)
+    {
+        var method = typeof(DiscordService)
+            .GetMethods(BindingFlags.NonPublic | BindingFlags.Instance)
+            .FirstOrDefault(m => m.Name == "SafeStoreAsync"
+                                 && m.GetParameters().Length == 1
+                                 && m.GetParameters()[0].ParameterType == typeof(DiscordChatMessageEvent))
+            ?? throw new InvalidOperationException(
+                "DiscordService.SafeStoreAsync(DiscordChatMessageEvent) is missing — update the #185 tests");
+
+        method.Invoke(service, new object[] { evt });
+    }
+
+    private static DiscordChatMessageEvent DiscordSeqEvent(int seq) => new()
+    {
+        Source = "Discord",
+        Channel = "general",
+        Username = "alice",
+        Message = "seq-" + seq.ToString().PadLeft(2, '0'),
+    };
 
     private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs)
     {
@@ -320,6 +368,99 @@ public class CtsDisposalTests
             await WaitUntilAsync(() => IsDisposed(cts), timeoutMs: 10000);
             Assert.True(IsDisposed(cts),
                 "_storeShutdownCts was NOT disposed after Dispose with a chat store attached (#115).");
+        }
+        finally
+        {
+            store.Release.TrySetResult();
+            service.Dispose();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // (c) Discord: shutdown CTS disposed on the Dispose path (#185)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void DiscordDispose_DisposesStoreShutdownCts()
+    {
+        var service = CreateDiscordService();
+
+        var cts = DiscordShutdownCts(service);
+        Assert.False(IsDisposed(cts));
+
+        service.Dispose();
+
+        Assert.True(IsDisposed(cts),
+            "_storeShutdownCts was cancelled but NOT disposed on Dispose (#185).");
+
+        // Double-dispose stays harmless (guarded by _disposed).
+        service.Dispose();
+    }
+
+    [Fact]
+    public async Task DiscordDispose_WithStoreAttached_DisposesShutdownCtsAfterConsumerEnds()
+    {
+        var store = new GatedStore115();
+        var service = CreateDiscordService(store);
+
+        var cts = DiscordShutdownCts(service);
+
+        try
+        {
+            // Dispose with a store attached (consumer loop running): the
+            // point is disposal must land without hanging shutdown — the
+            // fix must not start awaiting the consumer.
+            var disposeTask = Task.Run(service.Dispose);
+            var winner = await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.True(winner == disposeTask, "Discord Dispose hung (#185 fix must not add a shutdown wait).");
+            await disposeTask;
+
+            await WaitUntilAsync(() => IsDisposed(cts), timeoutMs: 10000);
+            Assert.True(IsDisposed(cts),
+                "_storeShutdownCts was NOT disposed after Dispose with a chat store attached (#185).");
+        }
+        finally
+        {
+            store.Release.TrySetResult();
+            service.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task DiscordDispose_WithGatedInFlightWrite_DoesNotHangAndDisposesAfterConsumerEnds()
+    {
+        var store = new GatedStore115();
+        var service = CreateDiscordService(store);
+
+        var cts = DiscordShutdownCts(service);
+
+        try
+        {
+            // One write in flight, stuck in the store: the single consumer
+            // is blocked inside AddAsync when Dispose runs.
+            SafeStoreDiscord(service, DiscordSeqEvent(0));
+            await store.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // Dispose must complete promptly even though the write is gated
+            // (no waiting for the consumer), and must not surface
+            // ObjectDisposedException from disposing the CTS under the
+            // still-registered consumer.
+            var disposeTask = Task.Run(service.Dispose);
+            var winner = await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.True(winner == disposeTask,
+                "Discord Dispose hung (>5s) waiting on the gated store consumer (#185).");
+            await disposeTask;
+
+            // Let the stuck write unwind; the consumer then observes the
+            // cancellation and ends, which is when the CTS may be disposed.
+            store.Release.TrySetResult();
+
+            await WaitUntilAsync(() => IsDisposed(cts), timeoutMs: 10000);
+            Assert.True(IsDisposed(cts),
+                "_storeShutdownCts was NOT disposed after the gated consumer ended (#185).");
+
+            // Double-dispose stays harmless (guarded by _disposed).
+            service.Dispose();
         }
         finally
         {
