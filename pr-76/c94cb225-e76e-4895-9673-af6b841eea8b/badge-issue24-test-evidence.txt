@@ -1,0 +1,26 @@
+Issue #24 - ChatMessage badge downloads (sync-over-async) - test evidence
+
+BEFORE FIX (reproduction, tests/VyralBot.UI.Tests/ChatMessageBadgeAsyncTests.cs as first written):
+Command: dotnet test tests/VyralBot.UI.Tests/VyralBot.UI.Tests.csproj --filter "FullyQualifiedName~ChatMessageBadgeAsyncTests"
+Failed!  - Failed:     2, Passed:     0, Skipped:     0, Total:     2
+- BadgesSetter_UncachedRemoteBadge_DoesNotBlockCaller [264 ms]: Assert.Equal() Failure - Expected: 0, Actual: 1
+  (BadgeImages populated synchronously inside the Badges setter: caller blocked on the network download)
+- ChatMessageSource_HasNoSyncOverAsyncBadgeDownload: Assert.DoesNotContain() Failure - Sub-string "GetAwaiter().GetResult()" found in ChatMessage.cs (line 129)
+
+AFTER FIX (same behavioral tests + 5 new fake-handler tests):
+Command: dotnet test tests/VyralBot.UI.Tests/VyralBot.UI.Tests.csproj --filter "FullyQualifiedName~ChatMessageBadgeAsyncTests"
+Passed!  - Failed:     0, Passed:     7, Skipped:     0, Total:     7, Duration: 1-2 s
+Tests: source pin (no GetAwaiter().GetResult()/.Result/.Wait() in ChatMessage.cs); real-client non-blocking setter;
+5 concurrent messages share ONE download (counting gated handler, CallCount==1) and publish frozen images via
+PropertyChanged("BadgeImages"); failed download leaves message usable with surviving VIP badge;
+timed-out download (300ms fake client timeout) leaves message usable; InitializeBadges non-blocking;
+data: URI resolves frozen image with zero HTTP calls, invalid data URI yields null without throwing.
+Re-ran filtered suite for stability: Passed 7/7 again.
+
+FULL BUILD + SUITE:
+Command: dotnet build VyralBot/src/VyralBot.sln -c Debug --nologo -v q
+  0 Error(s) (2 pre-existing NU1510 warnings in VyralBot.Core)
+Command: dotnet test tests/VyralBot.UI.Tests/VyralBot.UI.Tests.csproj --nologo -v q
+Passed!  - Failed:     0, Passed:  1729, Skipped:     3, Total:  1732, Duration: 3 m 14 s
+
+Grep check on ChatMessage.cs for GetAwaiter() / .Result / .Wait(): no matches.
