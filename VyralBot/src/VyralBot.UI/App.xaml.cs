@@ -744,12 +744,31 @@ public partial class App : Application
                 modEngine.DiscordChatSubscriber = handler =>
                     modEventBus.SubscribeAsync<VyralBot.Integrations.Discord.Events.DiscordChatMessageEvent>(async e =>
                     {
-                        var modChannelId = modEngine.ModChannelIdProvider != null
-                            ? await modEngine.ModChannelIdProvider().ConfigureAwait(false)
-                            : null;
-                        var isModChannel = !string.IsNullOrWhiteSpace(e.ChannelId) &&
+                        // Single-resolve per message (issue #117): resolve the
+                        // mod channel here in the filter and thread the result
+                        // onto the forwarded message, so the engine consumes
+                        // it verbatim instead of hitting SQLite a second time.
+                        // A resolution fault must not escape this subscriber:
+                        // forward the message marked faulted and the engine
+                        // surfaces it as a reply-path failure.
+                        string? modChannelId = null;
+                        var resolutionFaulted = false;
+                        try
+                        {
+                            modChannelId = modEngine.ModChannelIdProvider != null
+                                ? await modEngine.ModChannelIdProvider().ConfigureAwait(false)
+                                : null;
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Warning(ex, "Failed to resolve the Discord mod channel in the mod-command filter — forwarding to the engine fault reply path");
+                            resolutionFaulted = true;
+                        }
+
+                        var isModChannel = !resolutionFaulted &&
+                            !string.IsNullOrWhiteSpace(e.ChannelId) &&
                             string.Equals(e.ChannelId.Trim(), modChannelId?.Trim(), StringComparison.OrdinalIgnoreCase);
-                        if (!isModChannel &&
+                        if (!resolutionFaulted && !isModChannel &&
                             !await modChannels.AcceptsCommandsAsync(e.BotId ?? "", e.ChannelId ?? "").ConfigureAwait(false))
                         {
                             return;
@@ -758,7 +777,10 @@ public partial class App : Application
                         await handler(new VyralBot.Core.Services.Moderation.ModChannelMessage(
                             e.ChannelId, e.SenderUserId, e.Username, e.Message, e.BotId)
                         {
-                            GuildId = e.GuildId
+                            GuildId = e.GuildId,
+                            ResolvedModChannelId = modChannelId,
+                            HasResolvedModChannelId = !resolutionFaulted,
+                            ModChannelResolutionFaulted = resolutionFaulted
                         }).ConfigureAwait(false);
                     });
 

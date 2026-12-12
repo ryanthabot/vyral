@@ -77,6 +77,11 @@ public class ModCommandEngine : IModCommandEngine
     /// null/empty result) makes the engine inert. Set by the DI composition.
     /// Async because resolution reads SQLite (config + bot rows) — callers
     /// must await it rather than block a handler thread on the database.
+    /// Production wiring resolves through this delegate exactly once per
+    /// message in the App subscriber filter and threads the result on
+    /// <see cref="ModChannelMessage.ResolvedModChannelId"/> (issue #117);
+    /// the engine only invokes this provider for messages that arrive
+    /// without a threaded value.
     /// </summary>
     public Func<Task<string?>>? ModChannelIdProvider { get; set; }
 
@@ -180,9 +185,41 @@ public class ModCommandEngine : IModCommandEngine
             return;
         }
 
-        var modChannelId = ModChannelIdProvider != null
-            ? await ModChannelIdProvider().ConfigureAwait(false)
-            : null;
+        // Single-resolve per message (issue #117): the App subscriber filter
+        // already resolved the mod channel for this message and threads the
+        // result on the message, so the engine must not hit SQLite again.
+        // Only direct callers that supply no threaded value fall back to the
+        // provider — exactly once — and a provider fault there (or a fault
+        // flagged by the filter) surfaces as a reply-path failure below,
+        // never as an unhandled exception.
+        if (message.ModChannelResolutionFaulted)
+        {
+            await ReplyModChannelResolutionFaultAsync(message, fault: null).ConfigureAwait(false);
+            return;
+        }
+
+        string? modChannelId;
+        if (message.HasResolvedModChannelId)
+        {
+            modChannelId = message.ResolvedModChannelId;
+        }
+        else if (ModChannelIdProvider != null)
+        {
+            try
+            {
+                modChannelId = await ModChannelIdProvider().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                await ReplyModChannelResolutionFaultAsync(message, ex).ConfigureAwait(false);
+                return;
+            }
+        }
+        else
+        {
+            modChannelId = null;
+        }
+
         if (string.IsNullOrWhiteSpace(modChannelId))
         {
             // No mod channel configured — the engine is intentionally inert.
@@ -707,6 +744,64 @@ public class ModCommandEngine : IModCommandEngine
     {
         // Admin is the cumulative full command list.
         return $"Usage: !mod <action> [args...] — actions: {string.Join(", ", ModTiers.Admin)}.";
+    }
+
+    /// <summary>
+    /// Reply-path failure for a mod-channel resolution fault (issue #117):
+    /// logs the fault and, for an actual <c>!mod</c> attempt, replies with
+    /// the generic error text in the origin channel through the resolved
+    /// bot — the same surface as a failure inside <see cref="HandleCoreAsync"/>.
+    /// Ordinary chatter never gets a reply (an SQLite outage must not spam
+    /// every channel), and nothing here may throw: a missing/throwing bot
+    /// resolver degrades to a log line, and <see cref="ReplyAsync"/> already
+    /// swallows send failures.
+    /// </summary>
+    private async Task ReplyModChannelResolutionFaultAsync(ModChannelMessage message, Exception? fault)
+    {
+        // Only actual !mod attempts surface (and log) the fault: ordinary
+        // chatter would have been dropped by the parse/channel gates anyway,
+        // and logging every message during a storage outage would spam.
+        if (!TryParseCommand(message.Message.Trim(), out _, out _) ||
+            string.IsNullOrWhiteSpace(message.ChannelId))
+        {
+            return;
+        }
+
+        if (fault != null)
+        {
+            _logger.LogError(fault,
+                "Failed to resolve the Discord mod channel for a !mod command from {Username} — replying with a failure",
+                message.Username);
+        }
+        else
+        {
+            _logger.LogError(
+                "The Discord mod channel resolution faulted upstream for a !mod command from {Username} — replying with a failure",
+                message.Username);
+        }
+
+        IModDiscordBot? bot;
+        try
+        {
+            bot = BotResolver?.Invoke(message.BotId ?? "");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Could not resolve a bot to report the mod channel resolution failure for {Username}",
+                message.Username);
+            return;
+        }
+
+        if (bot == null)
+        {
+            _logger.LogWarning(
+                "Ignoring mod channel resolution failure for {Username}: no bot resolved for BotId {BotId}",
+                message.Username, message.BotId);
+            return;
+        }
+
+        await ReplyAsync(bot, message.ChannelId!, "❌ Something went wrong while running that mod command.").ConfigureAwait(false);
     }
 
     private async Task ReplyAsync(IModDiscordBot bot, string channelId, string text)
