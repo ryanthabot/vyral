@@ -50,6 +50,7 @@ namespace VyralBot.UI.Tests;
 /// output and exits non-zero must still report not-installed (mere
 /// non-empty stdout is NOT an installed signal).
 /// </summary>
+[Collection("NgrokVersionProbe")]
 public class NgrokProbeIssue104Tests
 {
     private enum FakeBehavior

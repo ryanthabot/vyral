@@ -1,7 +1,6 @@
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Net.Http.Json;
-using System.Text;
 using System.Text.Json;
 using VyralBot.Core.Services.ProcessManagement;
 using VyralBot.Core.Services.Profiles;
@@ -388,146 +387,24 @@ public class NgrokService : IDisposable
     }
 
     /// <summary>
-    /// Version probe through the tracked ProcessManager (zero-orphans rule;
-    /// same pattern as WebServerSettingsViewModel and
-    /// RestreamFfmpegLocator). Stdout/stderr reads start BEFORE the bounded
-    /// wait so a verbose probe cannot deadlock on a full pipe, a hung probe
-    /// is killed via the manager instead of leaking an untracked process,
-    /// and any failure (missing executable, timeout, non-zero exit)
-    /// reports not-installed.
+    /// Version probe via the single shared <see cref="NgrokVersionProbe"/>
+    /// (issue #152 consolidation — the implementation used to be duplicated
+    /// here, in WebServerSettingsViewModel and in the setup wizard). The
+    /// installed decision keeps this service's original precedence: a
+    /// readable ExitCode decides, otherwise only a captured
+    /// "ngrok version" stdout line counts (#104/#81 semantics, inside the
+    /// helper's <see cref="NgrokVersionProbe.IsInstalled"/>).
     /// </summary>
     private async Task<bool> IsNgrokInstalledAsync(CancellationToken ct = default)
     {
         try
         {
-            var process = await _processManager.StartProcessAsync(new ProcessStartInfo
-            {
-                FileName = "ngrok",
-                Arguments = "version",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            }, ct).ConfigureAwait(false);
-
-            var pid = process.Id;
-
-            // The manager disposes the Process object the moment it exits,
-            // so capture the readers now and never touch the Process after
-            // the wait except for a best-effort ExitCode read below. Stdout
-            // is captured LINE BY LINE into a buffer (not ReadToEndAsync):
-            // if the post-exit drain below times out, whatever the probe
-            // already emitted stays available as the installed signal.
-            // Stderr is drained but never captured — its content is not an
-            // installed signal (a broken binary's panic must not count).
-            var stdoutBuffer = new StringBuilder();
-            var bufferLock = new object();
-            var outputTask = PumpProbeLinesAsync(process.StandardOutput, stdoutBuffer, bufferLock, ct);
-            var errorTask = PumpProbeLinesAsync(process.StandardError, null, null, ct);
-
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            try
-            {
-                await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Hung probe: reap it through the manager so no child leaks,
-                // then observe the reads so their teardown faults are not
-                // left unobserved.
-                await _processManager.KillProcessAsync(pid, CancellationToken.None).ConfigureAwait(false);
-                await ObserveReadsQuietlyAsync(outputTask, errorTask).ConfigureAwait(false);
-                return false;
-            }
-
-            // Bound the post-exit drain by the SAME 5s deadline. EOF normally
-            // arrives with process exit, but a grandchild that inherited the
-            // pipe and outlives ngrok would otherwise hold ReadToEnd-style
-            // reads open indefinitely — long past the probe budget (#104).
-            // On expiry, reap via the manager and fall through with whatever
-            // stdout was captured before the deadline.
-            try
-            {
-                await Task.WhenAll(outputTask, errorTask).WaitAsync(timeout.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                await _processManager.KillProcessAsync(pid, CancellationToken.None).ConfigureAwait(false);
-                await ObserveReadsQuietlyAsync(outputTask, errorTask).ConfigureAwait(false);
-            }
-
-            string stdout;
-            lock (bufferLock)
-            {
-                stdout = stdoutBuffer.ToString();
-            }
-
-            // Best-effort: with the real ProcessManager the ExitCode read
-            // usually throws (the object was already disposed on exit — the
-            // same race RestreamEngine documents). In that case ExitCode is
-            // simply unavailable in the usual path, so the installed signal
-            // is stdout that actually looks like `ngrok version` output —
-            // any non-empty output is NOT enough, because a probe that
-            // writes an error and exits non-zero (e.g. a panicking binary)
-            // must still report not-installed.
-            try
-            {
-                return process.ExitCode == 0;
-            }
-            catch (Exception)
-            {
-                return stdout.Contains("ngrok version", StringComparison.OrdinalIgnoreCase);
-            }
+            var result = await NgrokVersionProbe.ProbeAsync(_processManager, ct).ConfigureAwait(false);
+            return NgrokVersionProbe.IsInstalled(result);
         }
         catch (Exception)
         {
             return false;
-        }
-    }
-
-    /// <summary>
-    /// Drains one probe pipe line by line until EOF so a chatty probe cannot
-    /// block on a full OS pipe, optionally capturing stdout into a locked
-    /// buffer. Capturing incrementally (instead of ReadToEndAsync) means a
-    /// drain that times out still leaves the version line emitted before
-    /// exit available as the installed signal (#104). Every teardown fault
-    /// (kill, disposal, caller cancellation) just ends the pump.
-    /// </summary>
-    private static async Task PumpProbeLinesAsync(StreamReader reader, StringBuilder? capture, object? captureLock, CancellationToken ct)
-    {
-        try
-        {
-            string? line;
-            while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) is not null)
-            {
-                if (capture is not null)
-                {
-                    lock (captureLock!)
-                    {
-                        capture.AppendLine(line);
-                    }
-                }
-            }
-        }
-        catch (Exception)
-        {
-            // Pipe torn down (process killed / disposed / caller cancelled).
-        }
-    }
-
-    /// <summary>
-    /// Observes probe read tasks after a kill, bounded, swallowing teardown
-    /// faults so nothing surfaces as an unobserved task exception.
-    /// </summary>
-    private static async Task ObserveReadsQuietlyAsync(params Task[] reads)
-    {
-        try
-        {
-            await Task.WhenAll(reads).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            // Pipe torn down by the kill — nothing left to observe.
         }
     }
 
