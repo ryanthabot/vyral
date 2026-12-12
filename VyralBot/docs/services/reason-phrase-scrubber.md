@@ -1,7 +1,8 @@
 # Reason Phrase Scrubber (shared Core helper)
 
 File: `VyralBot/src/VyralBot.Core/Services/Security/ReasonPhraseScrubber.cs`
-(issue #189, follow-up to #178/#161).
+(issue #189, follow-up to #178/#161; percent-encoded-space separators
+added by issue #204).
 
 ## Overview
 
@@ -47,6 +48,18 @@ through a scheme that is itself the spaced value of an empty assignment
 scheme's own spaced value is dropped too — while a trailing benign word
 after the value survives.
 
+Issue #204 adds the percent-encoded-space forms (`%20`/`%09`) as separators
+of the same kind: glued inside one token (`token%20…`, `Bearer%20…`),
+repeated or mixed (`token%20%20…`, `token%09%20…`), or standing alone
+between the name/scheme and a spaced value (`token %20 …`,
+`Bearer %20…`). A literal space after a bare sensitive word stays benign
+(`Token Expired` passes), but the encoded form glued in one token is an
+assignment shape, so `token%20…` is dropped whole; percent-encoded spaces
+between non-sensitive words (`Bad%20Request`) are left untouched. Encoded
+spaces around a bare auth scheme in the #205 empty-assignment skip
+(`Authorization: %20Bearer …`, `Authorization:Bearer%20 …`) are stripped
+the same way, so the scheme still continues the skip to its own value.
+
 ## Callers
 
 | Caller | Echo |
@@ -61,7 +74,8 @@ raw echo cannot creep in.
 ## Testing
 
 - `tests/VyralBot.UI.Tests/HttpRequestNodeSecurityTests.cs` — #161 cases plus
-  the #189 exotic-separator theory (20 variants) and benign-phrase theory,
+  the #189 exotic-separator theory (28 variants, including the #205
+  spaced-scheme and #204 percent-encoded-space cases) and benign-phrase theory,
   driven through `HttpRequestNode`'s fake-handler seam; asserts the error
   keeps `500` but never the secret marker.
 - `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing189Tests.cs` — direct helper
@@ -70,6 +84,10 @@ raw echo cannot creep in.
 - `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing205Tests.cs` — #205 spaced
   auth-scheme value after an empty assignment (`Authorization: Bearer …`,
   `token: Bearer …`) redacted without swallowing a trailing benign word.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing204Tests.cs` — #204 direct
+  helper tests: every glued/repeated/spaced `%20`/`%09` credential variant
+  redacted, benign phrases (literal-space and non-sensitive encoded-space)
+  unchanged.
 
 Note: this is deliberately distinct from `CrashReport.Scrub`
 (`VyralBot.UI/Services/CrashReport.cs`), which redacts secrets from exception

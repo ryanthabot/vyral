@@ -30,6 +30,11 @@ namespace VyralBot.Core.Services.Security;
 /// the skip continues through a scheme that is itself the spaced value of
 /// an empty assignment ("Authorization: Bearer …", "token: Bearer …",
 /// issue #205), so the scheme's own spaced value is dropped too.
+/// Issue #204 adds the percent-encoded-space forms ("%20"/"%09", glued,
+/// repeated, or standalone between the name/scheme and its value) as
+/// separators of the same kind ("token%20…", "Bearer%20…"): a literal
+/// space between a bare sensitive word and a following word stays benign,
+/// but the encoded form glued inside one token is an assignment shape.
 ///
 /// Shared by <c>HttpRequestNode</c> (workflow error branch) and
 /// <c>DiscordService.ValidateTokenAsync</c> (rejection log warning) so every
@@ -202,7 +207,8 @@ public static class ReasonPhraseScrubber
     /// a sensitive assignment in any segment ("token:…", "token%3D…",
     /// "\"token\":\"…\""), a bare auth scheme ("Bearer", "Basic:…",
     /// "Authorization:Bearer"), or a bare sensitive key glued to its value
-    /// by a segment delimiter ("token;…", "token,…"). When the credential
+    /// by a segment delimiter ("token;…", "token,…", "token%20…",
+    /// "Bearer%20…"). When the credential
     /// value is not inside the token (empty assignment value, or an auth
     /// scheme as the value), <paramref name="skipValueToken"/> asks the
     /// caller to also drop the following spaced token.
@@ -265,9 +271,12 @@ public static class ReasonPhraseScrubber
 
     /// <summary>
     /// Splits a token on the segment delimiters ';', '&amp;' and ',' (and
-    /// their percent-encoded forms "%3B"/"%26"/"%2C"). A trailing delimiter
-    /// yields a trailing empty segment, which callers treat via the last
-    /// non-empty segment ("token; VALUE" vs "token;VALUE").
+    /// their percent-encoded forms "%3B"/"%26"/"%2C"), plus the
+    /// percent-encoded spaces "%20"/"%09" (issue #204 — glued inside one
+    /// token they separate a credential name/scheme from its value:
+    /// "token%20…", "Bearer%20…"). A trailing delimiter yields a trailing
+    /// empty segment, which callers treat via the last non-empty segment
+    /// ("token; VALUE" vs "token;VALUE", "token%20 VALUE" likewise).
     /// </summary>
     private static List<string> SplitSegments(string token)
     {
@@ -299,9 +308,30 @@ public static class ReasonPhraseScrubber
         if (text[index] == '%' && index + 2 < text.Length &&
             (text.AsSpan(index, 3).Equals("%3B", StringComparison.OrdinalIgnoreCase) ||
              text.AsSpan(index, 3).Equals("%26", StringComparison.OrdinalIgnoreCase) ||
-             text.AsSpan(index, 3).Equals("%2C", StringComparison.OrdinalIgnoreCase)))
+             text.AsSpan(index, 3).Equals("%2C", StringComparison.OrdinalIgnoreCase) ||
+             IsPercentEncodedSpaceAt(text, index)))
             return 3;
         return 0;
+    }
+
+    /// <summary>True for "%20" (space) / "%09" (tab) at <paramref name="index"/>.</summary>
+    private static bool IsPercentEncodedSpaceAt(string text, int index)
+        => index + 2 < text.Length && text[index] == '%' &&
+           ((text[index + 1] == '2' && text[index + 2] == '0') ||
+            (text[index + 1] == '0' && text[index + 2] == '9'));
+
+    /// <summary>True when the whole text is one or more "%20"/"%09" escapes.</summary>
+    private static bool IsPercentEncodedSpaceRun(string text)
+    {
+        if (text.Length == 0 || text.Length % 3 != 0)
+            return false;
+        for (int i = 0; i < text.Length; i += 3)
+        {
+            if (!IsPercentEncodedSpaceAt(text, i))
+                return false;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -388,13 +418,20 @@ public static class ReasonPhraseScrubber
     /// spaced token ("Bearer &lt;value&gt;"). A scheme with a glued value
     /// ("Bearer:&lt;value&gt;") is false: that token already holds the
     /// credential and nothing after it belongs to the assignment.
+    /// Percent-encoded spaces around the scheme ("%20Bearer",
+    /// "Bearer%20", issue #204) are stripped the same way, so a scheme
+    /// value spelled with %20 still continues the skip to its own value.
     /// </summary>
     private static bool IsBareAuthSchemeToken(string token)
     {
         var core = TrimWrappers(token);
+        while (IsPercentEncodedSpaceAt(core, 0))
+            core = TrimWrappers(core[3..]);
         while (core.Length > 0)
         {
-            if (core.Length >= 3 && IsEncodedSeparator(core.AsSpan(core.Length - 3)))
+            if (core.Length >= 3 &&
+                (IsEncodedSeparator(core.AsSpan(core.Length - 3)) ||
+                 IsPercentEncodedSpaceAt(core, core.Length - 3)))
             {
                 core = TrimWrappers(core[..^3]);
                 continue;
@@ -442,7 +479,8 @@ public static class ReasonPhraseScrubber
         return core.Equals("%3D", StringComparison.OrdinalIgnoreCase) ||
                core.Equals("%3A", StringComparison.OrdinalIgnoreCase) ||
                core.Equals("%3B", StringComparison.OrdinalIgnoreCase) ||
-               core.Equals("%2C", StringComparison.OrdinalIgnoreCase);
+               core.Equals("%2C", StringComparison.OrdinalIgnoreCase) ||
+               IsPercentEncodedSpaceRun(core);
     }
 
     /// <summary>
@@ -472,6 +510,18 @@ public static class ReasonPhraseScrubber
              token.AsSpan(start, 3).Equals("%2C", StringComparison.OrdinalIgnoreCase)))
         {
             remainder = token[(start + 3)..];
+            return true;
+        }
+
+        // Percent-encoded space(s) leading the value ("token %20<value>",
+        // "token %20%20<value>"): consume the whole run so a run-only
+        // token reports an empty remainder (value is the next token).
+        if (IsPercentEncodedSpaceAt(token, start))
+        {
+            int end = start;
+            while (IsPercentEncodedSpaceAt(token, end))
+                end += 3;
+            remainder = token[end..];
             return true;
         }
 
