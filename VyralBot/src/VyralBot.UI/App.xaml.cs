@@ -293,6 +293,16 @@ public partial class App : Application
                         sp.GetRequiredService<VyralBot.Integrations.Obs.Engine.ObsOutputService>(),
                         sp.GetRequiredService<ITwitchService>()));
 
+                // Workflow show-alert bridge: the show_alert node resolves the
+                // Core IWorkflowAlertService from the execution context. The
+                // adapter (class at the file bottom, next to the stream-control
+                // adapter) adapts over IAlertService so persisted gating
+                // (do-not-disturb, master/per-event toggles) is reused, and a
+                // suppressed alert reports Shown=false instead of false success.
+                services.AddSingleton<VyralBot.Core.Services.Alerts.IWorkflowAlertService>(sp =>
+                    new AlertWorkflowAdapter(
+                        sp.GetRequiredService<UI.Services.IAlertService>()));
+
                 // Trigger service consumes the bridge + bot manager + the
                 // effective mod-tier resolver via its optional trailing ctor
                 // parameters (DI fills them when present)
@@ -1939,6 +1949,51 @@ public partial class App : Application
 
         private static VyralBot.Workflows.Abstractions.StreamControlOutcome Fail(string what, Exception ex) =>
             new(false, $"{what} failed: {ex.Message}");
+    }
+
+    // ======================================================================
+    // Show-alert workflow adapter (IWorkflowAlertService, Core). Lives in
+    // the composition root next to the stream-control adapter: the workflow
+    // engine has no UI dependencies, so the show_alert node gets its
+    // overlays bridged here onto IAlertService. Always applySettings:true
+    // so the persisted gating (do-not-disturb, master and per-event
+    // toggles) and styling are reused exactly like a live event alert —
+    // never the settings-page test path (applySettings:false). Best-effort
+    // and NEVER throws: TryShowAlertAsync's bool maps onto Shown, with a
+    // generic suppressed message (AlertService logs the specific gate).
+    // ======================================================================
+
+    /// <summary>
+    /// Bridges the show_alert workflow node onto <see cref="UI.Services.IAlertService"/>.
+    /// </summary>
+    internal sealed class AlertWorkflowAdapter : VyralBot.Core.Services.Alerts.IWorkflowAlertService
+    {
+        private readonly UI.Services.IAlertService _alerts;
+
+        public AlertWorkflowAdapter(UI.Services.IAlertService alerts)
+        {
+            _alerts = alerts ?? throw new ArgumentNullException(nameof(alerts));
+        }
+
+        public async Task<VyralBot.Core.Services.Alerts.WorkflowAlertOutcome> ShowAlertAsync(
+            string title, string username, string? message, string? imageUrl)
+        {
+            try
+            {
+                var shown = await _alerts.TryShowAlertAsync(
+                    title, username, message, imageUrl, applySettings: true).ConfigureAwait(false);
+                return shown
+                    ? new VyralBot.Core.Services.Alerts.WorkflowAlertOutcome(
+                        true, $"Alert shown: {title} - {username}")
+                    : new VyralBot.Core.Services.Alerts.WorkflowAlertOutcome(
+                        false, $"Alert '{title}' was suppressed (do-not-disturb, alerts disabled, or its per-event toggle is off)");
+            }
+            catch (Exception ex)
+            {
+                return new VyralBot.Core.Services.Alerts.WorkflowAlertOutcome(
+                    false, $"Showing alert '{title}' failed: {ex.Message}");
+            }
+        }
     }
 }
 

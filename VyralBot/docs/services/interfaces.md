@@ -52,10 +52,15 @@ Complete listing of all service interfaces in the application.
 | `IAudioWebSocketServer` | `src/VyralBot.Core/Services/Audio/IAudioWebSocketServer.cs` | `StartAsync`, `StopAsync`, `SendAudioEventAsync`, `IsRunning`, `ConnectedClients` |
 | `ISoundService` | `src/VyralBot.Core/Services/Audio/ISoundService.cs` | `GetSoundFilesAsync`, `UploadSoundAsync`, `DeleteSoundAsync`, `PlayEventSoundAsync`, `PlaySoundFileAsync`, `GetSoundsDirectory`, `InitializeDefaultSoundsAsync` |
 
-### Stream Effects
+<### Stream Effects
 | Interface | File | Key Methods |
 |---|---|---|
 | `ILightsService` | `src/VyralBot.Core/Services/StreamEffects/ILightsService.cs` | `FlashAsync(hexColor, times, intervalMs)`, `SetPowerAsync(on)` → `LightsResult` (Core seam for the workflow `lights_flash`/`lights_power` nodes; implemented by `LightsServiceAdapter` over the Integrations `ILightsClient` singleton) |
+
+### Alerts
+| Interface | File | Key Methods |
+|---|---|---|
+| `IWorkflowAlertService` | `src/VyralBot.Core/Services/Alerts/IWorkflowAlertService.cs` | `ShowAlertAsync(title, username, message, imageUrl)` → `WorkflowAlertOutcome(Shown, Message)` (workflow show-alert node; UI adapter over `IAlertService` with persisted gating applied) |
 
 ### Variables
 | Interface | File | Key Methods |

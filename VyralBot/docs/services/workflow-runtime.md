@@ -91,3 +91,38 @@ unconfigured lights, an offline bridge or an already-running effect route
 to the error branch. Run-level cancellation is rethrown (WaitNode pattern).
 Only the shipped surfaces exist today: Hue + generic webhook, flash and
 power — no scenes/groups/brightness.
+## Show-alert block + IWorkflowAlertService (Core)
+
+One "Streaming" section block (`Nodes/BuiltIn/ShowAlertNode.cs`, catalog entry
+in `BlockCatalog`) puts an alert overlay on screen from any workflow —
+including a `rewardredeemed` redemption workflow, so a single redeem can fire
+an overlay, a sound (`play_sound`) and an OBS scene (`obs_scene`) together:
+`show_alert` (params `Title` required, `Username` defaulting to `{username}`,
+optional `Message` and `ImageUrl`, all variable-substituted).
+
+Like `play_sound`, the node resolves a Core service lazily from
+`ctx.Services` — `VyralBot.Core.Services.Alerts.IWorkflowAlertService`
+(new `Services/Alerts/` folder, string-only so no WPF types leak into Core or
+the Workflows engine, whose references stay Core + Data only). The **UI
+layer** registers the implementation (`AlertWorkflowAdapter` in
+`App.xaml.cs`, beside `StreamControlWorkflowAdapter`) adapting over
+`UI.Services.IAlertService`, always with `applySettings: true`: the persisted
+gating is reused, never bypassed — do-not-disturb
+(`Notifications.DoNotDisturb`), the master alerts toggle, and the per-event
+toggles (`AlertService.IsEventAlertEnabled`, keyed by alert title) — and the
+persisted duration/animation/position remain the source of truth, which is
+why the block exposes no styling params in v1.
+
+Reporting: `IAlertService.ShowAlertAsync` returns void and silently no-ops
+when suppressed, so `IAlertService` gained an additive
+`TryShowAlertAsync(...)->Task<bool>` (default interface implementation
+delegating to `ShowAlertAsync`, so existing implementers/fakes keep
+compiling; `AlertService` overrides it with the real gating-aware result,
+false on suppression/exception, true when shown or accepted into the
+bounded FIFO queue). The adapter maps that bool onto
+`WorkflowAlertOutcome(Shown, Message)`. Node semantics mirror
+`StreamControlNodeHelper`: missing service or blank title fails without
+touching the service, `Shown=false` maps onto
+`NodeResult.Fail(message)` (error branch / workflow Error Handler), service
+exceptions fail instead of throwing, and run-level cancellation is rethrown
+so the run records `"Cancelled"`.
