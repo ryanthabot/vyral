@@ -238,7 +238,7 @@ itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
 ## Tests
 `tests/VyralBot.UI.Tests/LightsClientTests.cs` — Hue parse/flash/restore
 request shapes, color conversion, unconfigured + invalid-color messages,
-<webhook payload + Bearer header, manager "None" routing, and Hue
+webhook payload + Bearer header, manager "None" routing, and Hue
 error-in-200 fault injection (PUT/power/list/snapshot error arrays report
 failure instead of false success; a failed mid-flash PUT still restores each
 light once; a failed restore is reported and does not block the rest).

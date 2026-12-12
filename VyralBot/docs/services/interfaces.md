@@ -52,7 +52,7 @@ Complete listing of all service interfaces in the application.
 | `IAudioWebSocketServer` | `src/VyralBot.Core/Services/Audio/IAudioWebSocketServer.cs` | `StartAsync`, `StopAsync`, `SendAudioEventAsync`, `IsRunning`, `ConnectedClients` |
 | `ISoundService` | `src/VyralBot.Core/Services/Audio/ISoundService.cs` | `GetSoundFilesAsync`, `UploadSoundAsync`, `DeleteSoundAsync`, `PlayEventSoundAsync`, `PlaySoundFileAsync`, `GetSoundsDirectory`, `InitializeDefaultSoundsAsync` |
 
-<### Stream Effects
+### Stream Effects
 | Interface | File | Key Methods |
 |---|---|---|
 | `ILightsService` | `src/VyralBot.Core/Services/StreamEffects/ILightsService.cs` | `FlashAsync(hexColor, times, intervalMs)`, `SetPowerAsync(on)` → `LightsResult` (Core seam for the workflow `lights_flash`/`lights_power` nodes; implemented by `LightsServiceAdapter` over the Integrations `ILightsClient` singleton — the shared `LightsManager` behind it enforces the #89 device guardrails: Provider=None kill, offline gate, flash cooldown, SetPower debounce) |

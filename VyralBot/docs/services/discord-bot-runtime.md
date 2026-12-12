@@ -189,10 +189,14 @@ per-profile SQLite table `DiscordDmMessages` (`DapperDataService`).
   unknown prior (first sight of a member — e.g. a reconnect snapshot of an
   existing booster) is recorded silently and never published. Both maps are
   cleared on manual disconnect but survive Discord.Net auto-reconnects.
-- **Publishing** mirrors the chat pipeline (inline `IEventBus.PublishAsync`
-  awaited in the async gateway handlers — the DropOldest channel write is
-  non-blocking and synchronous in the normal path, so enqueue order matches
-  arrival order with no `Task.Run` wrapper, #33; `BotId` tagging).
+- **Publishing** mirrors the chat pipeline via the private
+  `SafePublishAsync(evt, eventName)` helper (#60): the async gateway handlers
+  await it, so typed-before-generic arrival order is preserved with no
+  `Task.Run` wrapper (#33 — the DropOldest channel write inside it is
+  non-blocking and synchronous in the normal path); the helper awaits
+  `IEventBus.PublishAsync` in a try/catch that logs and swallows failures, so
+  a publish fault can never break the gateway handler. Events carry `BotId`
+  tagging as before.
 - **INTENT GATE:** GUILD_MEMBER_ADD / GUILD_MEMBER_UPDATE are only delivered
   with the privileged `GatewayIntents.GuildMembers`, which is deliberately
   NOT requested in `CreateClient` — requesting it without the "Server Members

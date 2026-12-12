@@ -43,10 +43,11 @@ Channel-based event bus using `System.Threading.Channels` for decoupled communic
 ## All Event Types
 
 ### Core Events (in VyralBot.Core)
-**File:** `src/VyralBot.Core/Services/EventBus/ProfileSwitchedEvent.cs`
+**File:** `src/VyralBot.Core/Services/EventBus/ProfileSwitchedEvent.cs` (plus `CurrencyRewardRedeemedEvent.cs` in the same folder for the currency event below)
 - `record ProfileSwitchedEvent : EventBase` — `string OldProfileName`, `string NewProfileName`
 - `record PlatformChatRoutingChangedEvent : EventBase` — `string Platform`, `bool Enabled`
 - `record PlatformConnectionChangedEvent : EventBase` — `string Platform`, `bool Connected`, `string? Channel`, `string? BotUsername`
+- `record CurrencyRewardRedeemedEvent : EventBase` — `string Username`, `string Platform`, `string RewardId`, `string RewardName`, `int Cost`, `string RedemptionId`, `string? UserInput`, `string Status` (default `Approved`), `DateTime RedeemedAt` (published by `CurrencyRewardsService` only after the redemption is durably saved — on redeem, or on approval when approval-gated; see `features/loyalty-commands.md`)
 
 ### Kick Events (in VyralBot.Integrations)
 **Directory:** `src/VyralBot.Integrations/Kick/Events/`
