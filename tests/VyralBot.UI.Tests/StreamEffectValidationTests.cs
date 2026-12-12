@@ -230,7 +230,7 @@ public class StreamEffectValidationTests
                 Roles, new ModTierResolver(Roles, Bot), Data, new FakeCurrencyService(),
                 giveaways, polls, Bus, NullLogger<ModCommandEngine>.Instance)
             {
-                ModChannelIdProvider = () => ModChannelId,
+                ModChannelIdProvider = () => Task.FromResult<string?>(ModChannelId),
                 BotResolver = _ => Bot,
             };
         }
