@@ -1497,7 +1497,8 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
 
     /// <summary>
     /// Claims the single reconnect/refresh slot (#107). Returns the new loop's
-    /// <see cref="CancellationTokenSource"/> — installed as
+    /// <see cref="CancellationTokenSource"/> together with its
+    /// <see cref="CancellationToken"/> — the source is installed as
     /// <see cref="_reconnectCts"/>, cancelling AND disposing any previous
     /// source so disconnects cannot leak undisposed sources — or <c>null</c>
     /// when a loop is already running (or the service is disposed), in which
@@ -1505,7 +1506,7 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     /// loop's whole life and released by <see cref="EndReconnectLoop"/> from
     /// the loop wrapper's <c>finally</c>.
     /// </summary>
-    private CancellationTokenSource? TryBeginReconnectLoop()
+    private (CancellationTokenSource Cts, CancellationToken Token)? TryBeginReconnectLoop()
     {
         if (_disposed)
         {
@@ -1518,6 +1519,14 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
         }
 
         var cts = new CancellationTokenSource();
+
+        // Capture the token BEFORE publishing the source (#208): until the
+        // exchange below, no other thread can obtain the source, so a
+        // racing Dispose/replace can never dispose it before its token is
+        // copied. Callers run the loop on this captured token — never a
+        // deferred token read on the thread-pool thread.
+        var token = cts.Token;
+
         var previous = Interlocked.Exchange(ref _reconnectCts, cts);
         if (previous != null)
         {
@@ -1536,7 +1545,7 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
             return null;
         }
 
-        return cts;
+        return (cts, token);
     }
 
     /// <summary>
@@ -1580,6 +1589,17 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     {
         _logger.LogWarning("Twitch authentication failed - attempting token refresh");
 
+        // Intentional-disconnect early-out (#208): mirrors OnDisconnected.
+        // A stale auth failure arriving after the streamer deliberately
+        // disconnected (or during teardown) must not start a refresh loop
+        // that resurrects the client — no reconnect storm against a socket
+        // that was closed on purpose.
+        if (_intentionalDisconnect || _disposed)
+        {
+            _logger.LogInformation("Twitch authentication failed after intentional disconnect - not attempting token refresh");
+            return;
+        }
+
         // Attempt token refresh if we have a refresh token
         if (string.IsNullOrEmpty(_refreshToken))
         {
@@ -1588,18 +1608,22 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
         }
 
         // Single-flight (#107): never stack a second refresh/reconnect loop.
-        var reconnectCts = TryBeginReconnectLoop();
-        if (reconnectCts == null)
+        // The token comes back captured before publish (#208), so the
+        // dispatched loop runs on it even if Dispose lands first.
+        var begin = TryBeginReconnectLoop();
+        if (begin == null)
         {
             _logger.LogInformation("Twitch reconnect/refresh already in progress - ignoring authentication failure");
             return;
         }
 
+        var (reconnectCts, reconnectToken) = begin.Value;
+
         _ = Task.Run(async () =>
         {
             try
             {
-                await RefreshAndReconnectAsync(reconnectCts.Token);
+                await RefreshAndReconnectAsync(reconnectToken);
             }
             finally
             {
@@ -1691,22 +1715,26 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
             !string.IsNullOrEmpty(_channel))
         {
             // Single-flight (#107): the read loop can raise Disconnected
-            // repeatedly; only the first signal starts a loop. The token is
-            // captured from the local source, never re-read from the field
-            // on the thread-pool thread (where it may already be replaced).
-            var reconnectCts = TryBeginReconnectLoop();
-            if (reconnectCts == null)
+            // repeatedly; only the first signal starts a loop. The token
+            // is captured before the source is published (#208) and handed
+            // to the loop directly — never re-read on the thread-pool
+            // thread, where a racing Dispose/replace may already have
+            // cancelled and disposed the source.
+            var begin = TryBeginReconnectLoop();
+            if (begin == null)
             {
                 _logger.LogInformation("Twitch reconnect/refresh already in progress - ignoring disconnect");
                 return;
             }
+
+            var (reconnectCts, reconnectToken) = begin.Value;
 
             _logger.LogInformation("Attempting to reconnect to Twitch...");
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await ReconnectAsync(reconnectCts.Token);
+                    await ReconnectAsync(reconnectToken);
                 }
                 finally
                 {
