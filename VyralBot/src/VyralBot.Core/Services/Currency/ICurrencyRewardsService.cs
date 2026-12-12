@@ -28,7 +28,12 @@ public interface ICurrencyRewardsService
     Task DeleteRewardAsync(string rewardId);
 
     /// <summary>
-    /// Redeem a reward for a user.
+    /// Redeem a reward for a user. Atomic: when the cost has been deducted
+    /// but a save then fails, the cost is refunded exactly once and any
+    /// partially-saved redemption row is removed. On durable success of an
+    /// auto-approved reward, exactly one CurrencyRewardRedeemedEvent is
+    /// published (dispatched as "rewardredeemed" workflows); approval-gated
+    /// rewards publish nothing until <see cref="ApproveRedemptionAsync"/>.
     /// </summary>
     /// <returns>Redemption ID if successful, null if failed</returns>
     Task<string?> RedeemRewardAsync(string rewardId, string username, string platform, string? userInput = null);
@@ -44,7 +49,9 @@ public interface ICurrencyRewardsService
     Task<CurrencyRedemption?> GetRedemptionAsync(string redemptionId);
 
     /// <summary>
-    /// Approve a redemption (moderator action).
+    /// Approve a redemption (moderator action). On success publishes exactly
+    /// one CurrencyRewardRedeemedEvent — the single "rewardredeemed" fan-out
+    /// for an approval-gated redeem.
     /// </summary>
     Task<bool> ApproveRedemptionAsync(string redemptionId, string approvedBy, string? notes = null);
 

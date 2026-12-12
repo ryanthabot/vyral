@@ -1640,6 +1640,25 @@ public class WorkflowTriggerService
             return Task.CompletedTask;
         });
 
+        // Vyral currency redeem (!redeem): CurrencyRewardsService publishes
+        // this only after the charge + redemption row are durably saved
+        // (immediately for auto-approved rewards, on moderator approval for
+        // approval-gated ones), so this twin of the Twitch/Kick subscriptions
+        // above dispatches the SAME canonical "rewardredeemed" key with the
+        // same variable shape — a chat redeem can now fire the same overlay /
+        // workflow / device-effect flows as a native platform redeem. {args}
+        // carries the viewer's redeem input; there is no platform userId on
+        // this path (viewers are keyed by username + platform), so none is
+        // seeded. Platform comes from the redeeming chat platform, keeping
+        // Trigger.Platform filtering meaningful.
+        await Subscribe<CurrencyRewardRedeemedEvent>(e =>
+        {
+            DispatchEvent("rewardredeemed", e.Platform, e.Username, e.UserInput, e,
+                Vars(("reward", e.RewardName), ("cost", e.Cost), ("args", e.UserInput ?? string.Empty),
+                     ("redemptionId", e.RedemptionId), ("rewardId", e.RewardId)));
+            return Task.CompletedTask;
+        });
+
         // --- Discord member events (joins + boosts) ---
         // Canonical dispatch keys are separator-free ("discordmemberjoined" /
         // "discordboost"); authored "Discord Member Joined" / "server boost"

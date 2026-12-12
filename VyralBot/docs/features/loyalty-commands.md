@@ -51,6 +51,30 @@ through `CurrencyGameService` (`MarkPlayed`); `!gamble` registers its own when
 a `Gamble` game-settings row exists, else falls back to the legacy min-bet-10
 path with no cooldown.
 
+## Redeem behavior (`!redeem`) — atomic + workflow fan-out
+
+`CurrencyRewardsService.RedeemRewardAsync` (the `!redeem` path) is atomic and
+publishes onto the event bus:
+
+- **Charge only on the gates.** Insufficient balance, cooldown, per-user
+  limit, disabled or missing reward: no charge, no redemption row, no event.
+- **Refund on save failure.** The cost is deducted first; if saving the
+  redemption row or the reward counter then throws, the cost is refunded
+  exactly once (`Refund` transaction) and any partially-saved row is deleted
+  — the viewer never stays charged for a redeem that did not durably happen.
+- **`rewardredeemed` fan-out.** Only after the charge and both saves are
+  durable does the service publish `CurrencyRewardRedeemedEvent`, which
+  `WorkflowTriggerService` dispatches onto the same canonical
+  `rewardredeemed` workflow key native Twitch/Kick channel-point redeems use
+  (variables `{username}`, `{platform}`, `{reward}`, `{cost}`, `{args}` =
+  the viewer's input; no platform `userId` exists on this path). A chat
+  redeem can therefore fire the same overlay/workflow/device flows as a
+  native redeem.
+- **Approval-gated rewards** (`RequiresApproval`) publish nothing at redeem
+  time (the row stays `Pending`); `ApproveRedemptionAsync` publishes exactly
+  one event once the approval is saved. Rejection refunds and publishes
+  nothing; completion never re-publishes.
+
 ## Watchtime behavior
 
 - Accrual is per `(username, platform)` row; Discord **never** accrues
