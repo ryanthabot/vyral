@@ -403,6 +403,15 @@ public class ProfileService : IProfileService
         var json = await reader.ReadToEndAsync();
         var profile = JsonSerializer.Deserialize<Profile>(json) ?? throw new InvalidOperationException("Failed to deserialize profile");
 
+        // Never trust the ZIP's profile name as a filesystem path: apply the
+        // same rule CreateProfileAsync enforces before GetProfilePath /
+        // ExtractToDirectory, so separators, ".." segments or a rooted name
+        // in a crafted backup cannot extract outside the profiles root.
+        if (string.IsNullOrWhiteSpace(profile.Name)
+            || !System.Text.RegularExpressions.Regex.IsMatch(profile.Name, @"^[a-zA-Z0-9_-]+$"))
+            throw new InvalidOperationException(
+                $"Invalid profile ZIP - profile name '{profile.Name}' can only contain letters, numbers, underscores, and hyphens");
+
         // Check if profile already exists
         var profilePath = GetProfilePath(profile.Name);
         if (Directory.Exists(profilePath))
