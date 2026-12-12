@@ -82,7 +82,7 @@ All entities below live in `src/VyralBot.Data/Entities/` under the namespace `Vy
 
 **File:** `Platform.cs`
 
-Represents a connected streaming platform (Twitch, YouTube, Kick, TikTok, Discord).
+Represents a connected streaming platform (Twitch, YouTube, Kick, Discord). TikTok, Facebook and Rumble rows/flags also exist, but those three platforms are Coming Soon — no chat pipeline reads their flags today (see `TiktokChatEnabled` below and `docs/ui/chat-hub.md`).
 
 | Property | Type | Required | Default | Description |
 |----------|------|----------|---------|-------------|
@@ -107,10 +107,14 @@ Represents a connected streaming platform (Twitch, YouTube, Kick, TikTok, Discor
 | TwitchChatAutoStart | `bool` | — | `false` | Auto-start Twitch chat on launch |
 | YoutubeChatEnabled | `bool` | — | `false` | Enable YouTube chat receiving |
 | YoutubeChatAutoStart | `bool` | — | `false` | Auto-start YouTube chat on launch |
-| TiktokChatEnabled | `bool` | — | `false` | Enable TikTok chat receiving |
-| TiktokChatAutoStart | `bool` | — | `false` | Auto-start TikTok chat on launch |
+| TiktokChatEnabled | `bool` | — | `false` | TikTok chat flag — **Coming Soon**: stored for later, no TikTok chat pipeline exists to read it (`TiktokChatSettingsViewModel.ChatPipelineAvailable = false` gates the UI off) |
+| TiktokChatAutoStart | `bool` | — | `false` | TikTok chat auto-start flag — **Coming Soon**: inert; `PlatformStartupSettingsViewModel` has no TikTok arm and never persists/reads it |
 | DiscordChatEnabled | `bool` | — | `false` | Enable Discord chat receiving |
 | DiscordChatAutoStart | `bool` | — | `false` | Auto-start Discord chat on launch |
+| FacebookChatEnabled | `bool` | — | `false` | Facebook chat flag — **Coming Soon**: stored, no chat pipeline reads it |
+| FacebookChatAutoStart | `bool` | — | `false` | Auto-start Facebook chat on launch — **Coming Soon** (inert) |
+| RumbleChatEnabled | `bool` | — | `false` | Rumble chat flag — **Coming Soon**: stored, no chat pipeline reads it |
+| RumbleChatAutoStart | `bool` | — | `false` | Auto-start Rumble chat on launch — **Coming Soon** (inert) |
 | CreatedAt | `DateTime` | — | `DateTime.UtcNow` | Record creation timestamp |
 | UpdatedAt | `DateTime` | — | `DateTime.UtcNow` | Last update timestamp |
 

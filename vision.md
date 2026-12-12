@@ -42,7 +42,7 @@ work against this file.
 Live and usable now: Twitch, Kick, YouTube and Discord chat, events and
 moderation; currency/points with per-platform ledgers; quotes; song requests;
 giveaways and polls (including a poll overlay); text-to-speech; alerts,
-sounds and OBS browser-source widgets; a visual workflow editor (40 blocks)
+sounds and OBS browser-source widgets; a visual workflow editor (43 blocks)
 with starter templates and a sharecode marketplace; embedded OBS with
 obs-websocket remote control; FFmpeg multi-destination restreaming; a Bearer-
 protected Control API on the embedded server; and VyralDeck over the LAN

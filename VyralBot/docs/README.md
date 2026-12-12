@@ -30,9 +30,9 @@ src/
 Principal ViewModels in `VyralBot.UI/ViewModels/` (see the Documentation Index UI section for per-ViewModel docs; line counts verified December 2026):
 | ViewModel | Lines | Description |
 |-----------|-------|-------------|
-| `MainViewModel` | 2857 | Navigation, scoped VM management, profile orchestration |
+| `MainViewModel` | 2865 | Navigation, scoped VM management, profile orchestration |
 | `ChatViewModel` | 8299 | Multi-platform chat (17+ deps) |
-| `PlatformsViewModel` | 2130 | Platform connection management |
+| `PlatformsViewModel` | 2158 | Platform connection management |
 | `KickWebSetupViewModel` | 1013 | Kick OAuth setup wizard |
 | `TwitchWebSetupViewModel` | 750 | Twitch OAuth setup wizard |
 | `BaseOAuthSetupViewModel` | 647 | Abstract OAuth base with WebView2 |
@@ -65,6 +65,12 @@ Principal ViewModels in `VyralBot.UI/ViewModels/` (see the Documentation Index U
 | `YoutubeChatSettingsViewModel` | 299 | YouTube chat settings |
 | `TiktokChatSettingsViewModel` | 252 | TikTok chat settings |
 | `DashboardViewModel` | 532 | Dashboard status |
+| `ObsViewModel` | 358 | OBS page host (Full OBS / Bot Studio / Collections tabs) (`ui/obs-viewmodel.md`) |
+| `ObsStudioViewModel` | 675 | Embedded libobs studio (`ui/obs-studio-viewmodel.md`) |
+| `YouTubeDashboardViewModel` | 348 | YouTube dashboard (`ui/youtube-dashboard-viewmodel.md`) |
+| `DocumentationViewModel` | 386 | In-app documentation browser (`ui/documentation-viewmodel.md`) |
+| `ViewerProfileViewModel` | 807 | Admin viewer-profile window (`ui/viewer-profile-viewmodel.md`) |
+| `DiscordBotIntegrationsViewModel` | 885 | Per-bot external-bot integrations card (`ui/discord-bot-integrations-viewmodel.md`) |
 | `TwitchSettingsViewModel` | 27 | Twitch settings (minimal) |
 | `ViewModelBase` | 11 | Abstract base (ObservableObject) |
 
@@ -231,6 +237,12 @@ Where the major subsystems live and which doc covers them:
 | [ui/view-code-behind.md](ui/view-code-behind.md) | Code-behind patterns |
 | [ui/alert-settings-view.md](ui/alert-settings-view.md) | Visual Alerts settings page (overlay toggles + test buttons) |
 | [ui/chat-hub.md](ui/chat-hub.md) | Chat Hub (unified per-platform chat configuration) |
+| [ui/obs-viewmodel.md](ui/obs-viewmodel.md) | OBS page host (Full OBS / Bot Studio / Collections tabs) |
+| [ui/obs-studio-viewmodel.md](ui/obs-studio-viewmodel.md) | Embedded libobs studio (Bot Studio tab) |
+| [ui/youtube-dashboard-viewmodel.md](ui/youtube-dashboard-viewmodel.md) | YouTube dashboard |
+| [ui/documentation-viewmodel.md](ui/documentation-viewmodel.md) | In-app documentation browser |
+| [ui/viewer-profile-viewmodel.md](ui/viewer-profile-viewmodel.md) | Admin viewer-profile window |
+| [ui/discord-bot-integrations-viewmodel.md](ui/discord-bot-integrations-viewmodel.md) | Per-bot external-bot integrations card |
 
 ### Other
 | Doc | Description |
