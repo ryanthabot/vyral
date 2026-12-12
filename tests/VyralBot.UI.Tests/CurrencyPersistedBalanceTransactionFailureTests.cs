@@ -57,6 +57,12 @@ public class CurrencyPersistedBalanceTransactionFailureTests
         private readonly Dictionary<string, ViewerStreak> _streaks = new(StringComparer.OrdinalIgnoreCase);
         public int StreakSaveCalls { get; private set; }
 
+        /// <summary>When true, every SaveViewerStreakAsync throws.</summary>
+        public bool FailStreakSaves { get; set; }
+
+        /// <summary>1-based SaveViewerStreakAsync call number that should throw; 0 = never.</summary>
+        public int FailStreakSaveOnCall { get; set; }
+
         private static ViewerStreak CloneStreak(ViewerStreak s) => new()
         {
             Id = s.Id, Username = s.Username, Platform = s.Platform,
@@ -160,6 +166,12 @@ public class CurrencyPersistedBalanceTransactionFailureTests
                 case nameof(IDataService.SaveViewerStreakAsync):
                 {
                     StreakSaveCalls++;
+                    if (FailStreakSaves || FailStreakSaveOnCall == StreakSaveCalls)
+                    {
+                        return Task.FromException(new InvalidOperationException(
+                            "Simulated streak-save failure"));
+                    }
+
                     var s = (ViewerStreak)args![0]!;
                     _streaks[Key(s.Username, s.Platform)] = CloneStreak(s);
                     return Task.CompletedTask;

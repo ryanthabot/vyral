@@ -322,9 +322,11 @@ public class CurrencyRefundFaultTests
     }
 
     // ===== daily bonus (issue #92, same pattern in CurrencyService) =====
-    // ClaimDailyBonusAsync saved the streak (LastDailyClaimDate = today) BEFORE
-    // paying and ignored AddCurrencyUngatedAsync's bool: a payout failure left
-    // the viewer with no bonus and no retry today, while success was reported.
+    // ClaimDailyBonusAsync originally saved the streak (LastDailyClaimDate =
+    // today) BEFORE paying and ignored AddCurrencyUngatedAsync's bool: a
+    // payout failure left the viewer with no bonus and no retry today, while
+    // success was reported. Fixed ordering is claim-first (save throws =>
+    // nothing paid), payout bool checked, claim reverted on payout failure.
 
     private sealed class StubBoostService : ICurrencyBoostService
     {
@@ -363,7 +365,11 @@ public class CurrencyRefundFaultTests
 
         var failed = await service.ClaimDailyBonusAsync("dailyvictim", "Twitch");
         Assert.False(failed.Success);
-        Assert.Equal(0, data.StreakSaveCalls); // today's claim must NOT be consumed
+        // Claim-first ordering: the claim save landed, the payout failed, and
+        // the revert save restored the previous fields — today's claim is NOT
+        // consumed in the stored row.
+        Assert.Equal(2, data.StreakSaveCalls); // claim save + revert save
+        Assert.NotEqual(DateTime.UtcNow.Date, data.StreakOf("dailyvictim", "Twitch")?.LastDailyClaimDate?.Date);
         Assert.Equal(0, data.BalanceOf("dailyvictim", "Twitch"));
 
         data.FailBalanceSaves = false; // transient fault clears: same-day retry must work
@@ -372,5 +378,59 @@ public class CurrencyRefundFaultTests
         Assert.Equal(100, ok.Amount);
         Assert.Equal(100, data.BalanceOf("dailyvictim", "Twitch"));
         Assert.Equal(DateTime.UtcNow.Date, data.StreakOf("dailyvictim", "Twitch")!.LastDailyClaimDate!.Value.Date);
+    }
+
+    private static (CurrencyService Service, CurrencyPersistedBalanceTransactionFailureTests.FakeDataServiceHandler Data)
+        CreateDailyFixture()
+    {
+        var proxy = DispatchProxy.Create<IDataService, CurrencyPersistedBalanceTransactionFailureTests.FakeDataServiceHandler>();
+        var data = (CurrencyPersistedBalanceTransactionFailureTests.FakeDataServiceHandler)(object)proxy;
+        data.Settings = new CurrencySetting { DailyBonusEnabled = true, DailyBonusAmount = 100, StreakBonusEnabled = false, CurrencyName = "Points" };
+        data.Seed("dailyvictim", "Twitch", balance: 0);
+        var service = new CurrencyService(
+            NullLogger<CurrencyService>.Instance, proxy,
+            new StubBoostService(), new StubLoyaltyTierService());
+        return (service, data);
+    }
+
+    [Fact]
+    public async Task ClaimDailyBonus_WhenStreakSaveThrows_PaysNothingAndRetryPaysExactlyOnce()
+    {
+        var (service, data) = CreateDailyFixture();
+        data.FailStreakSaves = true; // the claim save itself fails
+
+        var failed = await service.ClaimDailyBonusAsync("dailyvictim", "Twitch");
+        Assert.False(failed.Success);
+        Assert.Equal(0, data.BalanceOf("dailyvictim", "Twitch")); // nothing paid
+        Assert.Null(data.StreakOf("dailyvictim", "Twitch"));      // claim never persisted
+
+        data.FailStreakSaves = false; // transient fault clears
+        var ok = await service.ClaimDailyBonusAsync("dailyvictim", "Twitch");
+        Assert.True(ok.Success);
+        Assert.Equal(100, data.BalanceOf("dailyvictim", "Twitch")); // exactly once
+
+        var again = await service.ClaimDailyBonusAsync("dailyvictim", "Twitch");
+        Assert.False(again.Success); // already claimed today
+        Assert.Equal(100, data.BalanceOf("dailyvictim", "Twitch")); // still exactly once — no mint
+    }
+
+    [Fact]
+    public async Task ClaimDailyBonus_WhenPayoutFailsAndRevertSaveThrows_ClaimConsumedNoMint()
+    {
+        var (service, data) = CreateDailyFixture();
+        data.FailBalanceSaves = true;  // payout fails
+        data.FailStreakSaveOnCall = 2; // claim save (#1) lands, revert save (#2) throws
+
+        var failed = await service.ClaimDailyBonusAsync("dailyvictim", "Twitch");
+        Assert.False(failed.Success);
+        Assert.Equal(0, data.BalanceOf("dailyvictim", "Twitch")); // no payout landed
+        // The revert failed, so the claim stays consumed — CRITICAL-logged in
+        // production; crucially there is no paid-but-unclaimed state to mint from.
+        Assert.Equal(DateTime.UtcNow.Date, data.StreakOf("dailyvictim", "Twitch")!.LastDailyClaimDate!.Value.Date);
+
+        data.FailBalanceSaves = false;
+        var retry = await service.ClaimDailyBonusAsync("dailyvictim", "Twitch");
+        Assert.False(retry.Success); // already claimed today
+        Assert.Equal(0, data.BalanceOf("dailyvictim", "Twitch")); // no mint on retry
     }
 }

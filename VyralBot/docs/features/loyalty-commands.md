@@ -61,7 +61,11 @@ publishes onto the event bus:
 - **Refund on save failure.** The cost is deducted first; if saving the
   redemption row or the reward counter then throws, the cost is refunded
   exactly once (`Refund` transaction) and any partially-saved row is deleted
-  — the viewer never stays charged for a redeem that did not durably happen.
+  — the viewer does not stay charged for a redeem that did not durably
+  happen, *unless the refund itself reports failure* (`AddCurrencyAsync`
+  returns `false`): that case is CRITICAL-logged for manual adjustment (the
+  viewer may stay charged) and is never *reported* as refunded. A refund is
+  only claimed when it actually landed.
 - **`rewardredeemed` fan-out.** Only after the charge and both saves are
   durable does the service publish `CurrencyRewardRedeemedEvent`, which
   `WorkflowTriggerService` dispatches onto the same canonical
@@ -85,9 +89,12 @@ publishes onto the event bus:
   redemption has already published its effects, so refunding it would reward
   the viewer twice. A per-redemption gate serializes the three moderator
   actions, guaranteeing exactly one outcome (and at most one refund/publish)
-  when two moderators race. `!daily` follows the same pattern: the payout
-  must land before the streak claim is consumed, otherwise the claim stays
-  retryable the same day.
+  when two moderators race. `!daily` follows the same claim-first pattern:
+  the streak claim is saved first (if that save throws, nothing is paid and
+  the attempt stays retryable), the payout bool is then checked, and a
+  failed payout reverts the claim fields so the attempt stays retryable the
+  same day. A failed revert leaves the claim consumed with no payout
+  (CRITICAL-logged) — never a second payment on retry.
 
 ## Watchtime behavior
 
