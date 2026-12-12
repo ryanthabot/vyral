@@ -507,7 +507,11 @@ public partial class WebServerSettingsViewModel : ViewModelBase
     [RelayCommand]
     private async Task OpenPublicUrlAsync()
     {
-        if (!string.IsNullOrEmpty(PublicUrl))
+        // Gated on the local server running, not on a tunnel URL existing
+        // (issue #166): the health check below targets the loopback URL
+        // directly, so it works with no tunnel up — and with the server
+        // stopped it must not fire a doomed navigation.
+        if (IsRunning)
         {
             try
             {

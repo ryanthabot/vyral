@@ -18,8 +18,18 @@ namespace VyralBot.Api.Middleware;
 ///   through untouched: local behaviour (OBS browser sources etc.) is
 ///   unchanged. A missing/empty Host also passes — HTTP/1.0 clients send no
 ///   authority, and a request can only arrive host-less by connecting to the
-///   loopback socket directly; the tunnel edge always supplies its
-///   authority, so a forwarded request is never host-less.
+///   loopback socket directly. Both passes are void when the request
+///   carries forwarding headers (see below).
+/// - Any forwarded request — one carrying `X-Forwarded-For` (which ngrok
+///   appends to every tunneled request) or a non-empty `X-Forwarded-Host`
+///   / `X-Forwarded-Proto` — is treated as tunneled regardless of its Host
+///   authority, so a tunnel client that manages to present
+///   `Host: localhost` through the edge (issue #166: the edge rewriting the
+///   authority was assumed, never verified) still cannot reach loopback-only
+///   surfaces. Forwarding headers therefore never *upgrade* a request to
+///   loopback; they can only demote one. A direct loopback client that
+///   sends such a header merely fails closed, which is safe — genuine
+///   local pages (OBS browser sources, the app's own probes) send none.
 /// - Any other Host (i.e. the request arrived via the tunnel's public
 ///   hostname) may only reach the two branches that carry their own auth:
 ///   <c>/webhooks/kick</c> (RSA signature check in
@@ -37,10 +47,7 @@ namespace VyralBot.Api.Middleware;
 /// (<c>/api/../chatfeed/data</c>, including %-encoded forms) and backslashes
 /// are refused even on the allowed branches, so an allowed prefix cannot be
 /// used to traverse into a loopback-only surface further down the pipeline
-/// (static-file serving resolves `..` on Windows). The gate reads only
-/// <see cref="HttpRequest.Host"/> — forwarding headers such as
-/// `X-Forwarded-Host` are not consulted, so a tunnel client cannot spoof a
-/// loopback host that way.
+/// (static-file serving resolves `..` on Windows).
 /// </summary>
 public class TunnelHostGateMiddleware
 {
@@ -56,8 +63,9 @@ public class TunnelHostGateMiddleware
     public async Task InvokeAsync(HttpContext context)
     {
         var host = context.Request.Host.Host;
+        var forwarded = IsForwardedRequest(context.Request);
 
-        if (IsLoopbackHost(host)
+        if ((!forwarded && IsLoopbackHost(host))
             || ((context.Request.Path.StartsWithSegments("/webhooks/kick")
                  || context.Request.Path.StartsWithSegments("/api"))
                 && IsSafeTunnelPath(context.Request.Path)))
@@ -66,8 +74,8 @@ public class TunnelHostGateMiddleware
             return;
         }
 
-        _logger.LogWarning("Rejected tunnel-host request to {Path}: non-loopback Host {Host} may only reach /webhooks/kick and /api",
-            context.Request.Path.Value, host);
+        _logger.LogWarning("Rejected tunnel-host request to {Path}: non-loopback Host {Host} (forwarded: {Forwarded}) may only reach /webhooks/kick and /api",
+            context.Request.Path.Value, host, forwarded);
 
         context.Response.StatusCode = StatusCodes.Status403Forbidden;
         context.Response.ContentType = "application/json";
@@ -75,6 +83,30 @@ public class TunnelHostGateMiddleware
         await context.Response.WriteAsync(
             System.Text.Json.JsonSerializer.Serialize(new { error = "forbidden_host" }),
             context.RequestAborted);
+    }
+
+    /// <summary>
+    /// A request is forwarded when it carries any forwarding header with a
+    /// non-empty value: `X-Forwarded-For` (ngrok appends the client address
+    /// to every tunneled request), `X-Forwarded-Host` or
+    /// `X-Forwarded-Proto`. Presence alone demotes the request to tunneled
+    /// (fail-closed): direct loopback clients never send these headers, so
+    /// genuinely local traffic is unaffected, while a client that spoofs a
+    /// loopback Host through the tunnel still shows its forwarding headers.
+    /// Header names are matched case-insensitively by
+    /// <see cref="IHeaderDictionary"/>.
+    /// </summary>
+    private static bool IsForwardedRequest(HttpRequest request)
+    {
+        return HasForwardingHeader(request, "X-Forwarded-For")
+            || HasForwardingHeader(request, "X-Forwarded-Host")
+            || HasForwardingHeader(request, "X-Forwarded-Proto");
+    }
+
+    private static bool HasForwardingHeader(HttpRequest request, string name)
+    {
+        return request.Headers.TryGetValue(name, out var values)
+            && values.Any(value => !string.IsNullOrWhiteSpace(value));
     }
 
     /// <summary>
@@ -88,7 +120,7 @@ public class TunnelHostGateMiddleware
     {
         if (string.IsNullOrWhiteSpace(host))
         {
-            return true; // no authority: direct-to-socket HTTP/1.0 client, never a tunnel forward
+            return true; // no authority: direct-to-socket HTTP/1.0 client (forwarding headers are checked by the caller)
         }
 
         var normalized = host.Trim().TrimEnd('.');

@@ -71,13 +71,20 @@ from the loopback-only surfaces above (`/chatfeed/data`,
 `/leaderboard/data`, `/songs/*`, `/audio-ws`, `/sounds/*`, static pages).
 `TunnelHostGateMiddleware` is the first middleware in the embedded pipeline
 (also in the standalone `Program.cs` host) and decides on the request's
-`Host` authority alone (forwarding headers are ignored, so
-`X-Forwarded-Host: localhost` spoofing gains nothing):
+`Host` authority plus its forwarding headers (issue #166: ngrok appends
+`X-Forwarded-For` to every tunneled request, so any request carrying
+`X-Forwarded-For`/`X-Forwarded-Host`/`X-Forwarded-Proto` with a non-empty
+value is treated as tunneled **regardless of Host** — forwarding headers
+can only demote a request, never upgrade it to loopback, so an
+`X-Forwarded-Host: localhost` claim gains nothing and a spoofed
+`Host: localhost` arriving through the tunnel is still gated; a direct
+loopback client sending such a header merely fails closed):
 
-- **Loopback Host** (`localhost` any casing/port/trailing dot, 127.0.0.0/8,
-  `::1`, or no authority at all from an HTTP/1.0 client) — untouched; local
-  OBS behaviour is unchanged.
-- **Any other Host** (the tunnel's public hostname) — only
+- **Loopback Host, not forwarded** (`localhost` any casing/port/trailing
+  dot, 127.0.0.0/8, `::1`, or no authority at all from an HTTP/1.0 client)
+  — untouched; local OBS behaviour is unchanged.
+- **Any forwarded request, or any other Host** (the tunnel's public
+  hostname) — only
   `/webhooks/kick` (segment match, then the RSA signature check) and `/api`
   (segment match, then the Bearer check) pass; **everything else is 403**
   `{"error":"forbidden_host"}` before static files, routing or `/audio-ws`
@@ -86,9 +93,11 @@ from the loopback-only surfaces above (`/chatfeed/data`,
   cannot traverse into a loopback-only surface.
 
 Consequence for the app's own probes: `GET /webhooks/health` is loopback-only
-now — the settings page's TEST HEALTH button opens the loopback URL, and the
-ngrok setup wizard verifies the tunnel by POSTing an unsigned `{}` to
-`/webhooks/kick` and expecting the signature middleware's 401.
+now — the settings page's TEST HEALTH button opens the loopback URL whenever
+the local server is running, tunnel up or not (it is not gated on a tunnel
+URL existing; issue #166), and the ngrok setup wizard verifies the tunnel by
+POSTing an unsigned `{}` to `/webhooks/kick` and expecting the signature
+middleware's 401.
 
 ## Webhook pipeline (order matters)
 
