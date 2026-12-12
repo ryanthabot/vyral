@@ -26,7 +26,10 @@ namespace VyralBot.Core.Services.Security;
 /// separators ("%3D", "%3A", "%3B", "%2C", either hex case), and quoted
 /// values ("token:\"…\"", "\"token\":\"…\""). A bare sensitive word with no
 /// separator ("Token Expired") is NOT dropped — only the auth schemes are,
-/// together with the value that follows them ("Bearer …", "Basic …").
+/// together with the value that follows them ("Bearer …", "Basic …"), and
+/// the skip continues through a scheme that is itself the spaced value of
+/// an empty assignment ("Authorization: Bearer …", "token: Bearer …",
+/// issue #205), so the scheme's own spaced value is dropped too.
 ///
 /// Shared by <c>HttpRequestNode</c> (workflow error branch) and
 /// <c>DiscordService.ValidateTokenAsync</c> (rejection log warning) so every
@@ -146,7 +149,11 @@ public static class ReasonPhraseScrubber
                 // A standalone separator between the credential name/scheme
                 // and its spaced value ("Bearer : <value>") belongs to the
                 // same assignment: consume it and keep skipping the value.
-                if (IsStandaloneSeparator(rawToken))
+                // Likewise an auth scheme consumed as an empty assignment's
+                // value ("Authorization: Bearer <value>", "token: Bearer
+                // <value>", issue #205) still expects its own spaced value,
+                // so keep skipping through it to the real credential.
+                if (IsStandaloneSeparator(rawToken) || IsBareAuthSchemeToken(rawToken))
                     skipNext = true;
                 continue;
             }
@@ -168,7 +175,10 @@ public static class ReasonPhraseScrubber
                 if (TryStripLeadingSeparator(next, out var gluedValue))
                 {
                     i++; // consume the separator+value token
-                    skipNext = TrimWrappers(gluedValue).Length == 0;
+                    // Empty remainder, or a bare auth scheme ("token :Bearer
+                    // <value>"), means the credential is the following token.
+                    skipNext = TrimWrappers(gluedValue).Length == 0 ||
+                               IsBareAuthSchemeToken(gluedValue);
                     continue;
                 }
             }
@@ -232,7 +242,7 @@ public static class ReasonPhraseScrubber
                     if (s == lastNonEmpty)
                     {
                         var valueCore = TrimWrappers(value);
-                        if (valueCore.Length == 0 || IsAuthScheme(valueCore))
+                        if (valueCore.Length == 0 || IsBareAuthSchemeToken(value))
                             skipValueToken = true; // value is the next token
                     }
                 }
@@ -370,6 +380,43 @@ public static class ReasonPhraseScrubber
         => string.Equals(core, "Bearer", StringComparison.OrdinalIgnoreCase) ||
            string.Equals(core, "Basic", StringComparison.OrdinalIgnoreCase) ||
            string.Equals(core, "OAuth", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// True when the token is just an auth scheme, optionally wrapped in
+    /// punctuation or carrying trailing assignment separators ("Bearer:",
+    /// "Bearer%3A") but no glued value — so the credential is the following
+    /// spaced token ("Bearer &lt;value&gt;"). A scheme with a glued value
+    /// ("Bearer:&lt;value&gt;") is false: that token already holds the
+    /// credential and nothing after it belongs to the assignment.
+    /// </summary>
+    private static bool IsBareAuthSchemeToken(string token)
+    {
+        var core = TrimWrappers(token);
+        while (core.Length > 0)
+        {
+            if (core.Length >= 3 && IsEncodedSeparator(core.AsSpan(core.Length - 3)))
+            {
+                core = TrimWrappers(core[..^3]);
+                continue;
+            }
+
+            if (core[^1] is '=' or ':' or ';' or ',')
+            {
+                core = TrimWrappers(core[..^1]);
+                continue;
+            }
+
+            break;
+        }
+
+        return IsAuthScheme(core);
+    }
+
+    private static bool IsEncodedSeparator(ReadOnlySpan<char> text)
+        => text.Equals("%3D", StringComparison.OrdinalIgnoreCase) ||
+           text.Equals("%3A", StringComparison.OrdinalIgnoreCase) ||
+           text.Equals("%3B", StringComparison.OrdinalIgnoreCase) ||
+           text.Equals("%2C", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// True for a single-segment token that is just a sensitive name with no

@@ -662,6 +662,8 @@ public class HttpRequestNodeSecurityTests
     [InlineData("Oops Bearer:SECRET_REASON_189")]
     [InlineData("Oops Bearer=SECRET_REASON_189")]
     [InlineData("Oops Authorization:Bearer SECRET_REASON_189")]
+    [InlineData("Oops Authorization: Bearer SECRET_REASON_189")]
+    [InlineData("Oops token: Bearer SECRET_REASON_189")]
     [InlineData("Oops Basic SECRET_REASON_189")]
     [InlineData("Oops Basic:SECRET_REASON_189")]
     public async Task Non2xxReasonPhrase_ExoticCredentialSeparator_IsScrubbed(string reason)
