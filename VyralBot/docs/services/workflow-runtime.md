@@ -178,7 +178,14 @@ the public internet:
   stripped (a `?token=...` in a substituted URL must never reach the error
   branch, logs or chat) — and transport/resolver exception text embedded in
   a message is scrubbed the same way, since it can contain the full URL.
-  The invalid-URL message echoes only the redacted form as well. CRLF or
+  The invalid-URL message echoes only the redacted form as well. The
+  server-supplied reason phrase echoed alongside a non-2xx status is
+  scrubbed the same way (issue #161): control chars stripped, embedded
+  URLs lose user-info/query/fragment, a bare `?token=…`/`#…`/sensitive
+  `token=…`/`Bearer …` assignment is dropped, whitespace collapsed, and
+  the phrase capped at `MaxReasonPhraseLength` = 128 chars — the numeric
+  status code is always surfaced, and benign phrases (e.g. `Not Found`)
+  pass through unchanged. CRLF or
   whitespace substituted into the *host* makes the URL invalid (blocked);
   in the *path* it is percent-encoded by `Uri`, never sent raw.
 

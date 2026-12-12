@@ -38,8 +38,13 @@ namespace VyralBot.Workflows.Nodes;
 ///
 /// Outcomes: a 2xx succeeds. A non-2xx status fails the node (error branch)
 /// after still storing {http_status} and the (capped) body, so an error-port
-/// handler can inspect them. The response body is read with a hard cap of
-/// <see cref="MaxResponseBytes"/> bytes — an oversized response is truncated
+/// handler can inspect them. The status code is always surfaced in the error;
+/// the server-supplied reason phrase is scrubbed first (control chars
+/// stripped, embedded URLs' user-info/query/fragment and bare
+/// query/fragment/credential assignments removed, capped at
+/// <see cref="MaxReasonPhraseLength"/> chars — issue #161). The response
+/// body is read with a hard cap of <see cref="MaxResponseBytes"/> bytes — an
+/// oversized response is truncated
 /// at the cap, stored, and the node fails rather than proceeding on a body
 /// that is known to be incomplete. Transport errors, DNS failures, timeouts
 /// and blocked targets also fail the node (never throw, except run-level
@@ -65,6 +70,13 @@ public class HttpRequestNode : INode
 
     /// <summary>Maximum number of redirect hops followed for one request.</summary>
     public const int MaxRedirects = 5;
+
+    /// <summary>
+    /// Hard cap on the server-supplied reason phrase echoed into a non-2xx
+    /// error message (after scrubbing — see ScrubReasonPhrase). Standard
+    /// reason phrases are far shorter than this.
+    /// </summary>
+    public const int MaxReasonPhraseLength = 128;
 
     private static readonly HttpClient SharedHttpClient = CreateSharedClient();
 
@@ -302,11 +314,15 @@ public class HttpRequestNode : INode
 
                     if (status < 200 || status > 299)
                     {
-                        var reason = string.IsNullOrWhiteSpace(response.ReasonPhrase)
-                            ? string.Empty
-                            : $" {response.ReasonPhrase.Trim()}";
+                        // The reason phrase is server-supplied free text: scrub it
+                        // like a URL (issue #161) so a hostile/buggy server cannot
+                        // smuggle ?token=.../credentials, control chars or an
+                        // unbounded string into the error branch, logs or chat.
+                        // The numeric status is always surfaced regardless.
+                        var reason = ScrubReasonPhrase(response.ReasonPhrase);
                         return NodeResult.Fail(
-                            $"HTTP request to '{SafeUrl(currentUri)}' failed with status {statusCode}{reason}.");
+                            $"HTTP request to '{SafeUrl(currentUri)}' failed with status {statusCode}" +
+                            $"{(reason.Length == 0 ? string.Empty : $" {reason}")}.");
                     }
 
                     return NodeResult.Success(statusCode);
@@ -747,6 +763,108 @@ public class HttpRequestNode : INode
         int authorityEnd = slash >= 0 ? slash : text.Length;
         int at = text.LastIndexOf('@', authorityEnd - 1);
         return at >= start ? text[..start] + text[(at + 1)..] : text;
+    }
+
+    /// <summary>
+    /// Scrubs a server-supplied reason phrase before it is echoed into a
+    /// node error (issue #161): control chars become spaces, any embedded
+    /// "scheme://…" URL loses user-info/query/fragment (the same scrubbing
+    /// as <see cref="ScrubUrlTokens"/>), a bare query/fragment ("?token=…",
+    /// "#…") truncates the rest, bare sensitive assignments ("token=…",
+    /// "Bearer …") and bare user-info ("user:pass@host") are dropped,
+    /// whitespace is collapsed, and the result is trimmed and capped at
+    /// <see cref="MaxReasonPhraseLength"/> chars. Benign phrases pass
+    /// through untouched; empty/whitespace-only input yields empty.
+    /// </summary>
+    private static string ScrubReasonPhrase(string? reasonPhrase)
+    {
+        if (string.IsNullOrWhiteSpace(reasonPhrase))
+            return string.Empty;
+
+        var cleaned = new StringBuilder(reasonPhrase.Length);
+        foreach (var c in reasonPhrase)
+            cleaned.Append(char.IsControl(c) ? ' ' : c);
+
+        var text = ScrubUrlTokens(cleaned.ToString());
+
+        int cut = text.IndexOfAny(new[] { '?', '#' });
+        int encodedCut = IndexOfEncodedDelimiter(text);
+        if (encodedCut >= 0 && (cut < 0 || encodedCut < cut))
+            cut = encodedCut;
+        if (cut >= 0)
+            text = text[..cut];
+
+        text = ScrubBareCredentials(text).Trim();
+        if (text.Length > MaxReasonPhraseLength)
+            text = text[..MaxReasonPhraseLength].TrimEnd();
+        return text;
+    }
+
+    private static string ScrubBareCredentials(string text)
+    {
+        var builder = new StringBuilder(text.Length);
+        var skipNext = false;
+        foreach (var rawToken in text.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (skipNext)
+            {
+                skipNext = false;
+                continue;
+            }
+
+            var comparable = rawToken.Trim('"', '\'', '(', ')', '<', '>', ',', ';', ':');
+            if (string.Equals(comparable, "Bearer", StringComparison.OrdinalIgnoreCase))
+            {
+                skipNext = true; // drop the credential value that follows
+                continue;
+            }
+
+            if (IsSensitiveAssignment(rawToken))
+                continue;
+
+            if (builder.Length > 0)
+                builder.Append(' ');
+            builder.Append(StripBareUserInfo(rawToken));
+        }
+        return builder.ToString();
+    }
+
+    private static bool IsSensitiveAssignment(string token)
+    {
+        int eq = token.IndexOf('=');
+        if (eq <= 0)
+            return false;
+
+        var key = token[..eq];
+        int start = 0;
+        while (start < key.Length &&
+               !(char.IsLetterOrDigit(key[start]) || key[start] is '_' or '-' or '.'))
+            start++;
+        if (start >= key.Length)
+            return false;
+
+        var normalized = key[start..].ToLowerInvariant()
+            .Replace("_", string.Empty).Replace("-", string.Empty).Replace(".", string.Empty);
+        return normalized.Contains("token") ||
+               normalized.Contains("password") ||
+               normalized.Contains("passwd") ||
+               normalized.Contains("secret") ||
+               normalized.Contains("apikey") ||
+               normalized is "auth" or "authorization" or "cookie" or "session"
+                   or "credentials" or "credential" or "key" or "pass";
+    }
+
+    /// <summary>Strips bare "user:pass@" user-info from a token with no scheme.</summary>
+    private static string StripBareUserInfo(string token)
+    {
+        if (token.Contains("://", StringComparison.Ordinal))
+            return token; // scheme URLs are already scrubbed by ScrubUrlTokens
+
+        int at = token.IndexOf('@');
+        if (at < 0)
+            return token;
+        int colon = token.IndexOf(':');
+        return colon >= 0 && colon < at ? token[(at + 1)..] : token;
     }
 
     private static string FlattenMessage(Exception ex)
