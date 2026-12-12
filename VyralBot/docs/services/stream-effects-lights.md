@@ -193,11 +193,15 @@ itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
   mod channel is configured, and only the configured mod channel itself
   (same `Mod.ChannelId` → `ModChannelId` resolution) carries `!mod`
   commands — any other channel is silently dropped. (The App wiring
-  pre-filters to the mod channel or an `AcceptsCommandsAsync` channel and
-  threads its single per-message mod-channel resolution onto the forwarded
-  message (issue #117); the engine re-checks the exact mod channel against
-  that threaded value without resolving again, so `!mod` stream verbs
-  effectively run in the mod channel only.)
+  pre-filters via `ModChannelFilter.DecideAsync` to the mod channel or an
+  `AcceptsCommandsAsync` channel and threads its single per-message
+  mod-channel resolution onto the forwarded message (issue #117); the
+  engine re-checks the exact mod channel against that threaded value
+  without resolving again, so `!mod` stream verbs effectively run in the
+  mod channel only. During a resolution/`AcceptsCommandsAsync` outage the
+  filter fails closed (issue #144): ordinary chatter is dropped at the
+  filter and `!mod`/streamfx attempts are forwarded fault-flagged so the
+  engine answers with the generic failure reply and executes nothing.)
 
 ## Not implemented (honest gaps)
 - **No per-viewer cost / per-viewer cooldown (by design)**: light effects

@@ -138,10 +138,15 @@ in the ModActions log.
   the provider itself for direct callers that supply none. There is no
   cache, so a config/bot change is picked up by the next message. A
   resolution fault (filter or provider) never escapes unhandled: the
-  message is forwarded/engine-handled down a fault path that logs it and
-  answers an actual `!mod` attempt with the generic
+  App filter (`ModChannelFilter.DecideAsync`, issue #144) fails closed
+  during an outage — ordinary chatter is dropped at the filter, and only
+  `!mod`/streamfx attempts are forwarded fault-flagged down the engine
+  fault reply path, which logs it and answers the attempt with the generic
   "Something went wrong" reply in the origin channel (ordinary chatter
-  gets no reply).
+  gets no reply). The same wrap covers
+  `IConnectedChannelService.AcceptsCommandsAsync`: a throwing service
+  fails closed for command attempts and passes ordinary messages through
+  instead of faulting the subscriber.
 - `ModTiers` — cumulative ladder TrialMod ⊂ Mod ⊂ SeniorMod ⊂ Admin.
 - `ModRoleService` — persisted `ModRoleAssignment` upsert + best-effort
   Discord role grant.
