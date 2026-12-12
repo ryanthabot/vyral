@@ -35,6 +35,7 @@ KickLib-based chat service implementing `IKickService`. Manages WebSocket chat c
   - `TimeoutUserAsync/BanUserAsync/DeleteMessageAsync` (Wave 9) — best-effort moderation via `KickApi.Moderation` / `KickApi.Chat` (never throw, return false + log on failure); shared `EnsureFreshAccessTokenAsync` refreshes expiring tokens first, reasons truncate to 100 chars
   - `Dispose()` — unsubscribes events, disconnects
 - **Chat-store writes (since #54):** `SafeStoreAsync` is a non-blocking TryWrite enqueue onto a bounded (1024) DropOldest channel drained serially, in arrival order, by one background consumer task (`StoreWritesLoopAsync`, started only when an `IChatMessageStore` is present); store faults are caught and logged by the consumer. `Dispose()` completes the queue and cancels the consumer without waiting for it.
+- **Follower-count writes (since #64):** `OnFollowersUpdated` is a non-blocking TryWrite enqueue onto a capacity-1 DropOldest channel drained serially by one background consumer (`FollowerCountWritesLoopAsync`); the count is a gauge, so a still-pending older count is coalesced away when a newer one arrives and the persisted `kick-followercount` always converges to the latest value (never a per-event `Task.Run` racing the row). Write faults are caught and logged by the consumer; `Dispose()` completes the queue and cancels the consumer without waiting for it.
 
 ### Event Handler Mappings
 | KickLib Event | Handler | EventBus Event Published |
