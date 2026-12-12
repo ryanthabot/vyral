@@ -74,6 +74,7 @@ public static class BlockSections
     public const string Loops = "Loops";
     public const string Utility = "Utility";
     public const string Streaming = "Streaming";
+    public const string Lights = "Lights";
 }
 
 /// <summary>
@@ -207,6 +208,18 @@ public static class BlockCatalog
             new ParamField("SoundName", "Sound", ParamKind.Text,
                 "File name as listed on the Audio & Sounds page, e.g. subscribe.wav — supports {variables}"),
             new ParamField("Volume", "Volume", ParamKind.Number, "0-100", null, "100")),
+        new("lights_flash", BlockGroup.Action, "💡", "Lights: Flash",
+            "Flash the configured smart lights (Settings → Stream FX: Hue bridge or generic webhook) in a color — the physical effect behind a redemption/event flow. Fails to the error branch when lights aren't configured, the bridge is offline, or another effect is already running.",
+            ActionColor, false, BlockSections.Lights,
+            new ParamField("Color", "Color", ParamKind.Color,
+                "Hex color, e.g. #FF00AA — supports {variables}; empty uses the provider default", null, "#FF00AA"),
+            new ParamField("Times", "Flashes", ParamKind.Number, "1–20, supports {variables}", null, "5"),
+            new ParamField("IntervalMs", "Interval (ms)", ParamKind.Number, "50–5000, supports {variables}", null, "250")),
+        new("lights_power", BlockGroup.Action, "🔌", "Lights: Power",
+            "Turn the configured smart lights (Settings → Stream FX: Hue bridge or generic webhook) on or off. Fails to the error branch when lights aren't configured or the bridge is offline.",
+            ActionColor, false, BlockSections.Lights,
+            new ParamField("Action", "Action", ParamKind.Select, null,
+                new[] { "On", "Off" }, "On")),
         new("obs_scene", BlockGroup.Action, "🎬", "Switch OBS Scene",
             "Switch the OBS program scene (OBS remote control — same seam as the VyralDeck OBS buttons). Failures (OBS offline, unknown scene) take the error branch.",
             ActionColor, false, BlockSections.Streaming,

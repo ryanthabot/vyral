@@ -154,6 +154,15 @@ Every placeable block, from the catalog in [BlockCatalog.cs](../../src/VyralBot.
 
 These four need the OBS side actually reachable: OBS running with **Tools → WebSocket Server Settings** enabled (and, for `obs_replay`, the replay buffer active) — see [Known Issues](../reference/known-issues.md) KI-60.
 
+**Actions — Lights**
+
+| Block (`type`) | What it does | Key settings |
+|---|---|---|
+| 💡 `lights_flash` — Lights: Flash | Flashes your configured smart lights (Settings → Stream FX: Philips Hue bridge or a generic webhook — the same provider setup as `!flashlights` and the deck's Lights: Flash button) in a color. This is the physical effect behind a redemption flow: Event trigger `rewardredeemed` → this block. Failures (lights not configured, bridge offline, another effect already running) take the **Error** port. | `Color` (hex color, default `#FF00AA`, supports `{variables}`; empty uses the provider default), `Times` (default 5, clamped 1–20), `IntervalMs` (default 250, clamped 50–5000) |
+| 🔌 `lights_power` — Lights: Power | Turns the configured lights on or off. Failures (not configured, bridge offline) take the **Error** port. | `Action` = On/Off (default On, supports `{variables}`) |
+
+Only Hue and the generic webhook exist today, and only flash + power — no scenes, groups or brightness. Nothing fires unless a provider is configured in Settings → Stream FX (the deck/VyralDeck buttons and chat commands share the same setup and the same one-flash-at-a-time debounce).
+
 **Actions — Moderation**
 
 | Block (`type`) | What it does | Key settings |

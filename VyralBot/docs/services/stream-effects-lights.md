@@ -2,8 +2,9 @@
 
 ## Overview
 Smart-lights subsystem ("Stream FX"): flashes and on/off control of configured
-lights, triggered from Discord mod commands, VyralDeck buttons and the Settings
-page test button. Two providers behind one facade — Philips Hue (local bridge
+lights, triggered from Discord mod commands, VyralDeck buttons, workflow
+blocks (`lights_flash` / `lights_power`, e.g. a `rewardredeemed` event flow)
+and the Settings page test button. Two providers behind one facade — Philips Hue (local bridge
 v1 HTTP API, no SDK) and a generic webhook (Home Assistant / SmartThings /
 LIFX cloud style).
 
@@ -15,6 +16,9 @@ LIFX cloud style).
 - `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`
 - `src/VyralBot.UI/Services/StreamEffectSubscriber.cs` — EventBus subscriber: `StreamEffectEvent` → `ILightsClient` / `IStreamDeckService`; started once at app startup, never throws
 - `src/VyralBot.Core/Services/StreamEffects/` — `StreamEffectEvent`, `StreamEffectPayloads`, `StreamEffectCommandRouter` (`!flashlights` requires Mod, `!lightson`/`!lightsoff` require SeniorMod, `!streamdeck` requires Admin — see Discord gating below; audited to ModActions)
+- `src/VyralBot.Core/Services/StreamEffects/ILightsService.cs` — Core-side lights seam (`FlashAsync` / `SetPowerAsync` → `LightsResult`) resolved by the workflow lights nodes; mirrors the `ISoundService` pattern so VyralBot.Workflows needs no Integrations reference
+- `src/VyralBot.Integrations/Lights/LightsServiceAdapter.cs` — adapts the `ILightsClient` singleton onto `ILightsService` (❌/⚠️ messages → failed result, throws → failed result, run cancellation propagates); registered in `App.xaml.cs` against the same LightsManager instance as deck/chat
+- `src/VyralBot.Workflows/Nodes/BuiltIn/LightsNodes.cs` — `lights_flash` (Color/Times 1–20/IntervalMs 50–5000, variable-substituted, defaults #FF00AA/5/250) and `lights_power` (Action On/Off) nodes; unconfigured/offline/debounced fails the node so the error branch routes
 
 ## How it works
 1. **Config** (per-profile config KV, category `StreamEffects`):
@@ -52,6 +56,9 @@ LIFX cloud style).
      **Discord gating** below) → `StreamEffectEvent` on the EventBus →
      `StreamEffectSubscriber`
    - Settings → Stream FX → Test Flash
+   - Workflow blocks `lights_flash` / `lights_power` (any trigger flow,
+     including `rewardredeemed` event flows) → Core `ILightsService` →
+     `LightsServiceAdapter` → the same `ILightsClient` singleton
 4. **Error handling**: provider offline → friendly `⚠️/❌` result string (never
    an exception); HTTP timeout is 5s so a dead bridge fails fast; a failed or
    cancelled flash still attempts to restore the pre-flash light state.
@@ -107,11 +114,11 @@ itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
   effectively run in the mod channel only.)
 
 ## Not implemented (honest gaps)
-- **No stream-event hooks**: follow/sub/raid events do NOT trigger light FX.
-  There is no event→light mapping config and no pipeline from the alert/event
-  system into `ILightsClient`. The only triggers are the three above.
-- **No workflow node**: the visual workflow engine has no lights action; a
-  workflow can only reach lights indirectly.
+- **No stream-event hooks**: follow/sub/raid events do NOT trigger light FX
+  directly. There is no event→light mapping config and no pipeline from the
+  alert/event system into `ILightsClient`; stream events reach lights only
+  when the streamer wires a workflow block into an event-triggered flow
+  (e.g. `rewardredeemed` → `lights_flash`).
 - **No scenes/groups**: individual light ids only (CSV), no Hue groups/scenes,
   no brightness/saturation control.
 - **Discovery is cloud-only** (`discovery.meethue.com`); no local SSDP fallback.
@@ -137,3 +144,7 @@ itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
 `tests/VyralBot.UI.Tests/LightsClientTests.cs` — Hue parse/flash/restore
 request shapes, color conversion, unconfigured + invalid-color messages,
 webhook payload + Bearer header, manager "None" routing.
+`tests/VyralBot.UI.Tests/WorkflowLightsNodesTests.cs` — `lights_flash` /
+`lights_power` catalog/registry, substitution, defaults/clamping, power
+parsing, missing-service and failure routing, and the
+`LightsServiceAdapter` message-prefix mapping.
