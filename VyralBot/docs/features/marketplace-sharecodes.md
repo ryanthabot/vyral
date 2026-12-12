@@ -15,7 +15,12 @@ write token, so the app never stores repository credentials.
 - **Import semantics:** an import loads the flow into the editor as a fresh
   working copy — nothing is persisted until the user presses SAVE. "Uninstall"
   is therefore just deleting the resulting workflow on the Commands page;
-  there is no separate installed-state tracking.
+  there is no separate installed-state tracking. Imports always arrive
+  **disabled**: the document's `enabled` flag is stripped on import (in the
+  `ParseDocument` sanitizer and again in `TryImportSnapshot`), so the
+  streamer must review the flow and enable it deliberately before saving.
+  Opening the streamer's own saved workflow, draft restore and undo are
+  unaffected and keep their stored `Enabled` value.
 
 ## Key files
 
@@ -43,6 +48,9 @@ counters (`UsageCount`/`LastUsedAt`) and workflow ids are re-created on import.
 All import surfaces (offline code, online sharecode, file) funnel through
 `FlowSnapshotService.ParseDocument`, which now sanitizes every document:
 
+- **Always disabled:** the document's `enabled` flag is forced to `false` —
+  an imported flow is an inert draft until the streamer reviews and enables
+  it deliberately.
 - **Node-type whitelist:** only palette blocks (`BlockCatalog`) plus the
   legacy/canvas types `switch`, `loop_after`, `loop_body`, `comparison_case`,
   `comparison_else`, `menu_start`, `button_start` survive; unknown types are
@@ -64,8 +72,11 @@ All import surfaces (offline code, online sharecode, file) funnel through
 
 `BuildDocument` now round-trips every snapshot field: top-level `description`
 and `enabled`, trigger `platforms` (wave 2) and `minimumTier`, positions,
-full node configs and all routing. Covered by
-`FlowSnapshotRoundTripFidelityTests` and `FlowSnapshotServiceTests`.
+full node configs and all routing. `enabled` is exported faithfully but
+stripped on import (see Import safety) — the flag describes the author's
+copy, not execution authority for the importer. Covered by
+`FlowSnapshotRoundTripFidelityTests`, `FlowSnapshotServiceTests` and
+`ImportedWorkflowEnabledTests`.
 
 ## Store robustness
 
