@@ -27,9 +27,12 @@ internal static class ConditionNodeHelper
 /// <summary>
 /// Condition node: branches on Discord role membership. Config: "Role" (role name
 /// or id), optional "Username" (defaults to the triggering user). Checks the
-/// comma-separated "userRoles" variable seeded by the chat pipeline; when that
-/// variable is not set (e.g. interaction triggers), falls back to asking the
-/// <see cref="IDiscordWorkflowBridge"/> directly. Outputs "true"/"false".
+/// comma-separated "userRoles" variable seeded by the chat pipeline. The
+/// pipeline records seeding explicitly in "userRolesSeeded": a SEEDED list
+/// (including seeded-empty) is authoritative, while an UNSEEDED context falls
+/// back to asking the <see cref="IDiscordWorkflowBridge"/> directly — contexts
+/// built without the flag (legacy) keep the previous rule that a present
+/// "userRoles" variable is authoritative. Outputs "true"/"false".
 /// </summary>
 public class IfUserHasRoleNode : INode
 {
@@ -44,8 +47,14 @@ public class IfUserHasRoleNode : INode
             return NodeResult.Fail("No role configured");
 
         // Preferred path: the pipeline-seeded role list for the triggering user.
+        // Skipped when the pipeline explicitly marked the context UNSEEDED
+        // ("userRolesSeeded"="false") — BuildContext always sets the variable
+        // ("" when unseeded), so presence alone no longer proves seeding, and
+        // consulting the bridge is the only way an unseeded run can still
+        // resolve membership instead of always answering false.
         var rolesRaw = ctx.GetVariable("userRoles");
-        if (rolesRaw is not null)
+        var rolesSeeded = !string.Equals(ctx.GetVariable("userRolesSeeded"), "false", StringComparison.OrdinalIgnoreCase);
+        if (rolesRaw is not null && rolesSeeded)
         {
             foreach (var name in rolesRaw.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
             {

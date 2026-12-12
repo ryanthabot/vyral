@@ -34,8 +34,24 @@ public sealed record DiscordSlashInvocation
     /// <summary>Discord username of the invoking user ("Unknown" when unavailable).</summary>
     public string Username { get; set; } = string.Empty;
 
+    /// <summary>Discord snowflake id of the invoking user; empty when unavailable. Seeds the workflow {userId} variable.</summary>
+    public string UserId { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Guild role names held by the invoking user at invocation time (plus the
+    /// synthesized "moderator"/"broadcaster" badge names — see
+    /// DiscordService). NULL means "not seeded" (legacy callers); a non-null
+    /// array — possibly EMPTY for DMs / role-less users — is the authoritative
+    /// seeded list consumed as the workflow {userRoles} variable and by
+    /// permission / role-condition checks.
+    /// </summary>
+    public string[]? RoleNames { get; set; }
+
     /// <summary>Name of the channel the command was used in ("DirectMessage" for DMs, "" when unknown).</summary>
     public string ChannelName { get; set; } = string.Empty;
+
+    /// <summary>Snowflake id of the channel the command was used in; null when unknown. Feeds the per-bot AllowedChannels gate.</summary>
+    public string? ChannelId { get; set; }
 
     /// <summary>Name of the guild the command was used in; null for direct messages/unknown.</summary>
     public string? GuildName { get; set; }
@@ -69,8 +85,21 @@ public sealed record DiscordComponentInteraction
     /// <summary>Discord username of the invoking user ("Unknown" when unavailable).</summary>
     public string Username { get; set; } = string.Empty;
 
+    /// <summary>Discord snowflake id of the invoking user; empty when unavailable. Seeds the workflow {userId} variable.</summary>
+    public string UserId { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Guild role names held by the invoking user at interaction time (plus
+    /// synthesized "moderator"/"broadcaster" badge names). NULL = not seeded
+    /// (legacy callers); non-null (possibly empty) = authoritative seeded list.
+    /// </summary>
+    public string[]? RoleNames { get; set; }
+
     /// <summary>Name of the channel the component lives in ("DirectMessage" for DMs, "" when unknown).</summary>
     public string ChannelName { get; set; } = string.Empty;
+
+    /// <summary>Snowflake id of the channel the component lives in; null when unknown. Feeds the per-bot AllowedChannels gate.</summary>
+    public string? ChannelId { get; set; }
 
     /// <summary>Name of the guild the component lives in; null for direct messages/unknown.</summary>
     public string? GuildName { get; set; }

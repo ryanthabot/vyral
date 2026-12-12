@@ -3405,7 +3405,7 @@ public class ChatViewModel : ViewModelBase
 			{
 				await SendDiscordReplyAsync(text, discordBotId, discordDmChannelId, evt.Username);
 			}
-		}, BuildWorkflowRoleList(evt.IsModerator, evt.IsBroadcaster, evt.IsVip, evt.IsSubscriber)))
+		}, BuildWorkflowRoleList(evt.IsModerator, evt.IsBroadcaster, evt.IsVip, evt.IsSubscriber, evt.RoleNames), userId: evt.UserId, discordChannelId: evt.ChannelId))
 		{
 			return;
 		}
@@ -4274,7 +4274,7 @@ public class ChatViewModel : ViewModelBase
 		});
 	}
 
-	private static string BuildWorkflowRoleList(bool isModerator, bool isBroadcaster, bool isVip, bool isSubscriber)
+	private static string BuildWorkflowRoleList(bool isModerator, bool isBroadcaster, bool isVip, bool isSubscriber, IEnumerable<string>? roleNames = null)
 	{
 		List<string> list = new List<string>(4);
 		if (isBroadcaster)
@@ -4292,6 +4292,17 @@ public class ChatViewModel : ViewModelBase
 		if (isSubscriber)
 		{
 			list.Add("subscriber");
+		}
+		if (roleNames != null)
+		{
+			foreach (string roleName in roleNames)
+			{
+				string trimmed = roleName?.Trim();
+				if (!string.IsNullOrEmpty(trimmed) && !list.Any(existing => string.Equals(existing, trimmed, StringComparison.OrdinalIgnoreCase)))
+				{
+					list.Add(trimmed);
+				}
+			}
 		}
 		return string.Join(",", list);
 	}
