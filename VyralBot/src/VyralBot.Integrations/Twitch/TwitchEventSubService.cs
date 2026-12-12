@@ -28,7 +28,17 @@ public class TwitchEventSubService : ITwitchEventSubService
     // follows (or subscribes) could otherwise read the same count across
     // the Get/Update awaits and both write count+1, losing an increment.
     // Only the RMW is gated; event publishing stays outside it.
+    //
+    // The gate is deliberately NEVER disposed (#112): Dispose can run
+    // while handlers are queued on WaitAsync or holding the gate, and
+    // disposing a SemaphoreSlim makes the holder's Release() throw
+    // ObjectDisposedException and never wakes queued waiters (they hang
+    // forever). This instance never touches AvailableWaitHandle, so it
+    // owns no unmanaged handle to release — the GC reclaims it with the
+    // service. _disposed instead makes increments that arrive after
+    // Dispose log-and-skip deterministically.
     private readonly SemaphoreSlim _counterGate = new(1, 1);
+    private int _disposed;
     private bool _isConnected;
     private string? _userId;
     private string? _accessToken;
@@ -262,14 +272,35 @@ public class TwitchEventSubService : ITwitchEventSubService
     // Event Handlers
     /// <summary>
     /// Serialised read-modify-write increment of a persisted counter
-    /// variable (#55). The gate is held across both awaits so concurrent
-    /// handlers cannot interleave between the read and the write; faults
-    /// are caught and logged here (as before), never escaping to
-    /// <see cref="SafeHandleAsync"/>.
+    /// variable (#55), safe across <see cref="Dispose"/> (#112). The gate
+    /// is held across both awaits so concurrent handlers cannot
+    /// interleave between the read and the write; faults are caught and
+    /// logged here (as before), never escaping to
+    /// <see cref="SafeHandleAsync"/>. Increments already in flight when
+    /// Dispose runs complete normally; increments arriving afterwards
+    /// are logged and skipped.
     /// </summary>
     private async Task IncrementCounterAsync(string variableName)
     {
-        await _counterGate.WaitAsync().ConfigureAwait(false);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            _logger.LogWarning("Skipping {Variable} increment: TwitchEventSubService is disposed", variableName);
+            return;
+        }
+
+        try
+        {
+            await _counterGate.WaitAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException ex)
+        {
+            // Defensive (#112): this service never disposes the gate, but
+            // a disposal fault must never escape and lose the publish
+            // that follows this increment in the calling handler.
+            _logger.LogWarning(ex, "Skipping {Variable} increment: counter gate disposed", variableName);
+            return;
+        }
+
         try
         {
             var currentVar = await _dataService.GetVariableByNameAsync(variableName);
@@ -284,7 +315,16 @@ public class TwitchEventSubService : ITwitchEventSubService
         }
         finally
         {
-            _counterGate.Release();
+            try
+            {
+                _counterGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Gate disposed concurrently (#112): the RMW above has
+                // already finished, so there is nothing to wake — swallow
+                // instead of faulting the handler that awaits us.
+            }
         }
     }
 
@@ -455,8 +495,14 @@ public class TwitchEventSubService : ITwitchEventSubService
     public void Dispose()
     {
         // Note: Cannot unsubscribe lambda event handlers
-        // The EventSubWebsocketClient will be disposed by DI container
-        _counterGate.Dispose();
+        // The EventSubWebsocketClient will be disposed by DI container.
+        // #112: mark disposed so later increments log-and-skip, but do
+        // NOT dispose _counterGate — fire-and-forget handlers may be
+        // queued on it or holding it right now, and disposing it would
+        // fault the holder's Release() and strand queued waiters. The
+        // gate holds no unmanaged wait handle (AvailableWaitHandle is
+        // never accessed), so there is nothing to release.
+        Interlocked.Exchange(ref _disposed, 1);
         _logger.LogInformation("TwitchEventSubService disposed");
     }
 }
