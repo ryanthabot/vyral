@@ -147,7 +147,12 @@ public sealed class HueLightsClient(
 
         var lights = new List<LightInfo>();
         using var doc = JsonDocument.Parse(json);
-        if (doc.RootElement.ValueKind != JsonValueKind.Object) return lights;
+        // The bridge answers HTTP 200 with an error array for a bad app key
+        // etc. — that is a failure, not "no lights".
+        ThrowIfHueError(doc.RootElement);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException(
+                $"Unexpected Hue lights response (expected object, got {doc.RootElement.ValueKind}).");
         foreach (var entry in doc.RootElement.EnumerateObject())
         {
             var name = entry.Value.TryGetProperty("name", out var nameEl) && nameEl.ValueKind == JsonValueKind.String
@@ -172,6 +177,10 @@ public sealed class HueLightsClient(
         response.EnsureSuccessStatusCode();
         var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(json);
+        ThrowIfHueError(doc.RootElement);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException(
+                $"Unexpected Hue light response (expected object, got {doc.RootElement.ValueKind}).");
         return doc.RootElement.TryGetProperty("state", out var state) ? state.Clone() : default;
     }
 
@@ -181,6 +190,63 @@ public sealed class HueLightsClient(
         using var response = await _http.PutAsync($"http://{bridgeIp}/api/{appKey}/lights/{id}/state", content, ct)
             .ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
+        // HTTP 200 is not success on the Hue bridge: a wrong app key or a
+        // rejected state comes back as [{"error":{...}}]. Throwing here is
+        // what makes FlashAsync report failure (and still restore) instead
+        // of claiming "Flashed", and SetPowerAsync report failure instead of
+        // "Lights on/off.".
+        var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(json)) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            ThrowIfHueError(doc.RootElement);
+        }
+        catch (JsonException)
+        {
+            // Non-JSON 200 body: EnsureSuccessStatusCode already passed;
+            // there is no Hue error array to surface.
+        }
+    }
+
+    /// <summary>
+    /// Throws with the bridge's own error description when a Hue v1 response
+    /// is an error array ([{"error":{"type":1,"description":"..."}}]) instead
+    /// of the expected success shape. Success arrays ([{"success":{...}}]),
+    /// empty arrays and plain objects pass through untouched.
+    /// </summary>
+    private static void ThrowIfHueError(JsonElement root)
+    {
+        JsonElement? error = null;
+        if (root.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in root.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object
+                    && item.TryGetProperty("error", out var itemError)
+                    && itemError.ValueKind == JsonValueKind.Object)
+                {
+                    error = itemError;
+                    break;
+                }
+            }
+        }
+        else if (root.ValueKind == JsonValueKind.Object
+            && root.TryGetProperty("error", out var objectError)
+            && objectError.ValueKind == JsonValueKind.Object)
+        {
+            error = objectError;
+        }
+
+        if (error is { } err)
+        {
+            var type = err.TryGetProperty("type", out var typeEl) ? typeEl.GetRawText() : "?";
+            var description =
+                err.TryGetProperty("description", out var descEl) && descEl.ValueKind == JsonValueKind.String
+                    ? descEl.GetString()
+                    : err.GetRawText();
+            throw new InvalidOperationException($"Hue bridge error {type}: {description}");
+        }
     }
 
     private static string FlashBody(double[]? xy) =>
