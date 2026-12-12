@@ -13,6 +13,9 @@ public sealed class WebhookLightsClient(
     HttpMessageHandler? handler = null) : ILightsClient
 {
     public const string UnconfiguredMessage = "⚠️ Lights webhook is not configured (set it in Settings → Stream FX).";
+
+    /// <summary>Fail-fast refusal for a configured URL that is not an absolute http/https URL with a host (issue #108).</summary>
+    public const string InvalidUrlMessage = "⚠️ Webhook URL invalid — set an absolute http/https URL in Settings → Stream FX.";
     // Fail fast against an unreachable endpoint (default HttpClient timeout is 100s).
     private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -25,9 +28,10 @@ public sealed class WebhookLightsClient(
         _ = settingsManualTest; // Provider-level client: the guardrail gate lives in LightsManager; the webhook has no light-id allow-list of its own.
         var (url, token) = await config().ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(url)) return UnconfiguredMessage;
+        if (!TryValidateUrl(url, out var uri)) return InvalidUrlMessage;
         try
         {
-            await PostAsync(url, token, new Dictionary<string, object?>
+            await PostAsync(uri, token, new Dictionary<string, object?>
             {
                 ["action"] = "flash",
                 ["color"] = string.IsNullOrWhiteSpace(hexColor) ? null : hexColor,
@@ -47,9 +51,10 @@ public sealed class WebhookLightsClient(
         _ = settingsManualTest; // See FlashAsync: gating lives in LightsManager.
         var (url, token) = await config().ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(url)) return UnconfiguredMessage;
+        if (!TryValidateUrl(url, out var uri)) return InvalidUrlMessage;
         try
         {
-            await PostAsync(url, token, new Dictionary<string, object?> { ["action"] = on ? "on" : "off" }, ct)
+            await PostAsync(uri, token, new Dictionary<string, object?> { ["action"] = on ? "on" : "off" }, ct)
                 .ConfigureAwait(false);
             return on ? "💡 Lights on." : "💡 Lights off.";
         }
@@ -65,7 +70,26 @@ public sealed class WebhookLightsClient(
         return Task.FromResult(new List<LightInfo>());
     }
 
-    private async Task PostAsync(string url, string? token, Dictionary<string, object?> payload, CancellationToken ct)
+    /// <summary>
+    /// Fail-fast URL validation (issue #108): the configured webhook URL must
+    /// be an absolute http/https URI with a non-empty host before any request
+    /// is created or the Bearer token attached. Relative, host-less or
+    /// non-http(s) values send nothing instead of failing obscurely (or being
+    /// silently reinterpreted). Surrounding whitespace is trimmed first.
+    /// </summary>
+    internal static bool TryValidateUrl(string? url, out Uri uri)
+    {
+        uri = null!;
+        if (!Uri.TryCreate(url?.Trim(), UriKind.Absolute, out var parsed)) return false;
+        if (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps) return false;
+        if (string.IsNullOrEmpty(parsed.Host)) return false;
+        uri = parsed;
+        return true;
+    }
+
+    internal static bool IsValidUrl(string? url) => TryValidateUrl(url, out _);
+
+    private async Task PostAsync(Uri url, string? token, Dictionary<string, object?> payload, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, url)
         {

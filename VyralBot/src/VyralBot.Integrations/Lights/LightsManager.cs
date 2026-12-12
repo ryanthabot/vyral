@@ -178,15 +178,27 @@ public sealed class LightsManager(
                 return HueLightsClient.UnconfiguredMessage;
             }
 
+            if (!HueLightsClient.IsValidBridgeIp(snapshot.HueBridgeIp))
+            {
+                return HueLightsClient.InvalidBridgeIpMessage;
+            }
+
             if ((snapshot.HueLightIds?.Count ?? 0) == 0)
             {
                 return HueLightsClient.NoLightsSelectedMessage;
             }
         }
-        else if (IsProvider(snapshot, "WEBHOOK")
-            && string.IsNullOrWhiteSpace(snapshot.WebhookUrl))
+        else if (IsProvider(snapshot, "WEBHOOK"))
         {
-            return WebhookLightsClient.UnconfiguredMessage;
+            if (string.IsNullOrWhiteSpace(snapshot.WebhookUrl))
+            {
+                return WebhookLightsClient.UnconfiguredMessage;
+            }
+
+            if (!WebhookLightsClient.IsValidUrl(snapshot.WebhookUrl))
+            {
+                return WebhookLightsClient.InvalidUrlMessage;
+            }
         }
 
         return null;

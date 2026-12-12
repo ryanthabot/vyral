@@ -278,6 +278,20 @@ itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
 - Both secrets are masked in Settings → Stream FX via PasswordBoxes
   (code-behind feeds `SettingsViewModel.HueAppKey` / `WebhookToken`, same
   pattern as the PIN boxes and Discord bot tokens).
+- **URL validation + segment escaping (issue #108):** `WebhookLightsClient`
+  validates the configured URL (`Uri.TryCreate` absolute, http/https scheme,
+  non-empty host; surrounding whitespace trimmed) before creating the
+  request or attaching the Bearer token — an invalid URL returns
+  `WebhookLightsClient.InvalidUrlMessage` and sends nothing.
+  `HueLightsClient` requires the bridge address to be a bare host/IP
+  (trimmed; scheme, `/ ? # @ : \ % [ ]`, whitespace/control rejected — the
+  value must round-trip as the URI host) and `Uri.EscapeDataString`-escapes
+  the appKey and light-id segments at every site (light list, state GET,
+  state PUT). Light ids are remote-controlled strings (bridge JSON entry
+  names via `ResolveTargetsAsync`), so an id containing `/`, `?`, `#` or
+  spaces can no longer steer a credentialed request off-path.
+  `LightsManager.CheckGateAsync` mirrors both refusals in its preflight so
+  the Discord blocked-reply path names the real reason.
 
 ## Tests
 `tests/VyralBot.UI.Tests/LightsClientTests.cs` — Hue parse/flash/restore
@@ -286,6 +300,14 @@ webhook payload + Bearer header, manager "None" routing, and Hue
 error-in-200 fault injection (PUT/power/list/snapshot error arrays report
 failure instead of false success; a failed mid-flash PUT still restores each
 light once; a failed restore is reported and does not block the rest).
+`tests/VyralBot.UI.Tests/LightsUrlValidationIssue108Tests.cs` — issue #108:
+webhook invalid-URL fail-fast (relative/non-http(s)/host-less sends nothing,
+no Bearer; valid https still sends), Hue bare-host bridgeIp validation
+(scheme/path/query/fragment/@/port rejected on flash/power/list; trimmed IP
+still works), appKey/light-id `Uri.EscapeDataString` escaping (configured
+ids and bridge-JSON-returned ids, incl. spaces) at the list/snapshot/PUT
+sites, and the `LightsManager.CheckGateAsync` preflight mirroring both
+invalid-config refusals.
 `tests/VyralBot.UI.Tests/WorkflowLightsNodesTests.cs` — `lights_flash` /
 `lights_power` catalog/registry, substitution, defaults/clamping, power
 parsing, missing-service and failure routing, and the
