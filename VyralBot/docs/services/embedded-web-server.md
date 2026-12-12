@@ -131,7 +131,12 @@ KickWebhookValidationMiddleware → controllers → `/audio-ws` map.
   entire-tree kill, covered by the shutdown kill-all backstop). The
   `ngrok version` install probe goes through the same manager too — async,
   reads started before a bounded 5 s wait, hung probes killed via the
-  manager — so no process path in `NgrokService` bypasses tracking.
+  manager — so no process path in `NgrokService` bypasses tracking. The
+  post-exit pipe drain shares the same 5 s deadline (stdout is captured
+  line by line, so a grandchild holding the pipe open past ngrok's exit
+  cannot hang the probe or lose the version-line installed signal); the
+  settings-page and setup-wizard probes use the same captured-stdout
+  signal, since the manager disposes exited processes.
 - The tunnel's stdout/stderr are **drained for the life of the process** by
   background pumps (Debug-level only, awaited at stop). ngrok logs
   continuously; undrained redirected pipes fill the OS buffer, ngrok blocks

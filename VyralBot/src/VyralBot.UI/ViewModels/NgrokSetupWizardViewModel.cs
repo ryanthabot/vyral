@@ -6,6 +6,8 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Diagnostics;
+using System.IO;
+using System.Text;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.DependencyInjection;
@@ -96,38 +98,25 @@ public partial class NgrokSetupWizardViewModel : BaseOAuthSetupViewModel
     {
         try
         {
-            // Same tracked-process + bounded-5s pattern as
-            // WebServerSettingsViewModel.IsNgrokInstalledAsync; output is read
-            // via a task started BEFORE WaitForExitAsync because the
-            // ProcessManager disposes exited processes (OnProcessExited).
-            var process = await _processManager.StartProcessAsync(new ProcessStartInfo
-            {
-                FileName = "ngrok",
-                Arguments = "version",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            });
+            // Same tracked-process + bounded-5s probe as
+            // WebServerSettingsViewModel.ProbeNgrokVersionAsync: both pipes
+            // are captured into pumps BEFORE the wait and the post-exit
+            // drain shares the same deadline, because the ProcessManager
+            // disposes exited processes (OnProcessExited) and a grandchild
+            // holding a pipe open must not hang the check (issue #104).
+            var (stdout, timedOut) = await ProbeNgrokVersionAsync();
 
-            var outputTask = process.StandardOutput.ReadToEndAsync();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            try
-            {
-                await process.WaitForExitAsync(timeout.Token);
-            }
-            catch (OperationCanceledException)
+            if (timedOut)
             {
                 IsNgrokInstalled = false;
                 StatusMessage = "Ngrok version check timed out — is ngrok responding?";
                 return;
             }
 
-            if (process.ExitCode == 0)
+            if (stdout is not null && stdout.Contains("ngrok version", StringComparison.OrdinalIgnoreCase))
             {
-                var output = await outputTask;
                 IsNgrokInstalled = true;
-                StatusMessage = $"✓ Ngrok is installed: {output.Trim()}";
+                StatusMessage = $"✓ Ngrok is installed: {stdout.Trim()}";
                 _logger.LogInformation("Ngrok installation verified");
             }
             else
@@ -141,6 +130,113 @@ public partial class NgrokSetupWizardViewModel : BaseOAuthSetupViewModel
             IsNgrokInstalled = false;
             StatusMessage = "Ngrok is not installed";
             _logger.LogDebug(ex, "Ngrok not found");
+        }
+    }
+
+    /// <summary>
+    /// Runs `ngrok version` through the tracked ProcessManager. Returns the
+    /// captured stdout (null when ngrok could not be started) and whether
+    /// the probe process itself hung past the 5s budget. Nothing is read
+    /// from the Process after the wait — it is disposed on exit.
+    /// </summary>
+    private async Task<(string? Stdout, bool TimedOut)> ProbeNgrokVersionAsync()
+    {
+        Process process;
+        try
+        {
+            process = await _processManager.StartProcessAsync(new ProcessStartInfo
+            {
+                FileName = "ngrok",
+                Arguments = "version",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            }).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            return (null, false);
+        }
+
+        var pid = process.Id;
+        var stdoutBuffer = new StringBuilder();
+        var bufferLock = new object();
+        var outputPump = PumpProbeLinesAsync(process.StandardOutput, stdoutBuffer, bufferLock);
+        var errorPump = PumpProbeLinesAsync(process.StandardError, null, null);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await KillProbeQuietlyAsync(pid).ConfigureAwait(false);
+            await ObserveProbePumpsQuietlyAsync(outputPump, errorPump).ConfigureAwait(false);
+            return (null, true);
+        }
+
+        try
+        {
+            await Task.WhenAll(outputPump, errorPump).WaitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await KillProbeQuietlyAsync(pid).ConfigureAwait(false);
+            await ObserveProbePumpsQuietlyAsync(outputPump, errorPump).ConfigureAwait(false);
+        }
+
+        lock (bufferLock)
+        {
+            return (stdoutBuffer.ToString(), false);
+        }
+    }
+
+    /// <summary>Drains one probe pipe line by line until EOF, optionally capturing stdout.</summary>
+    private static async Task PumpProbeLinesAsync(StreamReader reader, StringBuilder? capture, object? captureLock)
+    {
+        try
+        {
+            string? line;
+            while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) is not null)
+            {
+                if (capture is not null)
+                {
+                    lock (captureLock!)
+                    {
+                        capture.AppendLine(line);
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Pipe torn down (process killed / disposed) — the pump is done.
+        }
+    }
+
+    private async Task KillProbeQuietlyAsync(int pid)
+    {
+        try
+        {
+            await _processManager.KillProcessAsync(pid, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Already gone / untracked after exit — nothing to reap.
+        }
+    }
+
+    private static async Task ObserveProbePumpsQuietlyAsync(params Task[] pumps)
+    {
+        try
+        {
+            await Task.WhenAll(pumps).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Timeout or teardown race — the pumps swallow their own exits.
         }
     }
 

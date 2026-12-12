@@ -3,7 +3,9 @@ using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
+using System.IO;
 using System.Net.Http;
+using System.Text;
 using System.Windows;
 using VyralBot.Api.Services;
 using VyralBot.Core.Services.ProcessManagement;
@@ -170,33 +172,126 @@ public partial class WebServerSettingsViewModel : ViewModelBase
     {
         try
         {
-            var process = await _processManager.StartProcessAsync(new ProcessStartInfo
+            var stdout = await ProbeNgrokVersionAsync().ConfigureAwait(false);
+            return stdout is not null
+                && stdout.Contains("ngrok version", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Runs `ngrok version` through the tracked ProcessManager and returns
+    /// the captured stdout, or null when ngrok is missing or the probe
+    /// itself hangs past its 5s budget. The ProcessManager disposes the
+    /// Process object the moment the process exits, so nothing may be read
+    /// from the Process after the wait: both pipes are captured into line
+    /// pumps BEFORE it, and the post-exit drain is bounded by the same 5s
+    /// deadline (a grandchild holding a pipe open after ngrok exits must
+    /// not hang the probe). Installed detection by callers is the stdout
+    /// version line — the same signal NgrokService's probe uses — never a
+    /// post-exit read on the disposed Process (issue #104).
+    /// </summary>
+    private async Task<string?> ProbeNgrokVersionAsync()
+    {
+        Process process;
+        try
+        {
+            process = await _processManager.StartProcessAsync(new ProcessStartInfo
             {
                 FileName = "ngrok",
                 Arguments = "version",
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                RedirectStandardOutput = true
-            });
-
-            // Same bounded 5s budget the previous WaitForExit(5000) gave us;
-            // a timed-out check reports "not installed" and the (tracked)
-            // process cleans itself up when ngrok eventually exits.
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            try
-            {
-                await process.WaitForExitAsync(timeout.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                return false;
-            }
-
-            return process.ExitCode == 0;
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            }).ConfigureAwait(false);
         }
-        catch
+        catch (Exception)
         {
-            return false;
+            return null;
+        }
+
+        var pid = process.Id;
+        var stdoutBuffer = new StringBuilder();
+        var bufferLock = new object();
+        var outputPump = PumpProbeLinesAsync(process.StandardOutput, stdoutBuffer, bufferLock);
+        var errorPump = PumpProbeLinesAsync(process.StandardError, null, null);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await KillProbeQuietlyAsync(pid).ConfigureAwait(false);
+            await ObserveProbePumpsQuietlyAsync(outputPump, errorPump).ConfigureAwait(false);
+            return null;
+        }
+
+        try
+        {
+            await Task.WhenAll(outputPump, errorPump).WaitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await KillProbeQuietlyAsync(pid).ConfigureAwait(false);
+            await ObserveProbePumpsQuietlyAsync(outputPump, errorPump).ConfigureAwait(false);
+        }
+
+        lock (bufferLock)
+        {
+            return stdoutBuffer.ToString();
+        }
+    }
+
+    /// <summary>Drains one probe pipe line by line until EOF, optionally capturing stdout.</summary>
+    private static async Task PumpProbeLinesAsync(StreamReader reader, StringBuilder? capture, object? captureLock)
+    {
+        try
+        {
+            string? line;
+            while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) is not null)
+            {
+                if (capture is not null)
+                {
+                    lock (captureLock!)
+                    {
+                        capture.AppendLine(line);
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Pipe torn down (process killed / disposed) — the pump is done.
+        }
+    }
+
+    private async Task KillProbeQuietlyAsync(int pid)
+    {
+        try
+        {
+            await _processManager.KillProcessAsync(pid, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Already gone / untracked after exit — nothing to reap.
+        }
+    }
+
+    private static async Task ObserveProbePumpsQuietlyAsync(params Task[] pumps)
+    {
+        try
+        {
+            await Task.WhenAll(pumps).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Timeout or teardown race — the pumps swallow their own exits.
         }
     }
 
@@ -367,23 +462,13 @@ public partial class WebServerSettingsViewModel : ViewModelBase
         {
             _logger.LogInformation("Testing ngrok installation");
 
-            var processInfo = new System.Diagnostics.ProcessStartInfo
+            // ProbeNgrokVersionAsync captures stdout before the wait and
+            // bounds the whole probe at 5s; the ProcessManager disposes the
+            // Process on exit, so no state is read from it afterwards (#104).
+            var stdout = await ProbeNgrokVersionAsync();
+            if (stdout is not null && stdout.Contains("ngrok version", StringComparison.OrdinalIgnoreCase))
             {
-                FileName = "ngrok",
-                Arguments = "version",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-
-            // ProcessManager tracks the process and disposes it once it exits.
-            var process = await _processManager.StartProcessAsync(processInfo);
-            await process.WaitForExitAsync();
-            if (process.ExitCode == 0)
-            {
-                var version = await process.StandardOutput.ReadToEndAsync();
-                Status = $"✓ Ngrok installed: {version.Trim()}";
+                Status = $"✓ Ngrok installed: {stdout.Trim()}";
             }
             else
             {

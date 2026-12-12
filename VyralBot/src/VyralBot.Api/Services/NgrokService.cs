@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using VyralBot.Core.Services.ProcessManagement;
 using VyralBot.Core.Services.Profiles;
@@ -413,9 +414,16 @@ public class NgrokService : IDisposable
 
             // The manager disposes the Process object the moment it exits,
             // so capture the readers now and never touch the Process after
-            // the wait except for a best-effort ExitCode read below.
-            var outputTask = process.StandardOutput.ReadToEndAsync(ct);
-            var errorTask = process.StandardError.ReadToEndAsync(ct);
+            // the wait except for a best-effort ExitCode read below. Stdout
+            // is captured LINE BY LINE into a buffer (not ReadToEndAsync):
+            // if the post-exit drain below times out, whatever the probe
+            // already emitted stays available as the installed signal.
+            // Stderr is drained but never captured — its content is not an
+            // installed signal (a broken binary's panic must not count).
+            var stdoutBuffer = new StringBuilder();
+            var bufferLock = new object();
+            var outputTask = PumpProbeLinesAsync(process.StandardOutput, stdoutBuffer, bufferLock, ct);
+            var errorTask = PumpProbeLinesAsync(process.StandardError, null, null, ct);
 
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             try
@@ -432,11 +440,27 @@ public class NgrokService : IDisposable
                 return false;
             }
 
-            var stdout = await outputTask.ConfigureAwait(false);
-            // Stderr is drained (above) so a chatty probe cannot block on a
-            // full pipe, but its content is never an installed signal: a
-            // broken binary's panic output must not count as success.
-            _ = await errorTask.ConfigureAwait(false);
+            // Bound the post-exit drain by the SAME 5s deadline. EOF normally
+            // arrives with process exit, but a grandchild that inherited the
+            // pipe and outlives ngrok would otherwise hold ReadToEnd-style
+            // reads open indefinitely — long past the probe budget (#104).
+            // On expiry, reap via the manager and fall through with whatever
+            // stdout was captured before the deadline.
+            try
+            {
+                await Task.WhenAll(outputTask, errorTask).WaitAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                await _processManager.KillProcessAsync(pid, CancellationToken.None).ConfigureAwait(false);
+                await ObserveReadsQuietlyAsync(outputTask, errorTask).ConfigureAwait(false);
+            }
+
+            string stdout;
+            lock (bufferLock)
+            {
+                stdout = stdoutBuffer.ToString();
+            }
 
             // Best-effort: with the real ProcessManager the ExitCode read
             // usually throws (the object was already disposed on exit — the
@@ -462,10 +486,40 @@ public class NgrokService : IDisposable
     }
 
     /// <summary>
+    /// Drains one probe pipe line by line until EOF so a chatty probe cannot
+    /// block on a full OS pipe, optionally capturing stdout into a locked
+    /// buffer. Capturing incrementally (instead of ReadToEndAsync) means a
+    /// drain that times out still leaves the version line emitted before
+    /// exit available as the installed signal (#104). Every teardown fault
+    /// (kill, disposal, caller cancellation) just ends the pump.
+    /// </summary>
+    private static async Task PumpProbeLinesAsync(StreamReader reader, StringBuilder? capture, object? captureLock, CancellationToken ct)
+    {
+        try
+        {
+            string? line;
+            while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) is not null)
+            {
+                if (capture is not null)
+                {
+                    lock (captureLock!)
+                    {
+                        capture.AppendLine(line);
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Pipe torn down (process killed / disposed / caller cancelled).
+        }
+    }
+
+    /// <summary>
     /// Observes probe read tasks after a kill, bounded, swallowing teardown
     /// faults so nothing surfaces as an unobserved task exception.
     /// </summary>
-    private static async Task ObserveReadsQuietlyAsync(params Task<string>[] reads)
+    private static async Task ObserveReadsQuietlyAsync(params Task[] reads)
     {
         try
         {
