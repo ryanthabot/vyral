@@ -55,6 +55,13 @@ Sound-file assignment uses the selected library item (Assign/Clear/Test).
   a sync tool or sound pack cannot make play/exists/delete/upload-copy
   follow it out. Links ending inside still resolve, and plain non-existent
   names still resolve lexically so new uploads work.
+- Upload de-duplication (#106): when the requested name is taken, suffix
+  candidates (`name_1.wav`, `name_2.wav`, …) that resolve to null — e.g. a
+  planted escaping symlink/junction at that candidate name — are skipped
+  as unusable and the next suffix is tried. The search is bounded
+  (`MaxDedupeAttempts` = 100); if no candidate resolves within the bound,
+  upload throws `ArgumentException` for the requested name (never a null
+  path into `File.Copy`).
 - Per-row play button previews at master volume (`PlayFileCommand`).
 - Per-row **Hotkey** column (KI-55): "Set Hotkey" starts click-to-capture; the
   next modifier+key press registers the combo immediately via
