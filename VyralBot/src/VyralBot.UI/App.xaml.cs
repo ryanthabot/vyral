@@ -747,32 +747,23 @@ public partial class App : Application
                 modEngine.DiscordChatSubscriber = handler =>
                     modEventBus.SubscribeAsync<VyralBot.Integrations.Discord.Events.DiscordChatMessageEvent>(async e =>
                     {
-                        // Single-resolve per message (issue #117): resolve the
-                        // mod channel here in the filter and thread the result
-                        // onto the forwarded message, so the engine consumes
-                        // it verbatim instead of hitting SQLite a second time.
-                        // A resolution fault must not escape this subscriber:
-                        // forward the message marked faulted and the engine
-                        // surfaces it as a reply-path failure.
-                        string? modChannelId = null;
-                        var resolutionFaulted = false;
-                        try
-                        {
-                            modChannelId = modEngine.ModChannelIdProvider != null
-                                ? await modEngine.ModChannelIdProvider().ConfigureAwait(false)
-                                : null;
-                        }
-                        catch (Exception ex)
-                        {
-                            Log.Warning(ex, "Failed to resolve the Discord mod channel in the mod-command filter — forwarding to the engine fault reply path");
-                            resolutionFaulted = true;
-                        }
-
-                        var isModChannel = !resolutionFaulted &&
-                            !string.IsNullOrWhiteSpace(e.ChannelId) &&
-                            string.Equals(e.ChannelId.Trim(), modChannelId?.Trim(), StringComparison.OrdinalIgnoreCase);
-                        if (!resolutionFaulted && !isModChannel &&
-                            !await modChannels.AcceptsCommandsAsync(e.BotId ?? "", e.ChannelId ?? "").ConfigureAwait(false))
+                        // Single-resolve per message (issue #117): the filter
+                        // resolves the mod channel (exactly once, via
+                        // ModChannelFilter) and threads the result onto the
+                        // forwarded message, so the engine consumes it verbatim
+                        // instead of hitting SQLite a second time. Fault paths
+                        // fail closed at the filter (issue #144): during a
+                        // resolution outage ordinary chatter is dropped here
+                        // and only !mod/streamfx attempts are forwarded
+                        // fault-flagged (generic engine failure reply, nothing
+                        // executed); a throwing AcceptsCommandsAsync is wrapped
+                        // the same way instead of faulting this subscriber.
+                        var decision = await VyralBot.Core.Services.Moderation.ModChannelFilter.DecideAsync(
+                            e.Message, e.ChannelId, e.BotId ?? "",
+                            modEngine.ModChannelIdProvider, modChannels,
+                            (ex, msg) => Log.Warning(ex, "{Message} — applying the mod-command filter fault path", msg))
+                            .ConfigureAwait(false);
+                        if (decision.Kind == VyralBot.Core.Services.Moderation.ModChannelFilterDecisionKind.Drop)
                         {
                             return;
                         }
@@ -781,9 +772,9 @@ public partial class App : Application
                             e.ChannelId, e.SenderUserId, e.Username, e.Message, e.BotId)
                         {
                             GuildId = e.GuildId,
-                            ResolvedModChannelId = modChannelId,
-                            HasResolvedModChannelId = !resolutionFaulted,
-                            ModChannelResolutionFaulted = resolutionFaulted
+                            ResolvedModChannelId = decision.ResolvedModChannelId,
+                            HasResolvedModChannelId = decision.HasResolvedModChannelId,
+                            ModChannelResolutionFaulted = decision.ModChannelResolutionFaulted
                         }).ConfigureAwait(false);
                     });
 

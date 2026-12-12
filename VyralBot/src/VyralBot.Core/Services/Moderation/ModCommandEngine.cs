@@ -748,20 +748,21 @@ public class ModCommandEngine : IModCommandEngine
 
     /// <summary>
     /// Reply-path failure for a mod-channel resolution fault (issue #117):
-    /// logs the fault and, for an actual <c>!mod</c> attempt, replies with
-    /// the generic error text in the origin channel through the resolved
-    /// bot — the same surface as a failure inside <see cref="HandleCoreAsync"/>.
-    /// Ordinary chatter never gets a reply (an SQLite outage must not spam
-    /// every channel), and nothing here may throw: a missing/throwing bot
-    /// resolver degrades to a log line, and <see cref="ReplyAsync"/> already
-    /// swallows send failures.
+    /// logs the fault and, for an actual <c>!mod</c> or stream-effect attempt
+    /// (issue #144), replies with the generic error text in the origin channel
+    /// through the resolved bot — the same surface as a failure inside
+    /// <see cref="HandleCoreAsync"/>. Ordinary chatter never gets a reply (an
+    /// SQLite outage must not spam every channel), and nothing here may throw:
+    /// a missing/throwing bot resolver degrades to a log line, and
+    /// <see cref="ReplyAsync"/> already swallows send failures.
     /// </summary>
     private async Task ReplyModChannelResolutionFaultAsync(ModChannelMessage message, Exception? fault)
     {
-        // Only actual !mod attempts surface (and log) the fault: ordinary
+        // Only actual command attempts surface (and log) the fault: ordinary
         // chatter would have been dropped by the parse/channel gates anyway,
         // and logging every message during a storage outage would spam.
-        if (!TryParseCommand(message.Message.Trim(), out _, out _) ||
+        if ((!TryParseCommand(message.Message.Trim(), out _, out _) &&
+                !StreamEffectPayloads.TryMatchVerb(message.Message, out _)) ||
             string.IsNullOrWhiteSpace(message.ChannelId))
         {
             return;
@@ -770,13 +771,13 @@ public class ModCommandEngine : IModCommandEngine
         if (fault != null)
         {
             _logger.LogError(fault,
-                "Failed to resolve the Discord mod channel for a !mod command from {Username} — replying with a failure",
+                "Failed to resolve the Discord mod channel for a command from {Username} — replying with a failure",
                 message.Username);
         }
         else
         {
             _logger.LogError(
-                "The Discord mod channel resolution faulted upstream for a !mod command from {Username} — replying with a failure",
+                "The Discord mod channel resolution faulted upstream for a command from {Username} — replying with a failure",
                 message.Username);
         }
 
