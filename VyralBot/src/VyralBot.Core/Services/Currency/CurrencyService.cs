@@ -352,34 +352,98 @@ public class CurrencyService : ICurrencyService
     // the same instant. These gates serialize every mutation for one
     // canonical (post-unification) account; different viewers proceed in
     // parallel. Keyed on the lower-cased "username:platform" identity.
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> _accountGates = new();
+    //
+    // Bounded eviction (issue #130): a channel with millions of viewers would
+    // otherwise grow _accountGates forever (one semaphore per viewer ever
+    // seen, and the map is static). Each entry is a holder whose RefCount
+    // pins it while any caller has issued it and not yet finished (the whole
+    // GetAccountGate -> WaitAsync -> work -> ReleaseAccountGate span, not
+    // just while the semaphore is held). The sweep may only evict a holder
+    // by CAS-claiming RefCount 0 -> -1; a concurrent pin either wins first
+    // (RefCount >= 1, claim fails) or observes the claim (increment returns
+    // <= 0) and retries on a fresh holder — so a just-issued gate can never
+    // be orphaned between GetOrAdd and WaitAsync and split one account
+    // across two semaphores (the old CurrentCount == 1 check allowed exactly
+    // that, double-spending check-then-act paths at the 10k cap).
+    private sealed class AccountGateHolder
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
 
-    // Bounded eviction: a channel with millions of viewers would otherwise grow
-    // _accountGates forever (one semaphore per viewer ever seen, and the map is
-    // static). When the map exceeds the threshold, a rate-limited sweep on gate
-    // access removes entries whose semaphore is unheld (CurrentCount == 1);
-    // held gates are never evicted, so in-flight mutations stay serialized and
-    // an evicted idle viewer simply gets a fresh gate on its next award. Known
-    // benign race: a caller between GetOrAdd and WaitAsync can lose its entry —
-    // that microsecond window only opens above 10k entries and self-heals.
+        /// <summary>0 = mapped and unpinned (evictable), &gt; 0 = pinned by that
+        /// many callers between issue and release, -1 = claimed by the evictor.</summary>
+        public int RefCount;
+    }
+
+    private static readonly ConcurrentDictionary<string, AccountGateHolder> _accountGates = new();
     private const int AccountGateEvictionThreshold = 10_000;
     private static readonly long GateSweepIntervalTicks = TimeSpan.FromMinutes(1).Ticks;
     private static long _nextGateSweepTicksUtc;
 
-    private static SemaphoreSlim GetAccountGate(string username, string platform)
+    /// <summary>
+    /// Issues the account's gate holder and pins it (RefCount++) so the
+    /// eviction sweep can never remove it out from under this caller. Every
+    /// pin must be balanced by <see cref="ReleaseAccountGate"/> — normally via
+    /// <see cref="AcquireAccountGateAsync"/>, which waits on the semaphore too.
+    /// </summary>
+    private static AccountGateHolder GetAccountGate(string username, string platform)
     {
-        var gate = _accountGates.GetOrAdd(
-            $"{username.ToLowerInvariant()}:{platform.ToLowerInvariant()}",
-            _ => new SemaphoreSlim(1, 1));
-        EvictIdleAccountGatesIfNeeded();
-        return gate;
+        var key = $"{username.ToLowerInvariant()}:{platform.ToLowerInvariant()}";
+        while (true)
+        {
+            var holder = _accountGates.GetOrAdd(key, static _ => new AccountGateHolder());
+            if (Interlocked.Increment(ref holder.RefCount) > 0)
+            {
+                EvictIdleAccountGatesIfNeeded();
+                return holder;
+            }
+
+            // The evictor claimed this holder (-1) between GetOrAdd and the
+            // pin: undo the increment and retry — the retry either joins the
+            // fresh holder the evictor is about to leave room for, or spins
+            // briefly (Thread.Yield) until the removal lands.
+            Interlocked.Decrement(ref holder.RefCount);
+            Thread.Yield();
+        }
+    }
+
+    /// <summary>
+    /// Waits on the account's pinned gate and returns the holder to pass to
+    /// <see cref="ReleaseAccountGate"/>. On a wait failure the pin is dropped
+    /// here so it never leaks.
+    /// </summary>
+    private static async Task<AccountGateHolder> AcquireAccountGateAsync(string username, string platform)
+    {
+        var holder = GetAccountGate(username, platform);
+        try
+        {
+            await holder.Semaphore.WaitAsync();
+            return holder;
+        }
+        catch
+        {
+            Interlocked.Decrement(ref holder.RefCount);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Releases the semaphore, then drops the pin so the holder becomes
+    /// evictable once its last caller finishes. Semaphore first: while the
+    /// pin is still held the sweep cannot claim the holder.
+    /// </summary>
+    private static void ReleaseAccountGate(AccountGateHolder holder)
+    {
+        holder.Semaphore.Release();
+        Interlocked.Decrement(ref holder.RefCount);
     }
 
     /// <summary>
     /// Trims <see cref="_accountGates"/> when it grows past
     /// <see cref="AccountGateEvictionThreshold"/>: at most one sweep per
     /// minute (Interlocked claim on the next-sweep timestamp), removing only
-    /// semaphores nobody holds. Best-effort and allocation-free when idle.
+    /// holders nobody has pinned — claimed atomically via CAS RefCount
+    /// 0 -&gt; -1 so a just-issued or in-flight gate is never evicted
+    /// (issue #130). Best-effort and allocation-free when idle.
     /// </summary>
     private static void EvictIdleAccountGatesIfNeeded()
     {
@@ -403,10 +467,13 @@ public class CurrencyService : ICurrencyService
 
         foreach (var pair in _accountGates)
         {
-            if (pair.Value.CurrentCount == 1)
+            // Claim-then-remove: only the CAS winner (RefCount was 0) may
+            // remove, and no new pin can land on a claimed holder (its
+            // increment returns <= 0 and the caller retries instead). The
+            // conditional KeyValuePair remove guards the same-key remap.
+            if (Interlocked.CompareExchange(ref pair.Value.RefCount, -1, 0) == 0)
             {
-                // Nothing to dispose: an unheld SemaphoreSlim owns no handles.
-                _accountGates.TryRemove(pair.Key, out _);
+                ((System.Collections.Generic.ICollection<KeyValuePair<string, AccountGateHolder>>)_accountGates).Remove(pair);
             }
         }
     }
@@ -442,8 +509,7 @@ public class CurrencyService : ICurrencyService
             (username, platform) = (unified.Username, unified.Platform);
         }
 
-        var gate = GetAccountGate(username, platform);
-        await gate.WaitAsync();
+        var gate = await AcquireAccountGateAsync(username, platform);
         try
         {
             return await AddCurrencyUngatedAsync(username, platform, amount, reason, transactionType,
@@ -451,7 +517,7 @@ public class CurrencyService : ICurrencyService
         }
         finally
         {
-            gate.Release();
+            ReleaseAccountGate(gate);
         }
     }
 
@@ -540,8 +606,7 @@ public class CurrencyService : ICurrencyService
             (username, platform) = (unified.Username, unified.Platform);
         }
 
-        var gate = GetAccountGate(username, platform);
-        await gate.WaitAsync();
+        var gate = await AcquireAccountGateAsync(username, platform);
         try
         {
             return await RemoveCurrencyUngatedAsync(username, platform, amount, reason, transactionType,
@@ -549,7 +614,7 @@ public class CurrencyService : ICurrencyService
         }
         finally
         {
-            gate.Release();
+            ReleaseAccountGate(gate);
         }
     }
 
@@ -800,8 +865,7 @@ public class CurrencyService : ICurrencyService
         var chatCanonicalUser = chatTarget?.Username ?? username;
         var chatCanonicalPlatform = chatTarget?.Platform ?? platform;
 
-        var chatGate = GetAccountGate(chatCanonicalUser, chatCanonicalPlatform);
-        await chatGate.WaitAsync();
+        var chatGate = await AcquireAccountGateAsync(chatCanonicalUser, chatCanonicalPlatform);
         try
         {
             var chatStampKey = HotPathStampKey(chatCanonicalUser, chatCanonicalPlatform);
@@ -863,7 +927,7 @@ public class CurrencyService : ICurrencyService
         }
         finally
         {
-            chatGate.Release();
+            ReleaseAccountGate(chatGate);
         }
     }
 
@@ -894,8 +958,7 @@ public class CurrencyService : ICurrencyService
         var watchCanonicalUser = watchTarget?.Username ?? username;
         var watchCanonicalPlatform = watchTarget?.Platform ?? platform;
 
-        var watchGate = GetAccountGate(watchCanonicalUser, watchCanonicalPlatform);
-        await watchGate.WaitAsync();
+        var watchGate = await AcquireAccountGateAsync(watchCanonicalUser, watchCanonicalPlatform);
         try
         {
             var userCurrency = await _dataService.GetUserCurrencyAsync(watchCanonicalUser, watchCanonicalPlatform);
@@ -931,7 +994,7 @@ public class CurrencyService : ICurrencyService
         }
         finally
         {
-            watchGate.Release();
+            ReleaseAccountGate(watchGate);
         }
     }
 
@@ -1072,8 +1135,7 @@ public class CurrencyService : ICurrencyService
         // Hold the account gate across the claimed-today check -> streak save ->
         // payout so two concurrent !daily commands cannot both pass the check
         // and double-claim (each bumping the streak twice).
-        var dailyGate = GetAccountGate(username, platform);
-        await dailyGate.WaitAsync();
+        var dailyGate = await AcquireAccountGateAsync(username, platform);
         try
         {
             var streak = await _dataService.GetViewerStreakAsync(username, platform);
@@ -1189,7 +1251,7 @@ public class CurrencyService : ICurrencyService
         }
         finally
         {
-            dailyGate.Release();
+            ReleaseAccountGate(dailyGate);
         }
     }
 
@@ -1261,8 +1323,7 @@ public class CurrencyService : ICurrencyService
             return;
         }
 
-        var firstGate = GetAccountGate(firstCanonicalUser, firstCanonicalPlatform);
-        await firstGate.WaitAsync();
+        var firstGate = await AcquireAccountGateAsync(firstCanonicalUser, firstCanonicalPlatform);
         try
         {
             if (_firstChatBonusKnown.ContainsKey(firstStampKey))
@@ -1295,7 +1356,7 @@ public class CurrencyService : ICurrencyService
         }
         finally
         {
-            firstGate.Release();
+            ReleaseAccountGate(firstGate);
         }
     }
 

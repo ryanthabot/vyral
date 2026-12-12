@@ -123,9 +123,65 @@ public class CurrencyAuctionService : ICurrencyAuctionService
         // concurrent bid read the same previous bidder).
         if (!string.IsNullOrEmpty(auction.CurrentBidder) && auction.CurrentBid > 0)
         {
-            await _currencyService.AddCurrencyAsync(
-                auction.CurrentBidder, auction.CurrentBidderPlatform ?? platform,
-                auction.CurrentBid, $"Auction outbid refund: {auction.ItemName}", "Refund");
+            var previousBidder = auction.CurrentBidder;
+            var previousPlatform = auction.CurrentBidderPlatform ?? platform;
+            var previousBid = auction.CurrentBid;
+
+            // AddCurrencyAsync reports failure by returning false (it never
+            // throws) — the bool MUST be checked (issue #130, same pattern as
+            // #92): overwriting the auction while the outbid refund silently
+            // failed would destroy the previous bidder's points with no
+            // retry left, because their bid would no longer be recorded.
+            bool refunded;
+            try
+            {
+                refunded = await _currencyService.AddCurrencyAsync(
+                    previousBidder, previousPlatform,
+                    previousBid, $"Auction outbid refund: {auction.ItemName}", "Refund");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogCritical(ex,
+                    "CRITICAL: outbid refund of {PreviousBid} to {PreviousBidder} ({PreviousPlatform}) threw for '{ItemName}' — compensating the new bidder, auction left unchanged",
+                    previousBid, previousBidder, previousPlatform, auction.ItemName);
+                refunded = false;
+            }
+
+            if (!refunded)
+            {
+                _logger.LogCritical(
+                    "CRITICAL: outbid refund of {PreviousBid} to {PreviousBidder} ({PreviousPlatform}) failed for '{ItemName}' after deducting {Amount} from {Username} ({Platform}) — compensating the new bidder, auction left unchanged so the bid stays retryable",
+                    previousBid, previousBidder, previousPlatform, auction.ItemName, amount, username, platform);
+
+                // Compensate: hand the new bidder their deduction back so the
+                // failed bid leaves every balance and the stored auction
+                // exactly as they were. If the compensation also fails the
+                // bidder is out the amount — CRITICAL-logged for manual
+                // adjustment, never silently claimed as placed.
+                bool compensated;
+                try
+                {
+                    compensated = await _currencyService.AddCurrencyAsync(
+                        username, platform, amount,
+                        $"Auction bid refund (outbid refund failed): {auction.ItemName}", "Refund");
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogCritical(ex,
+                        "CRITICAL: compensation refund of {Amount} to {Username} ({Platform}) threw after the outbid refund failed for '{ItemName}' — manual adjustment may be needed",
+                        amount, username, platform, auction.ItemName);
+                    compensated = false;
+                }
+
+                if (!compensated)
+                {
+                    _logger.LogCritical(
+                        "CRITICAL: compensation refund of {Amount} to {Username} ({Platform}) failed after the outbid refund failed for '{ItemName}' — manual adjustment may be needed",
+                        amount, username, platform, auction.ItemName);
+                }
+
+                return (false, "Bid failed — please try again in a moment.");
+            }
         }
 
         // Update auction
@@ -216,19 +272,83 @@ public class CurrencyAuctionService : ICurrencyAuctionService
             if (auction == null || auction.Status != "Active")
                 return false;
 
-            // Refund current bidder
-            if (!string.IsNullOrEmpty(auction.CurrentBidder) && auction.CurrentBid > 0)
-            {
-                await _currencyService.AddCurrencyAsync(
-                    auction.CurrentBidder, auction.CurrentBidderPlatform ?? "Unknown",
-                    auction.CurrentBid, $"Auction cancelled refund: {auction.ItemName}", "Refund");
-            }
-
+            // Claim the cancellation FIRST (same pattern as redemption
+            // Reject, issue #92): the status save is the claim — if it
+            // throws, nothing was refunded and the cancel stays retryable
+            // without minting a second refund. The refund happens only
+            // after the claim is durable; on refund failure the claim is
+            // reverted to Active so the cancel stays retryable.
+            var previousStatus = auction.Status;
             auction.Status = "Cancelled";
             auction.UpdatedAt = DateTime.UtcNow;
-            await _dataService.SaveCurrencyAuctionAsync(auction);
+            try
+            {
+                await _dataService.SaveCurrencyAuctionAsync(auction);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex,
+                    "Failed to save cancellation for auction {AuctionId} — no refund issued, retry is safe",
+                    auctionId);
+                return false;
+            }
 
-            _logger.LogInformation("Auction {AuctionId} cancelled, bidder refunded", auctionId);
+            // Refund the current bidder. AddCurrencyAsync reports failure by
+            // returning false (it never throws) — the bool MUST be checked
+            // (issue #130): never claim "refunded" for a credit that did not
+            // land, and never leave the auction Cancelled with the bidder
+            // silently out their bid when a retry could still pay them.
+            var refundedBidder = false;
+            if (!string.IsNullOrEmpty(auction.CurrentBidder) && auction.CurrentBid > 0)
+            {
+                bool refunded;
+                try
+                {
+                    refunded = await _currencyService.AddCurrencyAsync(
+                        auction.CurrentBidder, auction.CurrentBidderPlatform ?? "Unknown",
+                        auction.CurrentBid, $"Auction cancelled refund: {auction.ItemName}", "Refund");
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogCritical(ex,
+                        "CRITICAL: cancel refund of {Bid} to {Bidder} threw for auction {AuctionId} ('{ItemName}') — reverting the cancellation claim",
+                        auction.CurrentBid, auction.CurrentBidder, auctionId, auction.ItemName);
+                    refunded = false;
+                }
+
+                if (!refunded)
+                {
+                    _logger.LogCritical(
+                        "CRITICAL: cancel refund of {Bid} to {Bidder} ({Platform}) failed for auction {AuctionId} ('{ItemName}') — reverting to {PreviousStatus} so the cancellation stays retryable",
+                        auction.CurrentBid, auction.CurrentBidder, auction.CurrentBidderPlatform ?? "Unknown",
+                        auctionId, auction.ItemName, previousStatus);
+
+                    auction.Status = previousStatus;
+                    auction.UpdatedAt = DateTime.UtcNow;
+                    try
+                    {
+                        await _dataService.SaveCurrencyAuctionAsync(auction);
+                    }
+                    catch (Exception revertEx)
+                    {
+                        _logger.LogCritical(revertEx,
+                            "CRITICAL: could not revert auction {AuctionId} after its cancel refund failed — row is Cancelled without a refund, manual adjustment may be needed",
+                            auctionId);
+                    }
+                    return false;
+                }
+
+                refundedBidder = true;
+            }
+
+            if (refundedBidder)
+            {
+                _logger.LogInformation("Auction {AuctionId} cancelled, bidder refunded", auctionId);
+            }
+            else
+            {
+                _logger.LogInformation("Auction {AuctionId} cancelled (no bidder to refund)", auctionId);
+            }
             return true;
         }
         finally
