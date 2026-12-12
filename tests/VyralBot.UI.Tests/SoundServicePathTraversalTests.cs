@@ -2,7 +2,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using VyralBot.Core.Models;
@@ -606,6 +608,127 @@ public class SoundServicePathTraversalTests : IDisposable
         await Assert.ThrowsAsync<ArgumentException>(() => svc.UploadSoundAsync(source, "dir-escaping.wav"));
 
         Assert.Empty(Directory.GetFileSystemEntries(outsideDir));
+    }
+
+    // ===== Issue #114: true mklink /J junctions (not .NET symlinks) =====
+
+    // Junctions are a distinct reparse-point flavour from the symlinks
+    // above (created by mklink /J, common from relocated profile folders
+    // and sync tools). SoundService's component-wise resolution reads
+    // DirectoryInfo.LinkTarget, which surfaces junctions too — these pins
+    // prove that against a real junction. Graceful skip only where the
+    // OS denies link creation (same convention as the symlink helpers).
+    private static bool TryCreateJunction(string linkPath, string targetPath)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linkPath}\" \"{targetPath}\"")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            };
+            using var process = Process.Start(psi)!;
+            if (!process.WaitForExit(10000))
+            {
+                return false;
+            }
+
+            return process.ExitCode == 0 && Directory.Exists(linkPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
+    }
+
+    private string CreateOutsideDirWithFile()
+    {
+        var outsideDir = Path.Combine(_profileDir, "outside-dir");
+        Directory.CreateDirectory(outsideDir);
+        File.WriteAllText(Path.Combine(outsideDir, "outside.wav"), "outside");
+        return outsideDir;
+    }
+
+    [Fact]
+    public async Task UploadSoundAsync_JunctionNamedAsSound_ThrowsAndOutsideUnchanged()
+    {
+        // A junction entry named like a sound, pointing at an outside
+        // directory: copying through it would write outside the library.
+        var svc = CreateService();
+        var outsideDir = CreateOutsideDirWithFile();
+        var link = Path.Combine(_soundsDir, "escaping-junction.wav");
+        if (!TryCreateJunction(link, outsideDir)) return;
+
+        var source = NewSourceFile();
+        await Assert.ThrowsAsync<ArgumentException>(() => svc.UploadSoundAsync(source, "escaping-junction.wav"));
+
+        Assert.Equal(
+            new[] { "outside.wav" },
+            Directory.GetFiles(outsideDir).Select(Path.GetFileName).OrderBy(n => n, StringComparer.Ordinal).ToArray());
+    }
+
+    [Fact]
+    public async Task ViaJunctionToOutside_RejectedOnExistsPlayDeleteUpload()
+    {
+        // sounds/via-junction.wav -> sounds/jdir/outside.wav with jdir a
+        // real junction to outsideDir: the final component is a plain
+        // file, so only component-wise resolution sees the escape.
+        var svc = CreateService();
+        var outsideDir = CreateOutsideDirWithFile();
+        var junction = Path.Combine(_soundsDir, "jdir");
+        if (!TryCreateJunction(junction, outsideDir)) return;
+        if (CreateSoundSymlink(
+                "via-junction.wav",
+                Path.Combine(_soundsDir, "jdir", "outside.wav")) is null) return;
+
+        var outside = Path.Combine(outsideDir, "outside.wav");
+        var diag = new DirectoryInfo(junction).LinkTarget;
+
+        Assert.False(svc.SoundFileExists("via-junction.wav"), $"junction LinkTarget='{diag ?? "<null>"}' must resolve outside the library");
+
+        await svc.PlaySoundFileAsync("via-junction.wav");
+        Assert.Empty(_broadcasts);
+
+        Assert.False(await svc.DeleteSoundAsync("via-junction.wav"));
+        Assert.Equal("outside", File.ReadAllText(outside));
+
+        var source = NewSourceFile();
+        await Assert.ThrowsAsync<ArgumentException>(() => svc.UploadSoundAsync(source, "via-junction.wav"));
+        Assert.Equal("outside", File.ReadAllText(outside));
+    }
+
+    [Fact]
+    public async Task ViaJunctionToInside_KeepsWorking()
+    {
+        // Control: a file link whose target passes through a junction
+        // that stays inside the library must keep resolving.
+        var svc = CreateService();
+        var realDir = Path.Combine(_soundsDir, "realdir");
+        Directory.CreateDirectory(realDir);
+        File.WriteAllText(Path.Combine(realDir, "inside.wav"), "inside");
+        if (!TryCreateJunction(Path.Combine(_soundsDir, "jinside"), realDir)) return;
+        if (CreateSoundSymlink(
+                "via-inside-junction.wav",
+                Path.Combine(_soundsDir, "jinside", "inside.wav")) is null) return;
+
+        Assert.True(svc.SoundFileExists("via-inside-junction.wav"));
+
+        // Re-bind the capture immediately before playing: the junction
+        // creation above widens the window in which a parallel test
+        // starting the real web server (WebServerService assigns
+        // AudioWebSocketBroadcaster.BroadcastAsync) could steal the
+        // broadcast from this test's ctor-installed capture.
+        AudioWebSocketBroadcaster.BroadcastAsync = json =>
+        {
+            _broadcasts.Add(json);
+            return Task.CompletedTask;
+        };
+        await svc.PlaySoundFileAsync("via-inside-junction.wav");
+        var json = Assert.Single(_broadcasts);
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal("via-inside-junction.wav", doc.RootElement.GetProperty("sound").GetString());
     }
 
     // ===== Valid plain names keep working unchanged =====
