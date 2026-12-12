@@ -456,7 +456,9 @@ public class CurrencyService : ICurrencyService
 
             await _dataService.SaveUserCurrencyAsync(userCurrency);
 
-            // Log transaction
+            // Log transaction. Isolated (see RecordCurrencyTransactionAsync):
+            // the balance above has already persisted, so an audit-row failure
+            // must never be reported to the caller as a failed add.
             var transaction = new CurrencyTransaction
             {
                 Username = username,
@@ -468,7 +470,7 @@ public class CurrencyService : ICurrencyService
                 BalanceAfter = userCurrency.Balance,
                 Timestamp = DateTime.UtcNow
             };
-            await _dataService.SaveCurrencyTransactionAsync(transaction);
+            await RecordCurrencyTransactionAsync(transaction);
 
             // W2T5: append the per-platform ledger delta under the canonical
             // (pool-owner) viewer identity, tagged with the ORIGINAL earn
@@ -548,7 +550,9 @@ public class CurrencyService : ICurrencyService
 
             await _dataService.SaveUserCurrencyAsync(userCurrency);
 
-            // Log transaction
+            // Log transaction. Isolated (see RecordCurrencyTransactionAsync):
+            // the balance above has already persisted, so an audit-row failure
+            // must never be reported to the caller as a failed remove.
             var transaction = new CurrencyTransaction
             {
                 Username = username,
@@ -560,7 +564,7 @@ public class CurrencyService : ICurrencyService
                 BalanceAfter = userCurrency.Balance,
                 Timestamp = DateTime.UtcNow
             };
-            await _dataService.SaveCurrencyTransactionAsync(transaction);
+            await RecordCurrencyTransactionAsync(transaction);
 
             // W2T5: append the per-platform ledger delta under the canonical
             // (pool-owner) viewer identity, tagged with the ORIGINAL spend
@@ -578,6 +582,29 @@ public class CurrencyService : ICurrencyService
         {
             _logger.LogError(ex, "Failed to remove currency from {Username} ({Platform})", username, platform);
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Appends the CurrencyTransaction audit row for a balance change that has
+    /// ALREADY been saved. Never throws: a transaction-log failure must never
+    /// change the result reported to the caller, because the balance moved —
+    /// a false report makes TransferCurrencyAsync mint points (credit leg) or
+    /// destroy them (debit leg). Mirrors <see cref="RecordPlatformLedgerDeltaAsync"/>,
+    /// which runs after the same balance save with the same isolation. The lost
+    /// audit row is logged at warning so the gap stays discoverable.
+    /// </summary>
+    private async Task RecordCurrencyTransactionAsync(CurrencyTransaction transaction)
+    {
+        try
+        {
+            await _dataService.SaveCurrencyTransactionAsync(transaction);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Currency transaction log failed for {Username} ({Platform}) amount {Amount} ({TransactionType}) — the balance was already saved",
+                transaction.Username, transaction.Platform, transaction.Amount, transaction.TransactionType);
         }
     }
 
