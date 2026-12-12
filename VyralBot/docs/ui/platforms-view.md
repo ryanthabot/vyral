@@ -9,9 +9,10 @@ XAML view for platform connection management.
 - **DataContext:** `PlatformsViewModel`
 
 ## Features
-- Platform selection grid (Twitch, Kick)
+- Platform selection grid (Twitch, Kick, YouTube, Discord, TikTok/Facebook/Rumble Coming Soon, OBS)
 - OAuth setup wizard integration (TwitchWebSetupView, KickWebSetupView)
-- Connection status display
+- Connection status display — bound to live state (`*Status` / `Is*Connected` from `PlatformConnectionService.IsPlatformConnected` via `ResolveLiveStatus` in PlatformsViewModel: "Connected", "Configured — not connected", "Error — not connected", "Not connected"); never the DB row alone, and no static permission checklists (issue #97)
+- OBS grid card routes to the embedded OBS page (Window `NavigateToObsCommand`); TikTok is Coming Soon with no chat pipeline claim
 - Connect/disconnect buttons
 
 ## All Files

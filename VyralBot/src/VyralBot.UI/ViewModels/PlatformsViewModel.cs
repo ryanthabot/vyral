@@ -10,6 +10,7 @@ using VyralBot.Integrations.Kick;
 using VyralBot.Integrations.YouTube;
 using VyralBot.Integrations.Discord;
 using VyralBot.Core.Services.Profiles;
+using VyralBot.UI.Services;
 
 namespace VyralBot.UI.ViewModels;
 
@@ -33,6 +34,7 @@ public partial class PlatformsViewModel : ViewModelBase
     private readonly IDiscordService _discordService;
     private readonly IDiscordBotManager _discordBotManager;
     private readonly IProfileService _profileService;
+    private readonly PlatformConnectionService _connectionService;
 
     private Func<Task>? _onPlatformConnectionChanged;
     private Func<Task>? _onNavigateToPlatforms;
@@ -227,7 +229,8 @@ public partial class PlatformsViewModel : ViewModelBase
         DiscordWebSetupViewModel discordWebSetupViewModel,
         IDiscordService discordService,
         IDiscordBotManager discordBotManager,
-        IProfileService profileService)
+        IProfileService profileService,
+        PlatformConnectionService connectionService)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _dataService = dataService ?? throw new ArgumentNullException(nameof(dataService));
@@ -244,6 +247,7 @@ public partial class PlatformsViewModel : ViewModelBase
         _discordService = discordService ?? throw new ArgumentNullException(nameof(discordService));
         _discordBotManager = discordBotManager ?? throw new ArgumentNullException(nameof(discordBotManager));
         _profileService = profileService ?? throw new ArgumentNullException(nameof(profileService));
+        _connectionService = connectionService ?? throw new ArgumentNullException(nameof(connectionService));
 
         // Subscribe to setup completion events
         _webSetupViewModel.SetupCompleted += OnSetupCompleted;
@@ -258,6 +262,33 @@ public partial class PlatformsViewModel : ViewModelBase
         // DI singleton, so the handler lives for the app like the others.
         _discordBotManager.BotsChanged += OnDiscordBotsChanged;
     }
+
+    /// <summary>
+    /// Resolves a platform card's status from LIVE truth first
+    /// (<see cref="PlatformConnectionService.IsPlatformConnected"/>), falling
+    /// back to the persisted row only to distinguish "Configured — not
+    /// connected" (credentials stored, service down / token expired) and
+    /// "Error" from plain "Not connected". The DB row's Status alone is never
+    /// echoed as Connected — an expired token or dead service must not render
+    /// as operational (issue #97).
+    /// </summary>
+    private (bool IsConnected, string Status) ResolveLiveStatus(string platformName, Platform? platform)
+    {
+        if (_connectionService.IsPlatformConnected(platformName))
+            return (true, "Connected");
+
+        if (string.Equals(platform?.Status, "Error", StringComparison.OrdinalIgnoreCase))
+            return (false, "Error — not connected");
+
+        var isConfigured = platform != null && !string.IsNullOrEmpty(platform.AccessToken);
+        return isConfigured
+            ? (false, "Configured — not connected")
+            : (false, "Not connected");
+    }
+
+    /// <summary>True when credentials are stored, so the connection card (with Reconnect) is the right destination instead of the setup wizard.</summary>
+    private static bool HasStoredCredentials(Platform? platform)
+        => platform != null && !string.IsNullOrEmpty(platform.AccessToken);
 
     /// <summary>
     /// A managed Discord bot started/stopped/changed: re-resolve the Discord
@@ -321,13 +352,12 @@ public partial class PlatformsViewModel : ViewModelBase
                 return;
             }
 
-            // Nothing connected live: fall back to the Platform row as before.
+            // Nothing connected live: resolve from live truth + configured
+            // credentials — a stale "Connected" DB row must not show connected.
             var platform = await _dataService.GetPlatformByNameAsync("Discord");
-            IsDiscordConnected = platform?.Status == "Connected"
-                && !string.IsNullOrEmpty(platform?.AccessToken);
-            DiscordStatus = platform == null
-                ? "Disconnected"
-                : (IsDiscordConnected ? "Connected" : (platform.Status ?? "Disconnected"));
+            var (isConnected, status) = ResolveLiveStatus("Discord", platform);
+            IsDiscordConnected = isConnected;
+            DiscordStatus = status;
             DiscordUsername = platform?.Username ?? string.Empty;
         }
         catch (Exception ex)
@@ -577,22 +607,21 @@ public partial class PlatformsViewModel : ViewModelBase
     {
         try
         {
-            // Check Twitch status
+            // Twitch/Kick/Discord/TikTok: LIVE service state is the source of
+            // truth (see ResolveLiveStatus) — the DB row can still claim
+            // "Connected" after a failed auto-connect or an expired token.
             var twitchPlatform = await _dataService.GetPlatformByNameAsync("Twitch");
             if (twitchPlatform != null)
             {
-                IsTwitchConnected = twitchPlatform.Status == "Connected";
-                TwitchStatus = twitchPlatform.Status ?? "Disconnected";
+                (IsTwitchConnected, TwitchStatus) = ResolveLiveStatus("Twitch", twitchPlatform);
                 TwitchUsername = twitchPlatform.Username ?? string.Empty;
                 TwitchChannel = twitchPlatform.Username ?? string.Empty;
             }
 
-            // Check Kick status
             var kickPlatform = await _dataService.GetPlatformByNameAsync("Kick");
             if (kickPlatform != null)
             {
-                IsKickConnected = kickPlatform.Status == "Connected";
-                KickStatus = kickPlatform.Status ?? "Disconnected";
+                (IsKickConnected, KickStatus) = ResolveLiveStatus("Kick", kickPlatform);
                 KickUsername = kickPlatform.Username ?? string.Empty;
             }
 
@@ -615,13 +644,13 @@ public partial class PlatformsViewModel : ViewModelBase
                 }
                 else
                 {
-                    IsYouTubeConnected = youtubePlatform.Status == "Connected";
-                    YoutubeStatus = youtubePlatform.Status ?? "Disconnected";
+                    (IsYouTubeConnected, YoutubeStatus) = ResolveLiveStatus("YouTube", youtubePlatform);
 
                     // Row says Connected but the live service is down (e.g. the app
                     // exited before the service started): converge by reconnecting
-                    // from the stored credentials in the background.
-                    if (IsYouTubeConnected && !string.IsNullOrEmpty(youtubePlatform.AccessToken))
+                    // from the stored credentials in the background. The reconnect
+                    // flips the status to Connected only on real success.
+                    if (youtubePlatform.Status == "Connected" && !string.IsNullOrEmpty(youtubePlatform.AccessToken))
                     {
                         _logger.LogInformation("YouTube row is Connected but the chat service is down — reconnecting from stored credentials");
                         _ = ReconnectYouTubeFromStoredCredentialsAsync(youtubePlatform);
@@ -630,22 +659,20 @@ public partial class PlatformsViewModel : ViewModelBase
                 YoutubeUsername = youtubePlatform.Username ?? string.Empty;
             }
 
-            // Check TikTok status
+            // TikTok has no live pipeline at all: a legacy DB row claiming
+            // "Connected" must never render as connected/operational.
             var tiktokPlatform = await _dataService.GetPlatformByNameAsync("TikTok");
             if (tiktokPlatform != null)
             {
-                IsTikTokConnected = tiktokPlatform.Status == "Connected";
-                TiktokStatus = tiktokPlatform.Status ?? "Disconnected";
+                IsTikTokConnected = false;
+                TiktokStatus = "Coming Soon";
                 TiktokUsername = tiktokPlatform.Username ?? string.Empty;
             }
 
-            // Check Discord status
             var discordPlatform = await _dataService.GetPlatformByNameAsync("Discord");
             if (discordPlatform != null)
             {
-                // Only treat Discord as connected when a real bot token is present
-                IsDiscordConnected = discordPlatform.Status == "Connected" && !string.IsNullOrEmpty(discordPlatform.AccessToken);
-                DiscordStatus = discordPlatform.Status ?? "Disconnected";
+                (IsDiscordConnected, DiscordStatus) = ResolveLiveStatus("Discord", discordPlatform);
                 DiscordUsername = discordPlatform.Username ?? string.Empty;
             }
 
@@ -696,13 +723,15 @@ public partial class PlatformsViewModel : ViewModelBase
         {
             _logger.LogInformation("SelectTwitch called");
 
-            // Check database first
+            // Configured (credentials stored) opens the connection card, which
+            // shows the LIVE status and offers Reconnect — the DB row's stale
+            // Status must not send a configured-but-offline user back to setup.
             var platform = await _dataService.GetPlatformByNameAsync("Twitch");
-            var isConnected = platform != null && platform.Status == "Connected";
+            var isConfigured = HasStoredCredentials(platform);
 
-            _logger.LogInformation("Platform check: Exists={Exists}, Connected={Connected}", platform != null, isConnected);
+            _logger.LogInformation("Platform check: Exists={Exists}, Configured={Configured}", platform != null, isConfigured);
 
-            if (!isConnected)
+            if (!isConfigured)
             {
                 _logger.LogInformation("Showing Twitch setup");
                 ShowPlatformSelection = false;
@@ -801,8 +830,7 @@ public partial class PlatformsViewModel : ViewModelBase
             {
                 TwitchUsername = platform.Username ?? string.Empty;
                 TwitchChannel = platform.Username ?? string.Empty;
-                IsTwitchConnected = platform.Status == "Connected";
-                TwitchStatus = platform.Status;
+                (IsTwitchConnected, TwitchStatus) = ResolveLiveStatus("Twitch", platform);
 
                 _logger.LogInformation("Loaded Twitch account from database - Username: {Username}", TwitchUsername);
 
@@ -816,6 +844,8 @@ public partial class PlatformsViewModel : ViewModelBase
                         if (string.IsNullOrEmpty(platform.AccessToken))
                         {
                             _logger.LogWarning("No access token found, cannot connect to Twitch");
+                            IsTwitchConnected = false;
+                            TwitchStatus = "Not connected";
                             return;
                         }
 
@@ -836,12 +866,16 @@ public partial class PlatformsViewModel : ViewModelBase
                         }
 
                         _logger.LogInformation("Successfully auto-connected to Twitch IRC for #{Channel}", TwitchChannel);
-                        TwitchStatus = $"Connected to #{TwitchChannel}";
+                        IsTwitchConnected = _connectionService.IsPlatformConnected("Twitch");
+                        TwitchStatus = IsTwitchConnected
+                            ? $"Connected to #{TwitchChannel}"
+                            : "Configured — not connected";
                     }
                     catch (Exception ex)
                     {
                         _logger.LogError(ex, "Error auto-connecting to Twitch IRC");
-                        TwitchStatus = "Connected (Chat offline)";
+                        IsTwitchConnected = false;
+                        TwitchStatus = "Configured — not connected";
                     }
                 }
             }
@@ -1177,13 +1211,12 @@ public partial class PlatformsViewModel : ViewModelBase
         {
             _logger.LogInformation("SelectKick called");
 
-            // Check database first
             var platform = await _dataService.GetPlatformByNameAsync("Kick");
-            var isConnected = platform != null && platform.Status == "Connected";
+            var isConfigured = HasStoredCredentials(platform);
 
-            _logger.LogInformation("Kick platform check: Exists={Exists}, Connected={Connected}", platform != null, isConnected);
+            _logger.LogInformation("Kick platform check: Exists={Exists}, Configured={Configured}", platform != null, isConfigured);
 
-            if (!isConnected)
+            if (!isConfigured)
             {
                 _logger.LogInformation("Showing Kick setup");
                 ShowPlatformSelection = false;
@@ -1220,8 +1253,7 @@ public partial class PlatformsViewModel : ViewModelBase
             if (platform != null)
             {
                 KickUsername = platform.Username ?? string.Empty;
-                IsKickConnected = platform.Status == "Connected";
-                KickStatus = platform.Status;
+                (IsKickConnected, KickStatus) = ResolveLiveStatus("Kick", platform);
 
                 _logger.LogInformation("Loaded Kick account from database - Username: {Username}", KickUsername);
 
@@ -1235,6 +1267,7 @@ public partial class PlatformsViewModel : ViewModelBase
                         if (string.IsNullOrEmpty(platform.AccessToken) || string.IsNullOrEmpty(platform.UserId))
                         {
                             _logger.LogWarning("Cannot auto-connect - missing access token or user ID");
+                            IsKickConnected = false;
                             KickStatus = "Setup Required";
                             return;
                         }
@@ -1282,11 +1315,15 @@ public partial class PlatformsViewModel : ViewModelBase
                         }
 
                         _logger.LogInformation("Successfully auto-connected to Kick for channel {Channel}", KickUsername);
-                        KickStatus = $"Connected to {KickUsername}";
+                        IsKickConnected = _connectionService.IsPlatformConnected("Kick");
+                        KickStatus = IsKickConnected
+                            ? $"Connected to {KickUsername}"
+                            : "Configured — not connected";
                     }
                     catch (Exception ex)
                     {
                         _logger.LogError(ex, "Error auto-connecting to Kick");
+                        IsKickConnected = false;
                         KickStatus = "Error connecting";
                     }
                 }
@@ -1549,9 +1586,9 @@ public partial class PlatformsViewModel : ViewModelBase
         {
             _logger.LogInformation("SelectYouTube called");
             var platform = await _dataService.GetPlatformByNameAsync("YouTube");
-            var isConnected = platform != null && platform.Status == "Connected";
+            var isConfigured = HasStoredCredentials(platform);
 
-            if (!isConnected)
+            if (!isConfigured)
             {
                 _logger.LogInformation("Showing YouTube setup");
                 ShowPlatformSelection = false;
@@ -1595,8 +1632,7 @@ public partial class PlatformsViewModel : ViewModelBase
                 }
                 else
                 {
-                    IsYouTubeConnected = platform.Status == "Connected";
-                    YoutubeStatus = platform.Status;
+                    (IsYouTubeConnected, YoutubeStatus) = ResolveLiveStatus("YouTube", platform);
                 }
                 _logger.LogInformation("Loaded YouTube account from database - Username: {Username}", YoutubeUsername);
             }
@@ -1738,24 +1774,16 @@ public partial class PlatformsViewModel : ViewModelBase
         try
         {
             _logger.LogInformation("SelectTikTok called");
-            var platform = await _dataService.GetPlatformByNameAsync("TikTok");
-            var isConnected = platform != null && platform.Status == "Connected";
 
-            if (!isConnected)
-            {
-                // Coming-soon stub (mirrors SelectFacebookAsync/SelectRumbleAsync
-                // below): TikTok stream/OAuth connect is not implemented — the
-                // TikTokWebSetup wizard is a dead end, so never open it from this
-                // card. There is also NO TikTok chat pipeline (no service, no
-                // receive path, no send) — do not claim chat works anywhere.
-                await Task.CompletedTask;
-                _logger.LogInformation("TikTok integration is coming soon — setup wizard not opened");
-                StatusMessage = "TikTok integration is coming soon — chat is not available yet.";
-            }
-            else
-            {
-                await ShowTikTokConnectionAsync();
-            }
+            // Coming-soon stub for EVERY row, including a legacy DB row claiming
+            // "Connected": TikTok stream/OAuth connect is not implemented — the
+            // TikTokWebSetup wizard is a dead end, so never open it from this
+            // card, and never show the fake-operational connection section.
+            // There is also NO TikTok chat pipeline (no service, no receive
+            // path, no send) — do not claim chat works anywhere.
+            await Task.CompletedTask;
+            _logger.LogInformation("TikTok integration is coming soon — setup wizard not opened");
+            StatusMessage = "TikTok integration is coming soon — chat is not available yet.";
         }
         catch (Exception ex)
         {
@@ -1775,8 +1803,10 @@ public partial class PlatformsViewModel : ViewModelBase
             if (platform != null)
             {
                 TiktokUsername = platform.Username ?? string.Empty;
-                IsTikTokConnected = platform.Status == "Connected";
-                TiktokStatus = platform.Status;
+                // No TikTok pipeline exists: a legacy "Connected" row is not a
+                // live connection and must not render as one.
+                IsTikTokConnected = false;
+                TiktokStatus = "Coming Soon";
                 _logger.LogInformation("Loaded TikTok account from database - Username: {Username}", TiktokUsername);
             }
         }
@@ -1914,10 +1944,10 @@ public partial class PlatformsViewModel : ViewModelBase
         {
             _logger.LogInformation("SelectDiscord called");
             var platform = await _dataService.GetPlatformByNameAsync("Discord");
-            // Only treat as connected when a real bot token is saved (wizard validates before saving)
-            var isConnected = platform != null && platform.Status == "Connected" && !string.IsNullOrEmpty(platform.AccessToken);
+            // Configured = a real bot token is saved (wizard validates before saving)
+            var isConfigured = HasStoredCredentials(platform);
 
-            if (!isConnected)
+            if (!isConfigured)
             {
                 if (_onOpenDiscordSetup != null)
                 {
@@ -1965,9 +1995,7 @@ public partial class PlatformsViewModel : ViewModelBase
             if (platform != null)
             {
                 DiscordUsername = platform.Username ?? string.Empty;
-                // The wizard only saves Status="Connected" when a real bot token was validated
-                IsDiscordConnected = platform.Status == "Connected" && !string.IsNullOrEmpty(platform.AccessToken);
-                DiscordStatus = IsDiscordConnected ? "Connected" : (platform.Status ?? "Disconnected");
+                (IsDiscordConnected, DiscordStatus) = ResolveLiveStatus("Discord", platform);
                 _logger.LogInformation("Loaded Discord account from database - Username: {Username}, Status: {Status}", DiscordUsername, platform.Status);
 
                 // Auto-connect the bot service if the row is marked Connected with a real token
