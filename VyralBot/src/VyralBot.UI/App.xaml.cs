@@ -758,8 +758,11 @@ public partial class App : Application
                         // fail closed at the filter (issue #144): during a
                         // resolution outage ordinary chatter is dropped here
                         // and only !mod/streamfx attempts are forwarded
-                        // fault-flagged (generic engine failure reply, nothing
-                        // executed); a throwing AcceptsCommandsAsync is wrapped
+                        // fault-flagged (nothing executed; the engine's
+                        // generic fault reply is !mod-only since issue #168 —
+                        // plain stream-effect verbs are owned solely by the
+                        // router subscriber, so the engine stays silent for
+                        // them); a throwing AcceptsCommandsAsync is wrapped
                         // the same way instead of faulting this subscriber.
                         var decision = await VyralBot.Core.Services.Moderation.ModChannelFilter.DecideAsync(
                             e.Message, e.ChannelId, e.BotId ?? "",
