@@ -173,32 +173,46 @@ public class IntegrationWave8TimerGatingTests
     {
         var h = new TimerHarness(minimumMessages: 1);
         await h.StartAsync();
-        var release = new ManualResetEventSlim(false);
+        // Async gate: handlers await the release signal instead of blocking
+        // their EventBus threadpool threads on it. The EventBus still holds
+        // each handler's semaphore slot across the await, so all four slots
+        // stay occupied (the chat handler queues behind them) while no
+        // thread is blocked waiting.
+        var gateRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var entered = 0;
         var gateSubscriptionIds = new List<Guid>();
         try
         {
             for (var i = 0; i < 4; i++)
             {
-                gateSubscriptionIds.Add(await h.Bus.SubscribeAsync<GateHolderEvent>(_ =>
+                gateSubscriptionIds.Add(await h.Bus.SubscribeAsync<GateHolderEvent>(async _ =>
                 {
-                    Interlocked.Increment(ref entered);
-                    release.Wait();
-                    return Task.CompletedTask;
+                    if (Interlocked.Increment(ref entered) >= 4)
+                    {
+                        allEntered.TrySetResult();
+                    }
+
+                    await gateRelease.Task;
                 }));
             }
 
             await h.Bus.PublishAsync(new GateHolderEvent { Source = "TimerGatingRegression" });
-            Assert.True(
-                SpinWait.SpinUntil(() => Volatile.Read(ref entered) >= 4, TimeSpan.FromSeconds(10)),
-                "gated handlers never entered");
+            try
+            {
+                await allEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch (TimeoutException)
+            {
+                Assert.Fail("gated handlers never entered");
+            }
 
             // The service handler for this message queues behind the held
             // semaphore slots, so the publish signal cannot complete until
             // the release below — ~6s later, past the old 5s deadline.
             var publishTask = h.PublishChatAsync("viewer_one", "hello");
             await Task.Delay(TimeSpan.FromSeconds(6));
-            release.Set();
+            gateRelease.TrySetResult();
             await publishTask;
 
             await TickAsync(h.Service);
@@ -207,7 +221,7 @@ public class IntegrationWave8TimerGatingTests
         }
         finally
         {
-            release.Set();
+            gateRelease.TrySetResult();
             foreach (var subscriptionId in gateSubscriptionIds)
             {
                 h.Bus.Unsubscribe(subscriptionId);

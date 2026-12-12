@@ -344,8 +344,6 @@ public class TunnelHostGateMiddlewareTests
     [Fact]
     public async Task TunnelHost_ForwardedHostSpoof_IsIgnored()
     {
-        // The gate reads only the real Host authority: a tunnel client
-        // claiming X-Forwarded-Host: localhost must not be waved through.
         var (status, nextCalled, _) = await InvokeAsync("abc123.ngrok-free.app", "/chatfeed/data", forwardedHost: "localhost");
 
         Assert.Equal(403, status);
