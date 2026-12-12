@@ -27,15 +27,16 @@ Custom Twitch integration using LightweightTwitchIrc (custom WebSocket IRC clien
 - **Namespace:** `VyralBot.Integrations.Twitch`
 - **Class:** `TwitchService : ITwitchService, IDisposable`
 - **Constructor params:** `ILogger<TwitchService>`, `ILoggerFactory`, `IEventBus`, `TwitchOAuthService`, `IChatMessageStore?` (optional), `IDataService?` (optional), `ITwitchEventSubService?` (optional)
-- **Private fields:** `LightweightTwitchIrc? _client`, `string? _channel/_botUsername/_accessToken/_refreshToken`, `bool _disposed/_intentionalDisconnect`, `CancellationTokenSource? _reconnectCts`, `Platform? _platform`
+- **Private fields:** `LightweightTwitchIrc? _client`, `string? _channel/_botUsername/_accessToken/_refreshToken`, `bool _disposed/_intentionalDisconnect`, `CancellationTokenSource? _reconnectCts`, `int _reconnectLoopRunning` (single-flight guard, #107), `Platform? _platform`
 - **ConnectAsync (4-param overload):**
   - Creates `LightweightTwitchIrc` instance
   - Wires up event handlers (Connected, Disconnected, AuthenticationFailed, MessageReceived)
   - Calls `_client.ConnectAsync()` then connects `ITwitchEventSubService` if available
 - **Event handling:**
   - `OnConnected` — logging
-  - `OnAuthenticationFailed` → `RefreshAndReconnectAsync()` (uses TwitchOAuthService to refresh)
-  - `OnDisconnected` → `ReconnectAsync()` with exponential backoff (max 5 retries, up to 30 seconds)
+  - `OnAuthenticationFailed` → `RefreshAndReconnectAsync()` (uses TwitchOAuthService to refresh); early-outs on intentional disconnect/disposed (#208)
+  - `OnDisconnected` → `ReconnectAsync()` with exponential backoff (max 5 retries, up to 30 seconds); early-outs on intentional disconnect/disposed
+  - Both paths are single-flight (#107) and run on a token captured before dispatch (#208) — see `services/twitch-service.md`
   - `OnMessageReceived` → publishes `TwitchChatMessageEvent` to EventBus, stores in `IChatMessageStore` (respects `TwitchChatEnabled` flag from Platform entity)
 
 ### LightweightTwitchIrc (Custom WebSocket IRC Client)
