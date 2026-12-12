@@ -1,4 +1,4 @@
-﻿﻿using Microsoft.Extensions.DependencyInjection;
+﻿using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Serilog;
@@ -510,6 +510,13 @@ public partial class App : Application
                         return new VyralBot.Integrations.Lights.LightsConfig(
                             s.Provider, s.BridgeIp, s.AppKey, s.LightIds, s.WebhookUrl, s.WebhookToken);
                     }));
+                // Core-side lights seam for the workflow lights_flash /
+                // lights_power nodes: adapts the SAME ILightsClient singleton
+                // above, so workflow triggers share its provider config and
+                // flash debounce with the deck/chat triggers.
+                services.AddSingleton<VyralBot.Core.Services.StreamEffects.ILightsService>(sp =>
+                    new VyralBot.Integrations.Lights.LightsServiceAdapter(
+                        sp.GetRequiredService<VyralBot.Integrations.Lights.ILightsClient>()));
                 services.AddSingleton<VyralBot.Integrations.StreamDeck.IStreamDeckStore>(sp =>
                 {
                     var cfg = sp.GetRequiredService<StreamEffectsConfigService>();
