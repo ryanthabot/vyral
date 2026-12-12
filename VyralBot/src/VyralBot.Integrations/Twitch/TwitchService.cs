@@ -1716,7 +1716,7 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
 
     private void OnMessageReceived(object? sender, TwitchMessageEventArgs e)
     {
-        _logger.LogInformation("Received Twitch message from {Username}: {Message}",
+        _logger.LogDebug("Received Twitch message from {Username}: {Message}",
             e.Username, e.Message);
 
         try
@@ -1778,7 +1778,7 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
                 SafeStoreAsync(chatEvent);
             }
 
-            _logger.LogInformation("✅ Twitch chat message processed: {Username}: {Message}", e.Username, e.Message);
+            _logger.LogDebug("✅ Twitch chat message processed: {Username}: {Message}", e.Username, e.Message);
         }
         catch (Exception ex)
         {
