@@ -27,7 +27,9 @@ internal static class ConditionNodeHelper
 /// <summary>
 /// Condition node: branches on Discord role membership. Config: "Role" (role name
 /// or id), optional "Username" (defaults to the triggering user). Checks the
-/// comma-separated "userRoles" variable seeded by the chat pipeline. The
+/// delimiter-safe comma-separated "userRoles" variable seeded by the chat
+/// pipeline (<see cref="UserRolesCodec"/> — role names containing commas
+/// match exactly). The
 /// pipeline records seeding explicitly in "userRolesSeeded": a SEEDED list
 /// (including seeded-empty) is authoritative, while an UNSEEDED context falls
 /// back to asking the <see cref="IDiscordWorkflowBridge"/> directly — contexts
@@ -56,7 +58,7 @@ public class IfUserHasRoleNode : INode
         var rolesSeeded = !string.Equals(ctx.GetVariable("userRolesSeeded"), "false", StringComparison.OrdinalIgnoreCase);
         if (rolesRaw is not null && rolesSeeded)
         {
-            foreach (var name in rolesRaw.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+            foreach (var name in UserRolesCodec.Decode(rolesRaw))
             {
                 if (string.Equals(name, role, StringComparison.OrdinalIgnoreCase))
                     return NodeResult.Success("true");

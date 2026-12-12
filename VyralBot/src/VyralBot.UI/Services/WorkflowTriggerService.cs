@@ -471,7 +471,9 @@ public class WorkflowTriggerService
     /// </param>
     /// <param name="userRoles">
     /// Optional comma-separated role names of the sender ("moderator,broadcaster",
-    /// Discord author role names, Twitch/Kick badge-derived roles). Seeds the
+    /// Discord author role names, Twitch/Kick badge-derived roles), encoded
+    /// with <see cref="UserRolesCodec"/> so names containing commas
+    /// round-trip. Seeds the
     /// context's "userRoles"/"isModerator" variables for the permission option.
     /// NULL = roles not seeded by this caller (unseeded); an EMPTY string =
     /// "seeded, holds no roles" — the distinction BuildContext records as
@@ -1444,26 +1446,20 @@ public class WorkflowTriggerService
 
     /// <summary>True when a seeded role list (comma-separated form) names moderator/broadcaster.</summary>
     private static bool RolesIndicateModerator(string? userRoles)
-    {
-        if (string.IsNullOrWhiteSpace(userRoles))
-        {
-            return false;
-        }
-
-        return userRoles.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Any(role => string.Equals(role, "moderator", StringComparison.OrdinalIgnoreCase)
-                      || string.Equals(role, "broadcaster", StringComparison.OrdinalIgnoreCase));
-    }
+        => UserRolesCodec.ContainsRole(userRoles, "moderator")
+            || UserRolesCodec.ContainsRole(userRoles, "broadcaster");
 
     /// <summary>
     /// Joins a seeded role-name array into the comma-separated {userRoles}
-    /// form. NULL (unseeded legacy invocation) stays NULL; a seeded empty
+    /// form via the delimiter-safe <see cref="UserRolesCodec"/> (issue #127:
+    /// role names containing commas/backslashes round-trip exactly).
+    /// NULL (unseeded legacy invocation) stays NULL; a seeded empty
     /// array joins to "" — seeded-with-no-roles, distinct from unseeded.
     /// </summary>
     private static string? JoinRoleNames(IEnumerable<string>? roleNames)
         => roleNames == null
             ? null
-            : string.Join(",", roleNames.Where(role => !string.IsNullOrWhiteSpace(role)));
+            : UserRolesCodec.Encode(roleNames);
 
     /// <summary>True for a user-invoked trigger (command/slash/button/select) actually invoked on Discord.</summary>
     private static bool IsDiscordUserInvokedTrigger(Workflow workflow, ExecutionContext context)
@@ -1530,11 +1526,9 @@ public class WorkflowTriggerService
                 ? string.Equals(seededRaw, "true", StringComparison.OrdinalIgnoreCase)
                 : rolesRaw != null;
             var failClosedUnseeded = !rolesSeeded && IsDiscordUserInvokedTrigger(workflow, context);
-            var roles = !string.IsNullOrWhiteSpace(rolesRaw)
-                ? rolesRaw!.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .Select(r => r.ToLowerInvariant())
-                    .ToArray()
-                : Array.Empty<string>();
+            var roles = UserRolesCodec.Decode(rolesRaw)
+                .Select(r => r.ToLowerInvariant())
+                .ToArray();
 
             if (string.Equals(required, "Moderator", StringComparison.OrdinalIgnoreCase))
             {
@@ -2555,9 +2549,12 @@ public class WorkflowTriggerService
         context.Variables["userRoles"] = userRoles ?? string.Empty;
         context.Variables["userId"] = userId ?? string.Empty;
         context.Variables["isBot"] = isBot ? "true" : "false";
-        var rolesLower = (userRoles ?? string.Empty).ToLowerInvariant();
+        // Exact decoded membership (issue #127): a substring test would let
+        // a role like "x,moderator" (encoded "x\,moderator") or
+        // "notmoderator" count as the moderator badge.
         context.Variables["isModerator"] =
-            rolesLower.Contains("moderator") || rolesLower.Contains("broadcaster") ? "true" : "false";
+            UserRolesCodec.ContainsRole(userRoles, "moderator")
+                || UserRolesCodec.ContainsRole(userRoles, "broadcaster") ? "true" : "false";
 
         if (extra != null)
         {

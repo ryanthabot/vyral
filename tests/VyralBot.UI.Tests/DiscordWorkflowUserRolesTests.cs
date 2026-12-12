@@ -40,6 +40,9 @@ public class DiscordWorkflowUserRolesTests
 {
     private const string RequiredRole = "StreamTeam";
 
+    // Issue #127: a real Discord role NAME containing the comma delimiter.
+    private const string CommaRole = "Team, A";
+
     [Fact]
     public async Task Slash_PermissionOption_DeniesUserWithoutRequiredRole()
     {
@@ -206,6 +209,339 @@ public class DiscordWorkflowUserRolesTests
         Assert.True(claimed);
         await reply.WaitForSubstringAsync("You are not allowed", TimeSpan.FromSeconds(3));
         Assert.Empty(h.Data.WorkflowExecutions);
+    }
+
+    // ------------------------------------------------------------------
+    // Issue #127 item 1: unseeded (null RoleNames / null userRoles) pins for
+    // the remaining Discord entry points, plus the bridge-fallback
+    // distinction: the if_user_has_role bridge fallback must NOT rescue a
+    // permission option (fail closed), while still serving the role node
+    // itself when no permission option is authored (#119 semantics).
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task Component_PermissionOption_FailsClosed_WhenRolesUnseeded()
+    {
+        await using var h = new Harness();
+        var workflowId = Guid.NewGuid().ToString("N");
+        h.Data.WorkflowRows.Add(ComponentWorkflowRow(workflowId, RequiredRole, "ran"));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        // RoleNames omitted (null = unseeded, legacy caller shape via the
+        // bridge): a permission-gated component must fail closed.
+        var claimed = h.Triggers.TryHandleComponent(new WorkflowComponentInteraction
+        {
+            BotId = "bot1",
+            CustomId = $"vyralwf:{workflowId}",
+            Username = "alice",
+            UserId = "111",
+            ChannelName = "general",
+            ChannelId = "222",
+            GuildName = "Guild",
+            Reply = reply.Handler
+        });
+
+        Assert.True(claimed);
+        await reply.WaitForSubstringAsync("You are not allowed", TimeSpan.FromSeconds(3));
+        Assert.Empty(h.Data.WorkflowExecutions);
+    }
+
+    [Fact]
+    public async Task Text_PermissionOption_FailsClosed_WhenRolesUnseeded()
+    {
+        await using var h = new Harness();
+        h.Data.WorkflowRows.Add(TextCommandWorkflowRow("rolecmd", RequiredRole, "ran"));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        // userRoles omitted (null = unseeded): a permission-gated Discord
+        // text command must fail closed, not take the legacy fail-open.
+        var claimed = h.Triggers.TryHandleCommand(
+            "Discord", "alice", "!rolecmd", "general", "bot1",
+            reply.Handler, userRoles: null, discordChannelId: "999");
+
+        Assert.True(claimed);
+        await h.AssertNoExecutionWithinAsync(TimeSpan.FromSeconds(1),
+            "text permission deny (unseeded Discord invocation must fail closed)");
+    }
+
+    [Fact]
+    public async Task Slash_UnseededPermission_FailsClosed_EvenWhenBridgeWouldGrantRole()
+    {
+        await using var h = new Harness();
+        // Permission-gated workflow whose entry node is if_user_has_role:
+        // the harness bridge answers TRUE for StreamTeam for any user, so a
+        // bridge fallback consulted for the permission option would let
+        // alice through to the has-role branch. The permission option must
+        // fail closed on seeded-ness alone — unseeded means denied.
+        h.Data.WorkflowRows.Add(RoleBranchSlashWorkflowRow("rolebranch", RequiredRole, RequiredRole));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        var claimed = h.Triggers.TryHandleSlashCommand(new WorkflowSlashInvocation
+        {
+            BotId = "bot1",
+            CommandName = "rolebranch",
+            Username = "alice",
+            UserId = "111",
+            // RoleNames omitted = unseeded.
+            ChannelName = "general",
+            ChannelId = "222",
+            GuildName = "Guild",
+            Reply = reply.Handler
+        });
+
+        Assert.True(claimed);
+        await reply.WaitForSubstringAsync("You are not allowed", TimeSpan.FromSeconds(3));
+        Assert.DoesNotContain(reply.Messages, m => m.Contains("has-role"));
+        Assert.Empty(h.Data.WorkflowExecutions);
+    }
+
+    [Fact]
+    public async Task Slash_UnseededRoleCondition_StillFallsBackToBridge_WithoutPermissionOption()
+    {
+        await using var h = new Harness();
+        // No permission option authored: an unseeded invocation's
+        // if_user_has_role node keeps the #119 bridge fallback (the
+        // harness bridge grants StreamTeam), so the true branch runs.
+        h.Data.WorkflowRows.Add(RoleBranchSlashWorkflowRow("rolebranch"));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        var claimed = h.Triggers.TryHandleSlashCommand(new WorkflowSlashInvocation
+        {
+            BotId = "bot1",
+            CommandName = "rolebranch",
+            Username = "alice",
+            UserId = "111",
+            // RoleNames omitted = unseeded.
+            ChannelName = "general",
+            ChannelId = "222",
+            GuildName = "Guild",
+            Reply = reply.Handler
+        });
+
+        Assert.True(claimed);
+        var branch = await reply.WaitForAnySubstringAsync(
+            new[] { "has-role", "no-role" }, TimeSpan.FromSeconds(3));
+        Assert.True(branch.StartsWith("has-role", StringComparison.Ordinal),
+            $"Expected the bridge-fallback has-role branch; captured replies: [{string.Join(" | ", reply.Messages)}]");
+    }
+
+    // ------------------------------------------------------------------
+    // Issue #127 item 2: Discord role names containing a comma. The
+    // comma-joined {userRoles} encoding must be delimiter-safe: the exact
+    // comma role matches, but neither its fragments nor a fragment
+    // "moderator" may satisfy a permission / moderator derivation.
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task Slash_PermissionOption_AllowsExactCommaContainingRole()
+    {
+        await using var h = new Harness();
+        h.Data.WorkflowRows.Add(SlashWorkflowRow("commacmd", CommaRole, "ran"));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        var claimed = h.Triggers.TryHandleSlashCommand(new WorkflowSlashInvocation
+        {
+            BotId = "bot1",
+            CommandName = "commacmd",
+            Username = "alice",
+            UserId = "111",
+            RoleNames = new[] { CommaRole },
+            ChannelName = "general",
+            ChannelId = "222",
+            GuildName = "Guild",
+            Reply = reply.Handler
+        });
+
+        Assert.True(claimed);
+        await reply.WaitForSubstringAsync("ran", TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public async Task Slash_PermissionOption_DeniesFragmentOfCommaContainingRole()
+    {
+        await using var h = new Harness();
+        // Required role is only the fragment before the comma: holding the
+        // single role "Team, A" must NOT satisfy it.
+        h.Data.WorkflowRows.Add(SlashWorkflowRow("fragcmd", "Team", "ran"));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        var claimed = h.Triggers.TryHandleSlashCommand(new WorkflowSlashInvocation
+        {
+            BotId = "bot1",
+            CommandName = "fragcmd",
+            Username = "alice",
+            UserId = "111",
+            RoleNames = new[] { CommaRole },
+            ChannelName = "general",
+            ChannelId = "222",
+            GuildName = "Guild",
+            Reply = reply.Handler
+        });
+
+        Assert.True(claimed);
+        await reply.WaitForSubstringAsync("You are not allowed", TimeSpan.FromSeconds(3));
+        Assert.Empty(h.Data.WorkflowExecutions);
+    }
+
+    [Fact]
+    public async Task Slash_ModeratorPermission_DeniesCommaFragmentModeratorRole()
+    {
+        await using var h = new Harness();
+        h.Data.WorkflowRows.Add(SlashWorkflowRow("modcmd", "Moderator", "ran"));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        // One role literally named "x,moderator": its post-comma fragment
+        // must not count as the moderator badge.
+        var claimed = h.Triggers.TryHandleSlashCommand(new WorkflowSlashInvocation
+        {
+            BotId = "bot1",
+            CommandName = "modcmd",
+            Username = "alice",
+            UserId = "111",
+            RoleNames = new[] { "x,moderator" },
+            ChannelName = "general",
+            ChannelId = "222",
+            GuildName = "Guild",
+            Reply = reply.Handler
+        });
+
+        Assert.True(claimed);
+        await reply.WaitForSubstringAsync("You are not allowed", TimeSpan.FromSeconds(3));
+        Assert.Empty(h.Data.WorkflowExecutions);
+    }
+
+    [Fact]
+    public async Task Slash_RoleCondition_MatchesExactCommaContainingRole()
+    {
+        await using var h = new Harness();
+        h.Data.WorkflowRows.Add(RoleBranchSlashWorkflowRow("commabranch", CommaRole));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        var claimed = h.Triggers.TryHandleSlashCommand(new WorkflowSlashInvocation
+        {
+            BotId = "bot1",
+            CommandName = "commabranch",
+            Username = "alice",
+            UserId = "111",
+            RoleNames = new[] { CommaRole, "Other" },
+            ChannelName = "general",
+            ChannelId = "222",
+            GuildName = "Guild",
+            Reply = reply.Handler
+        });
+
+        Assert.True(claimed);
+        var branch = await reply.WaitForAnySubstringAsync(
+            new[] { "has-role", "no-role" }, TimeSpan.FromSeconds(3));
+        Assert.True(branch.StartsWith("has-role", StringComparison.Ordinal),
+            $"Expected the has-role branch for the exact comma role; captured replies: [{string.Join(" | ", reply.Messages)}]");
+    }
+
+    [Fact]
+    public async Task Component_RoleCondition_MatchesExactCommaContainingRole()
+    {
+        await using var h = new Harness();
+        var workflowId = Guid.NewGuid().ToString("N");
+        h.Data.WorkflowRows.Add(RoleBranchComponentWorkflowRow(workflowId, CommaRole));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        var claimed = h.Triggers.TryHandleComponent(new WorkflowComponentInteraction
+        {
+            BotId = "bot1",
+            CustomId = $"vyralwf:{workflowId}",
+            Username = "alice",
+            UserId = "111",
+            RoleNames = new[] { CommaRole },
+            ChannelName = "general",
+            ChannelId = "222",
+            GuildName = "Guild",
+            Reply = reply.Handler
+        });
+
+        Assert.True(claimed);
+        var branch = await reply.WaitForAnySubstringAsync(
+            new[] { "has-role", "no-role" }, TimeSpan.FromSeconds(3));
+        Assert.True(branch.StartsWith("has-role", StringComparison.Ordinal),
+            $"Expected the has-role branch for the exact comma role; captured replies: [{string.Join(" | ", reply.Messages)}]");
+    }
+
+    [Fact]
+    public async Task Text_PermissionOption_AllowsExactCommaContainingRole()
+    {
+        await using var h = new Harness();
+        h.Data.WorkflowRows.Add(TextCommandWorkflowRow("commacmd", CommaRole, "ran"));
+        await h.Triggers.StartAsync();
+
+        // The delimiter-safe encoding of the single role "Team, A" as the
+        // (fixed) text-path producer emits it: the comma inside the name is
+        // escaped, so the string still parses back to one role.
+        var claimed = h.Triggers.TryHandleCommand(
+            "Discord", "alice", "!commacmd", "general", "bot1",
+            null, userRoles: "Team\\, A", discordChannelId: "999");
+
+        Assert.True(claimed);
+        var sent = await h.Twitch.NextSend.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("ran", sent);
+    }
+
+    [Fact]
+    public async Task Text_AllowedChannels_DoesNotBypass_ForCommaFragmentModeratorRole()
+    {
+        await using var h = new Harness();
+        h.Data.ConfigValues[DiscordBotAllowedChannels.ConfigKey("bot1")] = "[\"111\"]";
+        h.Data.WorkflowRows.Add(TextCommandWorkflowRow("allowcmd", permission: null, "ran"));
+        await h.Triggers.StartAsync();
+
+        // Channel 222 is NOT allowlisted. The single role "x,moderator"
+        // (delimiter-safe encoded) must not bypass the list as a moderator.
+        var claimed = h.Triggers.TryHandleCommand(
+            "Discord", "alice", "!allowcmd", "general", "bot1",
+            null, userRoles: "x\\,moderator", discordChannelId: "222");
+
+        Assert.True(claimed);
+        await h.AssertNoExecutionWithinAsync(TimeSpan.FromSeconds(1),
+            "comma-fragment moderator must not bypass AllowedChannels");
+    }
+
+    [Fact]
+    public void UserRolesCodec_RoundTripsCommaAndBackslashRoles()
+    {
+        var roles = new[] { "Team, A", "x,moderator", @"back\slash", "plain" };
+        var encoded = UserRolesCodec.Encode(roles);
+
+        Assert.Equal(@"Team\, A,x\,moderator,back\\slash,plain", encoded);
+        Assert.Equal(roles, UserRolesCodec.Decode(encoded));
+    }
+
+    [Fact]
+    public void UserRolesCodec_DecodesLegacyPlainStringsUnchanged()
+    {
+        // Badge lists and plain role names written before the escape
+        // encoding decode exactly as the old Split(',') did.
+        Assert.Equal(new[] { "moderator", "vip" }, UserRolesCodec.Decode("moderator,vip"));
+        Assert.Equal(new[] { "StreamTeam" }, UserRolesCodec.Decode("StreamTeam"));
+        Assert.Empty(UserRolesCodec.Decode(""));
+        Assert.Empty(UserRolesCodec.Decode(null));
+        // A backslash before a non-delimiter character is kept literally.
+        Assert.Equal(new[] { @"a\b" }, UserRolesCodec.Decode(@"a\b"));
+    }
+
+    [Fact]
+    public void UserRolesCodec_ContainsRole_RequiresExactDecodedMatch()
+    {
+        Assert.True(UserRolesCodec.ContainsRole(@"Team\, A,Other", CommaRole));
+        Assert.False(UserRolesCodec.ContainsRole(@"Team\, A,Other", "Team"));
+        Assert.False(UserRolesCodec.ContainsRole(@"x\,moderator", "moderator"));
+        Assert.True(UserRolesCodec.ContainsRole("moderator,vip", "MODERATOR"));
     }
 
     [Fact]
@@ -582,7 +918,8 @@ public class DiscordWorkflowUserRolesTests
         return WorkflowJson.ToRow(workflow);
     }
 
-    private static WorkflowEntity RoleBranchSlashWorkflowRow(string commandName)
+    private static WorkflowEntity RoleBranchSlashWorkflowRow(
+        string commandName, string role = RequiredRole, string? permission = null)
     {
         var hasRole = SendNode(
             $"has-role userRoles=[{{userRoles}}] userId=[{{userId}}]", ephemeralDiscord: true);
@@ -593,7 +930,7 @@ public class DiscordWorkflowUserRolesTests
             Type = "if_user_has_role",
             Config = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
-                ["Role"] = RequiredRole
+                ["Role"] = role
             },
             BranchTrue = hasRole.Id,
             BranchFalse = noRole.Id
@@ -608,7 +945,8 @@ public class DiscordWorkflowUserRolesTests
                 Platform = "Discord"
             },
             Nodes = { condition, hasRole, noRole },
-            EntryNodeId = condition.Id
+            EntryNodeId = condition.Id,
+            Options = PermissionOptions(permission)
         };
         return WorkflowJson.ToRow(workflow);
     }
@@ -643,7 +981,8 @@ public class DiscordWorkflowUserRolesTests
         return WorkflowJson.ToRow(workflow);
     }
 
-    private static WorkflowEntity RoleBranchComponentWorkflowRow(string workflowId)
+    private static WorkflowEntity RoleBranchComponentWorkflowRow(
+        string workflowId, string role = RequiredRole, string? permission = null)
     {
         var hasRole = SendNode(
             "has-role userRoles=[{userRoles}] userId=[{userId}]", ephemeralDiscord: true);
@@ -654,7 +993,7 @@ public class DiscordWorkflowUserRolesTests
             Type = "if_user_has_role",
             Config = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
-                ["Role"] = RequiredRole
+                ["Role"] = role
             },
             BranchTrue = hasRole.Id,
             BranchFalse = noRole.Id
@@ -669,7 +1008,8 @@ public class DiscordWorkflowUserRolesTests
                 Platform = "Discord"
             },
             Nodes = { condition, hasRole, noRole },
-            EntryNodeId = condition.Id
+            EntryNodeId = condition.Id,
+            Options = PermissionOptions(permission)
         };
         return WorkflowJson.ToRow(workflow);
     }
