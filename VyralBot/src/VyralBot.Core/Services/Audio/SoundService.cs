@@ -384,6 +384,18 @@ public class SoundService : ISoundService
     /// are rejected outright; the final full-path containment check under the
     /// sounds directory is defense-in-depth. Callers keep their existing
     /// failure mode for a null result (throw / false / log-and-return).
+    ///
+    /// Two lexical-containment residuals are closed here as well (#66):
+    /// dot/space aliases ("...", ".. ", ". ") are trimmed by
+    /// <see cref="Path.GetFullPath"/> onto the sounds directory itself and are
+    /// rejected because no real file-name stem remains, and an existing
+    /// symlink/junction entry whose fully resolved final target (every path
+    /// component resolved, including intermediate directory links) lies
+    /// outside the sounds directory is rejected (a link planted by a sync tool or an extracted
+    /// sound pack must not let play/exists/delete/upload-copy follow it out
+    /// of the library). Links whose final target stays inside keep resolving
+    /// to their lexical path, and non-existent plain names keep the lexical
+    /// behaviour so new uploads still work.
     /// </summary>
     private string? ResolveSoundPath(string? fileName)
     {
@@ -417,9 +429,28 @@ public class SoundService : ISoundService
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
 
-            return fullPath.StartsWith(directoryWithSeparator, comparison)
-                ? fullPath
-                : null;
+            // Dot/space aliases ("...", ".. ", ". ") collapse onto the sounds
+            // directory itself under GetFullPath's trailing dot/space trimming;
+            // no file-name stem remains, so this is not a sound file at all.
+            if (string.Equals(
+                    TrimTrailingDirectorySeparators(fullPath),
+                    TrimTrailingDirectorySeparators(fullDirectory),
+                    comparison))
+            {
+                return null;
+            }
+
+            if (!fullPath.StartsWith(directoryWithSeparator, comparison))
+            {
+                return null;
+            }
+
+            if (LinkTargetEscapesSoundsDirectory(fullPath, fullDirectory, directoryWithSeparator, comparison))
+            {
+                return null;
+            }
+
+            return fullPath;
         }
         catch (Exception)
         {
@@ -427,6 +458,206 @@ public class SoundService : ISoundService
             // treat as invalid rather than letting it reach the file system.
             return null;
         }
+    }
+
+    private static string TrimTrailingDirectorySeparators(string path)
+    {
+        var rootLength = Path.GetPathRoot(path)?.Length ?? 0;
+        var end = path.Length;
+        while (end > rootLength
+            && (path[end - 1] == Path.DirectorySeparatorChar
+                || path[end - 1] == Path.AltDirectorySeparatorChar))
+        {
+            end--;
+        }
+
+        return end == path.Length ? path : path[..end];
+    }
+
+    /// <summary>
+    /// True when <paramref name="fullPath"/> exists as a symlink/junction (or a
+    /// dangling link to a not-yet-existing target) whose OS-resolved final
+    /// target is outside the sounds directory. Resolution is component-wise
+    /// (see <see cref="TryResolveFinalLinkTarget"/>): chains of links, links
+    /// in intermediate path components, and relative targets are all
+    /// resolved, so a target that merely looks inside because it passes
+    /// through a directory link in the library is still caught. Plain
+    /// existing files and plain non-existent names have no link component
+    /// and never escape here. A link loop fails closed (treated as escaping).
+    /// </summary>
+    private static bool LinkTargetEscapesSoundsDirectory(
+        string fullPath,
+        string fullDirectory,
+        string directoryWithSeparator,
+        StringComparison comparison)
+    {
+        if (!TryResolveFinalLinkTarget(fullPath, comparison, out var finalTargetPath, out var isLinkLoop))
+        {
+            return false; // Not a link entry: lexical containment already passed.
+        }
+
+        if (isLinkLoop)
+        {
+            return true;
+        }
+
+        // The sounds directory itself may be reached through a junction (e.g.
+        // a relocated profile folder), in any component: a final target under
+        // the canonically resolved library root (every component resolved)
+        // is inside even if its spelling differs from the lexical directory.
+        var libraryRootWithSeparator = directoryWithSeparator;
+        if (TryResolveFinalLinkTarget(fullDirectory, comparison, out var finalDirectoryPath, out var directoryIsLinkLoop)
+            && !directoryIsLinkLoop)
+        {
+            var trimmed = TrimTrailingDirectorySeparators(finalDirectoryPath);
+            libraryRootWithSeparator = trimmed.EndsWith(Path.DirectorySeparatorChar)
+                ? trimmed
+                : trimmed + Path.DirectorySeparatorChar;
+        }
+
+        return !finalTargetPath.StartsWith(directoryWithSeparator, comparison)
+            && !finalTargetPath.StartsWith(libraryRootWithSeparator, comparison);
+    }
+
+    /// <summary>
+    /// Resolves <paramref name="path"/> the way the OS would, component by
+    /// component: every cumulative prefix is checked for a
+    /// <see cref="FileSystemInfo.LinkTarget"/> and the leftmost link found is
+    /// spliced in (relative targets resolved against that prefix's parent,
+    /// the remaining suffix re-attached), then the walk restarts on the
+    /// spliced path. Restarting matters: a spliced target can itself pass
+    /// through further links, in its final or any intermediate component
+    /// (e.g. sounds/via.wav -> sounds/dirlink/out.wav with dirlink -> outside
+    /// resolves to the true outside location, where reading only the final
+    /// component's LinkTarget would stop at a lexical inside path). Dangling
+    /// targets are handled because the target is read from the link entry
+    /// itself and need not exist. Returns false when no component of the
+    /// path is a link at all. When it returns true,
+    /// <paramref name="finalTargetPath"/> is the fully resolved end of the
+    /// chain (which may not exist, for a dangling link), or
+    /// <paramref name="isLinkLoop"/> is set when the chain cycles, exceeds
+    /// the depth guard, or hits an entry that cannot be inspected — callers
+    /// fail closed on those.
+    /// </summary>
+    private static bool TryResolveFinalLinkTarget(
+        string path,
+        StringComparison comparison,
+        out string finalTargetPath,
+        out bool isLinkLoop)
+    {
+        finalTargetPath = path;
+        isLinkLoop = false;
+
+        var currentPath = path;
+        var splicedAny = false;
+        var visited = new HashSet<string>(comparison == StringComparison.OrdinalIgnoreCase
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal);
+
+        for (var splice = 0; splice < 40; splice++)
+        {
+            string? linkPrefix = null;
+            string? linkTarget = null;
+
+            foreach (var prefix in GetPathPrefixes(currentPath))
+            {
+                string? prefixTarget;
+                try
+                {
+                    // Directory.Exists follows links, so a link to a directory
+                    // is a DirectoryInfo (junctions included); everything else,
+                    // including a dangling link, probes as a FileInfo.
+                    FileSystemInfo entry = Directory.Exists(prefix)
+                        ? new DirectoryInfo(prefix)
+                        : new FileInfo(prefix);
+                    prefixTarget = entry.LinkTarget;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _ = ex;
+                    // An entry we cannot inspect for a link target must not be
+                    // followed by callers — unless nothing is there at all (a
+                    // plain non-existent name probes as null rather than
+                    // throwing, but stay safe on runtimes where it throws).
+                    if (splicedAny || DirectoryEntryExists(prefix))
+                    {
+                        isLinkLoop = true; // fail closed, same as a loop
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                if (prefixTarget is not null)
+                {
+                    linkPrefix = prefix;
+                    linkTarget = prefixTarget;
+                    break;
+                }
+            }
+
+            if (linkPrefix is null)
+            {
+                finalTargetPath = currentPath;
+                return splicedAny;
+            }
+
+            if (!visited.Add(linkPrefix))
+            {
+                isLinkLoop = true;
+                return true;
+            }
+
+            var suffix = currentPath[linkPrefix.Length..]
+                .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var absoluteTarget = Path.IsPathRooted(linkTarget!)
+                ? linkTarget!
+                : Path.Combine(Path.GetDirectoryName(linkPrefix) ?? string.Empty, linkTarget!);
+            currentPath = Path.GetFullPath(
+                suffix.Length == 0 ? absoluteTarget : Path.Combine(absoluteTarget, suffix));
+            splicedAny = true;
+        }
+
+        // Chain longer than any sane link depth: fail closed.
+        isLinkLoop = true;
+        return true;
+    }
+
+    /// <summary>
+    /// Every cumulative prefix of <paramref name="path"/>, shortest first
+    /// (the root itself excluded — a drive/UNC root is never a link).
+    /// </summary>
+    private static IEnumerable<string> GetPathPrefixes(string path)
+    {
+        var root = Path.GetPathRoot(path) ?? string.Empty;
+        var prefix = root;
+        foreach (var segment in path[root.Length..].Split(
+                     new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            prefix = Path.Combine(prefix, segment);
+            yield return prefix;
+        }
+    }
+
+    /// <summary>
+    /// True when an entry with this path is present in its parent directory's
+    /// listing, even when neither File.Exists nor Directory.Exists sees it
+    /// (a dangling symlink's target does not exist).
+    /// </summary>
+    private static bool DirectoryEntryExists(string path)
+    {
+        var parent = Path.GetDirectoryName(path);
+        if (parent is null || !Directory.Exists(parent))
+        {
+            return false;
+        }
+
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        return Directory.EnumerateFileSystemEntries(parent)
+            .Any(entry => string.Equals(entry, path, comparison));
     }
 
     private bool IsSupportedAudioFile(string filePath)
