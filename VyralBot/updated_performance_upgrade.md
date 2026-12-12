@@ -176,6 +176,8 @@ public class KickChatWebView2Service : IAsyncDisposable
 {
     private WebView2? _webView;
     private bool _isInitialized = false;
+    private readonly System.Windows.Threading.Dispatcher _dispatcher;
+    private readonly Microsoft.Extensions.Logging.ILogger _logger;
     
     // Only create WebView2 when actually needed
     public async Task<bool> EnsureInitializedAsync()
@@ -187,6 +189,7 @@ public class KickChatWebView2Service : IAsyncDisposable
             _webView = new WebView2();
             
             // Create this view's own environment (no shared singleton — see 2.2.1)
+            var tempFolder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "VyralBot_WebView2_Temp");
             var env = await CoreWebView2Environment.CreateAsync(userDataFolder: tempFolder);
             await _webView.EnsureCoreWebView2Async(env);
             
