@@ -21,6 +21,13 @@ info updates, and structured Super Chat / membership events.
 - Polls `liveChat/messages` on YouTube's recommended interval; discovers the active
   broadcast via `liveBroadcasts` (re-checking every 30s while off-air). Token is
   refreshed on 401 and proactively when close to expiry.
+- Chat-message persistence is enqueue-only (#63, mirroring #61 for Twitch/Kick):
+  `ProcessChatMessageAsync` `TryWrite`s to a bounded DropOldest channel (capacity
+  1024) drained by one consumer task (started only when a store is supplied,
+  cancelled on `Dispose` without waiting), so SQLite I/O never stalls the poll
+  loop. `YoutubeChatEnabled` gating and the `LogWarning` fault template are
+  preserved. The shared `HttpClient` is constructed with an explicit 15s
+  `Timeout` (not the 100s default), bounding poll/send/refresh/discovery calls.
 
 ### Live chat message types → EventBus
 | snippet.type | EventBus events | Notes |

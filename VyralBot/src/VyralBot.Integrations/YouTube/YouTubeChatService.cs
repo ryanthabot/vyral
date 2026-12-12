@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading.Channels;
 using VyralBot.Core.Models;
 using VyralBot.Core.Services.Chat;
 using VyralBot.Core.Services.EventBus;
@@ -23,6 +24,30 @@ public class YouTubeChatService : IYouTubeService, IDisposable
     private readonly IDataService _dataService;
     private readonly IEventBus _eventBus;
     private readonly IChatMessageStore? _chatMessageStore;
+
+    /// <summary>
+    /// Bounded chat-store queue (#63, mirroring #61/#54 for Twitch/Kick):
+    /// storing a chat message only enqueues here (non-blocking TryWrite);
+    /// one background consumer drains it serially. Under sustained overload
+    /// the OLDEST pending write is dropped instead of stalling the poll
+    /// loop on SQLite I/O.
+    /// </summary>
+    private const int ChatStoreQueueCapacity = 1024;
+
+    // Fully qualified: this class has a string `Channel` property.
+    private readonly System.Threading.Channels.Channel<ChatStoreItem> _storeQueue =
+        System.Threading.Channels.Channel.CreateBounded<ChatStoreItem>(new BoundedChannelOptions(ChatStoreQueueCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleWriter = false,
+            SingleReader = true
+        });
+
+    private readonly CancellationTokenSource _storeShutdownCts = new();
+    private readonly Task? _storeConsumerTask;
+
+    private sealed record ChatStoreItem(string Platform, string Channel, IEvent Event);
+
     private readonly HttpClient _httpClient;
 
     private Platform? _platform;
@@ -86,7 +111,20 @@ public class YouTubeChatService : IYouTubeService, IDisposable
         _dataService = dataService;
         _eventBus = eventBus;
         _chatMessageStore = chatMessageStore;
-        _httpClient = new HttpClient();
+
+        // Explicit short timeout (#63): the HttpClient default is 100s, and
+        // most call sites (send, token refresh, broadcast discovery) pass no
+        // CancellationToken — one stalled Google response would freeze
+        // polling/disconnect for ~100s. Bounding the client bounds every
+        // SendAsync/PostAsync path regardless of the caller's token.
+        _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+
+        // Single chat-store consumer (#63): started only when a store is
+        // present; it is the ONLY task that ever calls the store.
+        if (_chatMessageStore != null)
+        {
+            _storeConsumerTask = Task.Run(StoreWritesLoopAsync);
+        }
     }
 
     public async Task ConnectAsync(string username, string accessToken, string channel)
@@ -756,23 +794,74 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             _logger.LogError(ex, "❌ Failed to publish ChatMessageReceivedEvent for {Username}", displayName);
         }
 
-        // Store in database
+        // Store in database (enqueue only, #63): a non-blocking TryWrite to
+        // the bounded DropOldest store queue. The single consumer performs
+        // the SQLite I/O off the poll path, so a slow/locked DB cannot hold
+        // up the rest of this poll batch, the next message's publishes, or
+        // the next poll. YoutubeChatEnabled gating is preserved.
         if (_platform?.YoutubeChatEnabled ?? true)
         {
-            try
-            {
-                if (_chatMessageStore != null)
-                {
-                    await _chatMessageStore.AddAsync("YouTube", _currentChannel ?? "Unknown", chatEvent);
-                }
-            }
-            catch (Exception storeEx)
-            {
-                _logger.LogWarning(storeEx, "Failed to store YouTube chat message from {Username}", displayName);
-            }
+            SafeStoreAsync(chatEvent);
         }
 
         _logger.LogInformation("💬 YouTube chat: {Username}: {Message}", displayName, messageText);
+    }
+
+    /// <summary>
+    /// Enqueues a chat event for persistence without blocking the poll loop
+    /// (#63, mirroring #54/#61). This is a non-blocking TryWrite to the
+    /// bounded DropOldest store queue: it never spawns a task per message
+    /// and never blocks; under sustained overload the oldest PENDING write
+    /// is dropped instead of queueing unboundedly. The single background
+    /// consumer (<see cref="StoreWritesLoopAsync"/>) performs the real
+    /// SQLite I/O serially in arrival order and logs failures exactly as
+    /// the old inline write did (LogWarning), so a faulted write is never
+    /// lost silently and never faults the consumer or the caller.
+    /// </summary>
+    private void SafeStoreAsync(YouTubeChatMessageEvent chatEvent)
+    {
+        if (_chatMessageStore == null || _disposed)
+        {
+            return;
+        }
+
+        // TryWrite returns false only once the queue is completed (Dispose);
+        // with DropOldest it otherwise always succeeds without blocking.
+        _storeQueue.Writer.TryWrite(new ChatStoreItem("YouTube", _currentChannel ?? "Unknown", chatEvent));
+    }
+
+    /// <summary>
+    /// Single-consumer store loop (#63): drains <see cref="_storeQueue"/>
+    /// serially, awaiting each store write in arrival order. A faulting
+    /// write is caught and logged (same LogWarning template as the old
+    /// inline write) and the loop continues with the next item.
+    /// </summary>
+    private async Task StoreWritesLoopAsync()
+    {
+        var store = _chatMessageStore!;
+
+        try
+        {
+            await foreach (var item in _storeQueue.Reader.ReadAllAsync(_storeShutdownCts.Token).ConfigureAwait(false))
+            {
+                try
+                {
+                    await store.AddAsync(item.Platform, item.Channel, item.Event).ConfigureAwait(false);
+                }
+                catch (Exception storeEx)
+                {
+                    _logger.LogWarning(storeEx, "Failed to store YouTube chat message from {Username}", (item.Event as YouTubeChatMessageEvent)?.Username ?? "unknown");
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown (Dispose cancels the token) - fall through.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "YouTube chat-store consumer loop terminated unexpectedly");
+        }
     }
 
     /// <summary>
@@ -1170,6 +1259,22 @@ public class YouTubeChatService : IYouTubeService, IDisposable
         }
 
         _pollCts?.Dispose();
+
+        // Stop the chat-store consumer (#63): complete the queue and cancel
+        // the loop WITHOUT waiting for it (no shutdown hang, even if a
+        // store write is stuck); the discarded consumer task observes the
+        // cancellation and ends on its own. Any still-queued writes are
+        // dropped.
+        try
+        {
+            _storeQueue.Writer.TryComplete();
+            _storeShutdownCts.Cancel();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Error stopping YouTube chat-store consumer");
+        }
+
         _httpClient.Dispose();
         _disposed = true;
 
