@@ -1579,8 +1579,12 @@ public sealed class ObsWindowHostService : IDisposable
                 windowMissingTicks = 0;
             }
 
-            SelfHealRectIfDrifted(hwnd, generation, x, y, width, height);
-            EnsureContained(hwnd); // a refused resize must never linger unclipped
+            if (!SelfHealRectIfDrifted(hwnd, generation, x, y, width, height))
+            {
+                return; // superseded mid-heal (Park) — never move/clip a parked window
+            }
+
+            EnsureContained(hwnd, generation); // a refused resize must never linger unclipped
             return; // healthy
         }
         else
@@ -1659,13 +1663,15 @@ public sealed class ObsWindowHostService : IDisposable
     /// <see cref="ContainmentTolerancePx"/> px off that target in either
     /// dimension — or extends past the owner window on any side — MoveWindow
     /// puts it back and redraws; a spill then survives at most one poll tick.
-    /// Runs on the poll thread.
+    /// Runs on the poll thread. Returns false when the tick's snapshot was
+    /// superseded (Park) — the caller must then not touch the window again
+    /// this tick (#128).
     /// </summary>
-    private void SelfHealRectIfDrifted(IntPtr hwnd, long generation, int x, int y, int width, int height)
+    private bool SelfHealRectIfDrifted(IntPtr hwnd, long generation, int x, int y, int width, int height)
     {
         if (!Win32WindowHost.GetWindowRect(hwnd, out Win32WindowHost.RECT live))
         {
-            return;
+            return true; // unreadable rect — EnsureContained makes its own call (and revalidates)
         }
 
         // Re-clamp against the CURRENT owner rect — Vyral may have shrunk
@@ -1678,7 +1684,7 @@ public sealed class ObsWindowHostService : IDisposable
         bool spilled = !IsRectInsideOwner(live);
         if (!sizeDrifted && !spilled)
         {
-            return;
+            return true; // nothing to heal — EnsureContained revalidates the generation itself
         }
 
         logger.LogInformation(
@@ -1686,27 +1692,40 @@ public sealed class ObsWindowHostService : IDisposable
             live.Left, live.Top, liveWidth, liveHeight, x, y, width, height);
 
         // Persist the clamped rect — the next tick must compare against the
-        // contained target, not the oversized one. Guarded by the health
-        // tick's snapshot generation (#93): a Park landing since the rect was
-        // measured must not be followed by a MoveWindow of the parked window.
+        // contained target, not the oversized one — and move the window.
+        // The generation check, persist and MoveWindow stay under stateLock
+        // (#128, mirroring the embed core's surgery): a Park on another
+        // thread cannot interleave between the check and the Win32 call and
+        // have its minimized window moved anyway. The recheck after
+        // MoveWindow guards a Park re-entering during MoveWindow's
+        // synchronous notification (same thread): never redraw — or report
+        // the heal as done — over a parked window.
         lock (stateLock)
         {
             if (!IsEmbedSnapshotCurrentLocked(generation))
             {
-                return;
+                return false;
             }
 
             lastEmbedX = x;
             lastEmbedY = y;
             lastEmbedWidth = width;
             lastEmbedHeight = height;
+
+            _ = Win32WindowHost.MoveWindow(hwnd, x, y, width, height, repaint: true);
+
+            if (!IsEmbedSnapshotCurrentLocked(generation))
+            {
+                return false;
+            }
+
+            _ = Win32WindowHost.RedrawWindow(
+                hwnd, IntPtr.Zero, IntPtr.Zero,
+                Win32WindowHost.RdwInvalid | Win32WindowHost.RdwErase | Win32WindowHost.RdwAllChildren
+                | Win32WindowHost.RdwUpdateNow);
         }
 
-        _ = Win32WindowHost.MoveWindow(hwnd, x, y, width, height, repaint: true);
-        _ = Win32WindowHost.RedrawWindow(
-            hwnd, IntPtr.Zero, IntPtr.Zero,
-            Win32WindowHost.RdwInvalid | Win32WindowHost.RdwErase | Win32WindowHost.RdwAllChildren
-            | Win32WindowHost.RdwUpdateNow);
+        return true;
     }
 
     /// <summary>
@@ -1797,10 +1816,27 @@ public sealed class ObsWindowHostService : IDisposable
     /// as soon as the window is contained without it, and whenever the window
     /// is detached back to the desktop. Region coordinates are relative to
     /// the window's client origin, which for the chrome-stripped WS_POPUP
-    /// window is its top-left corner.
+    /// window is its top-left corner. When <paramref name="generation"/> is
+    /// supplied (the health tick's snapshot), the snapshot is revalidated
+    /// immediately before the clip is applied/cleared and the apply is
+    /// atomic under <c>stateLock</c> (#128) — a Park landing mid-tick must
+    /// never leave the minimized window clipped, nor stale clip fields
+    /// committed over the Park's clear. Embed/resize/move callers pass no
+    /// generation and keep the previous behavior.
     /// </summary>
-    private void EnsureContained(IntPtr hwnd)
+    private void EnsureContained(IntPtr hwnd, long? generation = null)
     {
+        if (generation.HasValue)
+        {
+            lock (stateLock)
+            {
+                if (!IsEmbedSnapshotCurrentLocked(generation.Value))
+                {
+                    return;
+                }
+            }
+        }
+
         if (!Win32WindowHost.GetWindowRect(hwnd, out Win32WindowHost.RECT live))
         {
             return;
@@ -1821,10 +1857,19 @@ public sealed class ObsWindowHostService : IDisposable
 
         if (IsRectInsideOwner(live))
         {
-            if (clippedToOwner)
+            lock (stateLock)
             {
-                // Contained again (OBS accepted a smaller size) — no clipping.
-                ClearClipRegion(hwnd);
+                if (generation.HasValue && !IsEmbedSnapshotCurrentLocked(generation.Value))
+                {
+                    return;
+                }
+
+                if (clippedToOwner)
+                {
+                    // Contained again (OBS accepted a smaller size) — no clipping.
+                    // ClearClipRegion's own lock acquisition is reentrant here.
+                    ClearClipRegion(hwnd);
+                }
             }
 
             return;
@@ -1839,37 +1884,60 @@ public sealed class ObsWindowHostService : IDisposable
             return; // degenerate intersection — keep the current region
         }
 
-        bool alreadyClipped;
+        bool clippedNow = false;
         lock (stateLock)
         {
-            alreadyClipped = clippedToOwner
+            // Atomic check-and-clip (#128): revalidate the tick snapshot and
+            // apply the region + commit its tracking fields under the lock,
+            // so a Park cannot land between the reads above and SetWindowRgn
+            // and have the minimized window clipped with stale fields
+            // committed over its clear. The recheck after SetWindowRgn
+            // covers a Park re-entering during the redraw notification on
+            // this thread: undo the clip, commit nothing.
+            if (generation.HasValue && !IsEmbedSnapshotCurrentLocked(generation.Value))
+            {
+                return;
+            }
+
+            if (clippedToOwner
                 && clipLeft == left && clipTop == top
-                && clipRight == right && clipBottom == bottom;
-        }
+                && clipRight == right && clipBottom == bottom)
+            {
+                return; // clip is current — avoid re-applying it every tick
+            }
 
-        if (alreadyClipped)
-        {
-            return; // clip is current — avoid re-applying it every tick
-        }
+            IntPtr region = Win32WindowHost.CreateRectRgn(left, top, right, bottom);
+            if (region == IntPtr.Zero)
+            {
+                return;
+            }
 
-        IntPtr region = Win32WindowHost.CreateRectRgn(left, top, right, bottom);
-        if (region == IntPtr.Zero || !Win32WindowHost.SetWindowRgn(hwnd, region, redraw: true))
-        {
-            return;
-        }
+            if (!Win32WindowHost.SetWindowRgn(hwnd, region, redraw: true))
+            {
+                _ = Win32WindowHost.DeleteObject(region); // system did not take ownership
+                return;
+            }
 
-        lock (stateLock)
-        {
+            if (generation.HasValue && !IsEmbedSnapshotCurrentLocked(generation.Value))
+            {
+                ClearClipRegion(hwnd);
+                return;
+            }
+
             clippedToOwner = true;
             clipLeft = left;
             clipTop = top;
             clipRight = right;
             clipBottom = bottom;
+            clippedNow = true;
         }
 
-        logger.LogInformation(
-            "OBS host: window refuses the contained size — clipped its region to ({Left},{Top}) {Width}x{Height}",
-            left, top, right - left, bottom - top);
+        if (clippedNow)
+        {
+            logger.LogInformation(
+                "OBS host: window refuses the contained size — clipped its region to ({Left},{Top}) {Width}x{Height}",
+                left, top, right - left, bottom - top);
+        }
     }
 
     /// <summary>Removes the containment clip region (detach, park, unembed).</summary>
