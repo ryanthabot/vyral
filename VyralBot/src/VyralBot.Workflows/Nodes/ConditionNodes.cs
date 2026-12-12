@@ -254,10 +254,16 @@ public class ChanceNode : INode
 /// contains). Semantics: lt/lte/gt/gte/eq/neq compare numerically
 /// (InvariantCulture) when BOTH sides parse as numbers, otherwise as an ordinal
 /// ignore-case string comparison; contains/not_contains are ordinal ignore-case
-/// substring checks; starts_with/ends_with (and their negations) are ordinal
-/// ignore-case prefix/suffix checks; collection_contains/collection_not_contains
-/// treat LEFT as a comma-separated collection and RIGHT as the item (ordinal
-/// ignore-case membership). Unknown operators fall back to eq.
+/// substring checks on the RAW string — when LEFT is "{userRoles}" that is a
+/// substring test over its encoded form ("Team\, A"), so an unescaped comma
+/// role does not match and a fragment can; starts_with/ends_with (and their
+/// negations) are ordinal ignore-case prefix/suffix checks;
+/// collection_contains/collection_not_contains treat LEFT as a comma-separated
+/// collection split delimiter-safely (<see cref="UserRolesCodec.Decode"/> —
+/// plain lists unchanged, encoded "{userRoles}" comma roles match exactly and
+/// never by fragment) and RIGHT as the item (ordinal ignore-case membership).
+/// For exact role membership prefer collection_contains or if_user_has_role.
+/// Unknown operators fall back to eq.
 /// </summary>
 public class ComparisonNode : INode
 {
@@ -348,8 +354,13 @@ public class ComparisonNode : INode
             }
             case "collection_contains" or "collection_not_contains":
             {
-                // LEFT is the comma-separated collection, RIGHT the item to look up.
-                var found = left.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                // LEFT is the comma-separated collection, RIGHT the item to
+                // look up. Split delimiter-safely via UserRolesCodec (#146):
+                // plain comma lists decode exactly as the old Split(',') did,
+                // while a codec-encoded {userRoles} value ("Team\, A,Other")
+                // matches the exact comma-containing role and never its
+                // fragments.
+                var found = UserRolesCodec.Decode(left)
                     .Contains(right, StringComparer.OrdinalIgnoreCase);
                 return op == "collection_contains" ? found : !found;
             }

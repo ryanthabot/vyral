@@ -162,9 +162,16 @@ per-profile SQLite table `DiscordDmMessages` (`DapperDataService`).
   unseeded), and `WorkflowTriggerService` seeds `{userId}`/`{userRoles}` +
   `userRolesSeeded` from them. `{userRoles}` uses the delimiter-safe
   `UserRolesCodec` encoding (issue #127: commas/backslashes inside role
-  names are backslash-escaped), and every consumer — permission option,
-  role conditions, moderator derivations, the AllowedChannels bypass —
-  matches on exactly decoded names, never fragments/substrings. The generic
+  names are backslash-escaped), and every permission consumer — permission
+  option, role conditions, moderator derivations, the AllowedChannels
+  bypass — matches on exactly decoded names, never fragments. The generic
+  Comparison `collection_contains` also splits via codec decode (issue
+  #146), while `contains` remains a documented raw substring test on the
+  encoded string. Pipeline-seeded identity variables (`userRoles`,
+  `userRolesSeeded`, `isModerator`, `isBot`) cannot be overridden by
+  extra-supplied variables (slash option values), and the Moderator
+  permission check evaluates seeded/fail-closed state before consulting
+  any `isModerator` variable (#146). The generic
   `ChatMessageReceivedEvent.RoleNames` carries the same list for Discord text
   commands, merged with the badge names in `ChatViewModel` (which also now
   passes `evt.UserId` and `evt.ChannelId` into `TryHandleCommand`).
