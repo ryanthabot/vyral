@@ -16,6 +16,10 @@ public sealed class HueLightsClient(
 {
     private const string UnconfiguredMessage = "⚠️ Hue bridge is not configured (set it in Settings → Stream FX).";
 
+    /// <summary>Allow-list refusal: an empty Hue light selection controls nothing — never every light on the bridge.</summary>
+    private const string NoLightsSelectedMessage =
+        "⚠️ No lights selected for Stream FX — pick lights in Settings → Stream FX (an empty selection controls nothing).";
+
     // A missing bridge / wrong IP must fail fast — the default HttpClient
     // timeout is 100s, and stacked triggers against a dead bridge would pile
     // up hung requests for minutes.
@@ -24,7 +28,7 @@ public sealed class HueLightsClient(
         ? SharedHttp
         : new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
 
-    public async Task<string> FlashAsync(string? hexColor, int times, int intervalMs, CancellationToken ct = default)
+    public async Task<string> FlashAsync(string? hexColor, int times, int intervalMs, CancellationToken ct = default, bool settingsManualTest = false)
     {
         var (bridgeIp, appKey, lightIds) = await config().ConfigureAwait(false);
         if (!IsConfigured(bridgeIp, appKey)) return UnconfiguredMessage;
@@ -33,8 +37,8 @@ public sealed class HueLightsClient(
             // Validate before touching the network so bad colors never flash halfway.
             double[]? xy = hexColor is null ? null : RgbToXy(hexColor);
 
-            var targets = await ResolveTargetsAsync(bridgeIp!, appKey!, lightIds, ct).ConfigureAwait(false);
-            if (targets.Count == 0) return "⚠️ No reachable lights found.";
+            var targets = await ResolveTargetsAsync(bridgeIp!, appKey!, lightIds, ct, settingsManualTest).ConfigureAwait(false);
+            if (targets.Count == 0) return NoLightsSelectedMessage;
 
             times = Math.Clamp(times <= 0 ? (defaultFlashTimes ?? (() => 5))() : times, 1, 20);
             intervalMs = Math.Clamp(intervalMs < 50 ? 250 : intervalMs, 50, 5000);
@@ -92,14 +96,14 @@ public sealed class HueLightsClient(
         }
     }
 
-    public async Task<string> SetPowerAsync(bool on, CancellationToken ct = default)
+    public async Task<string> SetPowerAsync(bool on, CancellationToken ct = default, bool settingsManualTest = false)
     {
         var (bridgeIp, appKey, lightIds) = await config().ConfigureAwait(false);
         if (!IsConfigured(bridgeIp, appKey)) return UnconfiguredMessage;
         try
         {
-            var targets = await ResolveTargetsAsync(bridgeIp!, appKey!, lightIds, ct).ConfigureAwait(false);
-            if (targets.Count == 0) return "⚠️ No reachable lights found.";
+            var targets = await ResolveTargetsAsync(bridgeIp!, appKey!, lightIds, ct, settingsManualTest).ConfigureAwait(false);
+            if (targets.Count == 0) return NoLightsSelectedMessage;
 
             var body = on ? "{\"on\":true}" : "{\"on\":false}";
             foreach (var id in targets)
@@ -130,11 +134,23 @@ public sealed class HueLightsClient(
     private static bool IsConfigured(string? bridgeIp, string? appKey) =>
         !string.IsNullOrWhiteSpace(bridgeIp) && !string.IsNullOrWhiteSpace(appKey);
 
-    /// <summary>Configured ids win; otherwise fall back to every reachable light on the bridge.</summary>
+    /// <summary>
+    /// The explicit allow-list: only the configured ids are ever controlled.
+    /// An empty selection resolves to no targets (callers refuse with
+    /// <see cref="NoLightsSelectedMessage"/>) — it must never fall back to
+    /// every reachable light on the bridge (issue #89: inverted allow-list).
+    /// The single exception is the Settings-page manual test
+    /// (<paramref name="settingsManualTest"/>), which may use the configured
+    /// selection as today: empty there falls back to every reachable light,
+    /// reachable only from the streamer's own local test button through
+    /// <see cref="LightsManager"/>. Discovery (<see cref="GetLightsAsync"/>)
+    /// is unaffected: listing lights to pick from is read-only.
+    /// </summary>
     private async Task<List<string>> ResolveTargetsAsync(
-        string bridgeIp, string appKey, IReadOnlyList<string> lightIds, CancellationToken ct)
+        string bridgeIp, string appKey, IReadOnlyList<string> lightIds, CancellationToken ct, bool settingsManualTest)
     {
         if (lightIds.Count > 0) return [.. lightIds];
+        if (!settingsManualTest) return [];
         var lights = await GetLightsCoreAsync(bridgeIp, appKey, ct).ConfigureAwait(false);
         return [.. lights.Where(l => l.Reachable).Select(l => l.Id)];
     }

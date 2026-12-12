@@ -518,8 +518,11 @@ public partial class App : Application
                     {
                         var s = await sp.GetRequiredService<StreamEffectsConfigService>().GetSnapshotAsync();
                         return new VyralBot.Integrations.Lights.LightsConfig(
-                            s.Provider, s.BridgeIp, s.AppKey, s.LightIds, s.WebhookUrl, s.WebhookToken);
-                    }));
+                            s.Provider, s.BridgeIp, s.AppKey, s.LightIds, s.WebhookUrl, s.WebhookToken,
+                            FlashCooldownSeconds: s.FlashCooldownSeconds,
+                            PowerDebounceMs: s.PowerDebounceMs);
+                    },
+                    liveRegistry: sp.GetService<VyralBot.Core.Services.StreamStatus.IStreamLiveRegistry>()));
                 // Core-side lights seam for the workflow lights_flash /
                 // lights_power nodes: adapts the SAME ILightsClient singleton
                 // above, so workflow triggers share its provider config and

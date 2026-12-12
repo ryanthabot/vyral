@@ -20,8 +20,9 @@ public sealed class WebhookLightsClient(
         ? SharedHttp
         : new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
 
-    public async Task<string> FlashAsync(string? hexColor, int times, int intervalMs, CancellationToken ct = default)
+    public async Task<string> FlashAsync(string? hexColor, int times, int intervalMs, CancellationToken ct = default, bool settingsManualTest = false)
     {
+        _ = settingsManualTest; // Provider-level client: the guardrail gate lives in LightsManager; the webhook has no light-id allow-list of its own.
         var (url, token) = await config().ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(url)) return UnconfiguredMessage;
         try
@@ -41,8 +42,9 @@ public sealed class WebhookLightsClient(
         }
     }
 
-    public async Task<string> SetPowerAsync(bool on, CancellationToken ct = default)
+    public async Task<string> SetPowerAsync(bool on, CancellationToken ct = default, bool settingsManualTest = false)
     {
+        _ = settingsManualTest; // See FlashAsync: gating lives in LightsManager.
         var (url, token) = await config().ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(url)) return UnconfiguredMessage;
         try
