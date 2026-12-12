@@ -51,6 +51,16 @@ All import surfaces (offline code, online sharecode, file) funnel through
 - **Always disabled:** the document's `enabled` flag is forced to `false` —
   an imported flow is an inert draft until the streamer reviews and enables
   it deliberately.
+- **Fresh identity (issue #85):** the document's top-level `id` is discarded
+  and replaced with a new GUID-N (in the sanitizer and again in
+  `TryImportSnapshot`), so an import can never overwrite an existing workflow
+  row on SAVE, tamper Discord component children via the `vyralwf:{id}:`
+  prefix, or steer the autosave draft path outside the drafts folder. As
+  defense in depth, `FlowEditorViewModel.DraftPathFor` flattens any
+  separator/rooted characters in an id to `_` and verifies the resolved path
+  stays directly inside `FlowDrafts` before it writes, reads or deletes a
+  draft (plain GUID/`unsaved` ids keep their historic `{id}.json` name).
+  Covered by `ImportedWorkflowIdTraversalTests`.
 - **Node-type whitelist:** only palette blocks (`BlockCatalog`) plus the
   legacy/canvas types `switch`, `loop_after`, `loop_body`, `comparison_case`,
   `comparison_else`, `menu_start`, `button_start` survive; unknown types are
