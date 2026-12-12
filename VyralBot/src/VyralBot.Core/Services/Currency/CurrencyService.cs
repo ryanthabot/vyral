@@ -126,7 +126,9 @@ public class CurrencyService : ICurrencyService
         // default. The read seam in CurrencyBankService.GetBankSettingsAsync
         // applies the same sanitization to any legacy stored value. The
         // caller's object is corrected in place so the UI shows what will
-        // actually be used.
+        // actually be used; the BankWithdrawalPenalty setter raises
+        // PropertyChanged on the change (issue #213), refreshing the
+        // bound settings UI instead of leaving the stale out-of-range value.
         var sanitizedPenalty = CurrencyBankService.SanitizeWithdrawalPenaltyPercent(settings.BankWithdrawalPenalty);
         if (sanitizedPenalty != settings.BankWithdrawalPenalty)
         {

@@ -177,7 +177,11 @@ public class CurrencyBankService : ICurrencyBankService
             DailyInterestRate: settings?.BankInterestRate ?? 1.0,
             MaxBankBalance: settings?.BankMaxBalance ?? 1000000,
             WithdrawalPenaltyPercent: penaltyPercent,
-            WithdrawalCooldownMinutes: settings?.BankWithdrawalCooldownMinutes ?? 0
+            WithdrawalCooldownMinutes: settings?.BankWithdrawalCooldownMinutes ?? 0,
+            // Same single read as the math above (issue #213): carried on the
+            // snapshot so Deposit/Withdraw never re-read settings after the
+            // transfer lands just to name the currency in the reply.
+            CurrencyName: settings?.CurrencyName ?? "Points"
         );
     }
 
@@ -290,11 +294,11 @@ public class CurrencyBankService : ICurrencyBankService
                 return (false, "Deposit failed — please try again in a moment.");
             }
 
-            var settings = await _currencyService.GetSettingsAsync();
-            var currencyName = settings?.CurrencyName ?? "Points";
-
+            // Issue #213: no trailing GetSettingsAsync here — the reply names
+            // the currency from the same pre-transfer snapshot (bankSettings)
+            // that gated the cap check, so one operation = one settings read.
             _logger.LogInformation("{Username} ({Platform}) deposited {Amount} to bank", username, platform, amount);
-            return (true, $"🏦 Deposited {amount:N0} {currencyName}. Bank balance: {account.BankBalance:N0}");
+            return (true, $"🏦 Deposited {amount:N0} {bankSettings.CurrencyName}. Bank balance: {account.BankBalance:N0}");
         }
         finally
         {
@@ -414,14 +418,14 @@ public class CurrencyBankService : ICurrencyBankService
 
             _lastWithdrawalUtc[GetWithdrawalKey(username, platform)] = DateTime.UtcNow;
 
-            var settings = await _currencyService.GetSettingsAsync();
-            var currencyName = settings?.CurrencyName ?? "Points";
-
+            // Issue #213: no trailing GetSettingsAsync here — penalty,
+            // cooldown and the currency name all come from the one
+            // pre-transfer snapshot (bankSettings) taken above.
             var penaltyText = penalty > 0 ? $" (penalty: {penalty:N0})" : "";
             _logger.LogInformation("{Username} ({Platform}) withdrew {Amount} from bank (penalty: {Penalty})",
                 username, platform, amount, penalty);
 
-            return (true, $"🏦 Withdrew {netAmount:N0} {currencyName}{penaltyText}. Bank balance: {account.BankBalance:N0}");
+            return (true, $"🏦 Withdrew {netAmount:N0} {bankSettings.CurrencyName}{penaltyText}. Bank balance: {account.BankBalance:N0}");
         }
         finally
         {
