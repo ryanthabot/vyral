@@ -34,6 +34,9 @@ public interface ICurrencyRewardsService
     /// auto-approved reward, exactly one CurrencyRewardRedeemedEvent is
     /// published (dispatched as "rewardredeemed" workflows); approval-gated
     /// rewards publish nothing until <see cref="ApproveRedemptionAsync"/>.
+    /// The publish happens inside the per-reward gate (issue #129), so for
+    /// rapid concurrent redeems of the same reward, publish order matches
+    /// durable-save order.
     /// </summary>
     /// <returns>Redemption ID if successful, null if failed</returns>
     Task<string?> RedeemRewardAsync(string rewardId, string username, string platform, string? userInput = null);
@@ -51,7 +54,8 @@ public interface ICurrencyRewardsService
     /// <summary>
     /// Approve a redemption (moderator action). On success publishes exactly
     /// one CurrencyRewardRedeemedEvent — the single "rewardredeemed" fan-out
-    /// for an approval-gated redeem.
+    /// for an approval-gated redeem — while holding the per-reward gate, so
+    /// racing approvals publish in durable-save order (issue #129).
     /// </summary>
     Task<bool> ApproveRedemptionAsync(string redemptionId, string approvedBy, string? notes = null);
 

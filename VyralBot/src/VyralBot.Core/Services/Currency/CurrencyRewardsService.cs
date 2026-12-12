@@ -21,7 +21,11 @@ public class CurrencyRewardsService : ICurrencyRewardsService
     // redemption itself writes). Two rapid !redeem commands from the same
     // viewer would both pass every check before either row is saved and
     // double-spend. These per-reward gates serialize redemptions of the same
-    // reward (different rewards proceed in parallel).
+    // reward (different rewards proceed in parallel). The gate is also held
+    // across the post-save CurrencyRewardRedeemedEvent publish (issue #129),
+    // so same-reward publish order matches durable-save order: a rapid
+    // second redeem cannot save + publish ahead of the first redeem's
+    // still-in-flight publish and dispatch workflows out of redeem order.
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> _rewardGates = new();
 
     private static SemaphoreSlim GetRewardGate(string rewardId)
@@ -131,6 +135,29 @@ public class CurrencyRewardsService : ICurrencyRewardsService
             // Update reward redemption count
             reward.CurrentRedemptions++;
             await _dataService.SaveCurrencyRewardAsync(reward);
+
+            _logger.LogInformation("User {Username} redeemed reward {RewardName} (ID: {RedemptionId})",
+                username, reward.Name, redemption.Id);
+
+            // Fan out only now that the charge AND both saves are durable —
+            // and still INSIDE the per-reward gate (issue #129). Publishing
+            // after gate.Release() let a rapid second redeem of the same
+            // reward durable-save second but publish first whenever this
+            // publish did not complete instantly, dispatching rewardredeemed
+            // workflows out of durable-save order. Holding the gate across
+            // the publish serializes save+publish per reward, so publish
+            // order matches save order. PublishRewardRedeemedAsync swallows
+            // publish failures (logs only), so a failed publish can never
+            // fall into the refund catch for an already-durable redeem; the
+            // real EventBus publish is a DropOldest channel enqueue, so
+            // holding the gate across it does not materially extend the hold.
+            // Approval-gated rewards publish nothing here —
+            // ApproveRedemptionAsync publishes exactly once when a moderator
+            // approves.
+            if (!reward.RequiresApproval)
+            {
+                await PublishRewardRedeemedAsync(redemption);
+            }
         }
         catch (Exception ex)
         {
@@ -151,18 +178,7 @@ public class CurrencyRewardsService : ICurrencyRewardsService
             gate.Release();
         }
 
-        _logger.LogInformation("User {Username} redeemed reward {RewardName} (ID: {RedemptionId})",
-            username, reward!.Name, redemption!.Id);
-
-        // Fan out only now that the charge AND both saves are durable.
-        // Approval-gated rewards publish nothing here — ApproveRedemptionAsync
-        // publishes exactly once when a moderator approves.
-        if (!reward.RequiresApproval)
-        {
-            await PublishRewardRedeemedAsync(redemption);
-        }
-
-        return redemption.Id;
+        return redemption!.Id;
     }
 
     /// <summary>
@@ -218,7 +234,9 @@ public class CurrencyRewardsService : ICurrencyRewardsService
     /// Best-effort fan-out of a durably-saved redemption onto the event bus
     /// (subscribers dispatch it as the canonical "rewardredeemed" workflow
     /// key). A publish failure never rolls the redeem back — the charge and
-    /// row are already durable — it is only logged.
+    /// row are already durable — it is only logged. Callers invoke this
+    /// while holding the per-reward gate (issue #129), so for redeems of the
+    /// same reward, publish order matches durable-save order.
     /// </summary>
     private async Task PublishRewardRedeemedAsync(CurrencyRedemption redemption)
     {
@@ -282,31 +300,49 @@ public class CurrencyRewardsService : ICurrencyRewardsService
                 return false;
             }
 
-            redemption.Status = "Approved";
-            redemption.ProcessedAt = DateTime.UtcNow;
-            redemption.ProcessedBy = approvedBy;
-            redemption.Notes = notes;
-
+            // Also hold the per-reward gate across save + publish (issue #129)
+            // so racing approvals of DIFFERENT redemptions for the same reward
+            // publish in durable-save order — the per-redemption gate above
+            // cannot order those. Lock order is redemption gate -> reward
+            // gate; no path acquires them in the opposite order (the redeem
+            // path holds the reward gate only and never takes a redemption
+            // gate), so this cannot deadlock.
+            var rewardGate = GetRewardGate(redemption.RewardId);
+            await rewardGate.WaitAsync();
             try
             {
-                await _dataService.SaveCurrencyRedemptionAsync(redemption);
+                redemption.Status = "Approved";
+                redemption.ProcessedAt = DateTime.UtcNow;
+                redemption.ProcessedBy = approvedBy;
+                redemption.Notes = notes;
+
+                try
+                {
+                    await _dataService.SaveCurrencyRedemptionAsync(redemption);
+                }
+                catch (Exception ex)
+                {
+                    // Nothing is durable and nothing was published: retryable.
+                    _logger.LogError(ex, "Failed to save approval for redemption {RedemptionId} — not approved, no event published",
+                        redemptionId);
+                    return false;
+                }
+
+                _logger.LogInformation("Redemption {RedemptionId} approved by {ApprovedBy}",
+                    redemptionId, approvedBy);
+
+                // The approval is durable — this is the one fan-out for an
+                // approval-gated redeem (nothing was published at redeem time),
+                // published while still holding the per-reward gate so dispatch
+                // order matches durable-save order (issue #129).
+                await PublishRewardRedeemedAsync(redemption);
+
+                return true;
             }
-            catch (Exception ex)
+            finally
             {
-                // Nothing is durable and nothing was published: retryable.
-                _logger.LogError(ex, "Failed to save approval for redemption {RedemptionId} — not approved, no event published",
-                    redemptionId);
-                return false;
+                rewardGate.Release();
             }
-
-            _logger.LogInformation("Redemption {RedemptionId} approved by {ApprovedBy}",
-                redemptionId, approvedBy);
-
-            // The approval is durable — this is the one fan-out for an
-            // approval-gated redeem (nothing was published at redeem time).
-            await PublishRewardRedeemedAsync(redemption);
-
-            return true;
         }
         finally
         {
