@@ -82,6 +82,11 @@ public class Issue130GateAndAuctionRefundTests
 
         public List<CurrencyAuctionBid> Bids { get; } = new();
 
+        // Issue #162 fault injection: throw on the next N auction-row saves /
+        // bid-log saves (transient DB fault window), then behave normally.
+        public int FailNextAuctionSaves { get; set; }
+        public int FailNextBidSaves { get; set; }
+
         private async Task<UserCurrency?> VictimReadAsync(UserCurrency? snapshot)
         {
             var n = Interlocked.Increment(ref _victimReads);
@@ -206,6 +211,11 @@ public class Issue130GateAndAuctionRefundTests
 
                 case nameof(IDataService.SaveCurrencyAuctionAsync):
                 {
+                    if (FailNextAuctionSaves > 0)
+                    {
+                        FailNextAuctionSaves--;
+                        throw new InvalidOperationException("Injected auction-save fault (issue #162 test).");
+                    }
                     var auction = (CurrencyAuction)args![0]!;
                     lock (_lock)
                     {
@@ -216,6 +226,11 @@ public class Issue130GateAndAuctionRefundTests
 
                 case nameof(IDataService.SaveCurrencyAuctionBidAsync):
                 {
+                    if (FailNextBidSaves > 0)
+                    {
+                        FailNextBidSaves--;
+                        throw new InvalidOperationException("Injected bid-log-save fault (issue #162 test).");
+                    }
                     lock (_lock)
                     {
                         Bids.Add((CurrencyAuctionBid)args![0]!);

@@ -127,6 +127,28 @@ in-flight mutation — can never be evicted and orphaned onto a second
 semaphore for the same account. Pinned by
 `tests/VyralBot.UI.Tests/Issue130GateAndAuctionRefundTests.cs`.
 
+**Follow-ups (issue #162).** `PlaceBidAsync` now claims first, like Cancel:
+the new bidder is saved as current *before* any money moves, so a failed
+auction save issues no charge and no refund and the bid stays retryable.
+(Previously the save ran after deduct+refund, and a save fault left a
+retry that could refund/charge both sides a second time.) The deduction and
+the outbid refund follow the claim; either failing compensates/reverts the
+claim back to the previous bidder (a failed revert save is CRITICAL-logged,
+the same double-fault residual as Cancel's revert). No auction save follows
+the refund any more; the bid-history row is saved last, and if that save
+faults the bid is still reported placed (the auction row already landed
+with money moved exactly once) and the missing history row is logged. Bank
+withdrawal likewise checks the wallet-credit bool (issue #162): the bank
+deduction is saved first, and a credit that returns `false` or throws
+CRITICAL-logs, reverts the bank deduction, and reports failure — never
+success — without consuming the withdrawal cooldown, so the withdrawal
+stays immediately retryable; a failed revert save is CRITICAL-logged for
+manual adjustment. Gate pins were extended in
+`tests/VyralBot.UI.Tests/Issue162BankWithdrawPlaceBidAndGatePinTests.cs`:
+refcount/semaphore balance back to idle on the new fault exits, and the
+bank gate's eviction CAS under 32-way concurrent issue (one pinned holder,
+evictable again once all pins drop).
+
 ## Watchtime behavior
 
 - Accrual is per `(username, platform)` row; Discord **never** accrues
