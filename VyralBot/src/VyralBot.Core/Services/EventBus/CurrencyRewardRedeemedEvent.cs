@@ -9,7 +9,10 @@ namespace VyralBot.Core.Services.EventBus;
 /// native Twitch/Kick channel-point redeems use, with the same variable
 /// shape ({reward}/{cost}, plus {args} from <see cref="UserInput"/>). No
 /// platform user id exists on this path (the currency service keys viewers
-/// by username + platform), so no userId is carried.
+/// by username + platform), so no userId is carried. The currency service
+/// publishes inside its per-reward gate (issue #129), so same-reward
+/// publishes enqueue in durable-save order; downstream EventBus handler
+/// and workflow execution remain concurrent by design.
 /// </summary>
 public record CurrencyRewardRedeemedEvent : EventBase
 {

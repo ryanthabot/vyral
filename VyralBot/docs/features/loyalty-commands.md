@@ -70,6 +70,19 @@ publishes onto the event bus:
   the viewer's input; no platform `userId` exists on this path). A chat
   redeem can therefore fire the same overlay/workflow/device flows as a
   native redeem.
+- **Publish ordering (issue #129).** The publish happens *inside* the same
+  per-reward gate that serializes the saves (previously it ran just after
+  the gate was released, so a rapid second redeem of the same reward could
+  durable-save second but publish — and thus dispatch `rewardredeemed`
+  workflows — first whenever the first publish did not complete instantly).
+  Same-reward publish order now matches durable-save order, for both
+  auto-approved redeems and approvals. Different rewards are not serialized
+  against each other (each publish still follows its own durable save), and
+  downstream EventBus handler/workflow execution remains concurrent by
+  design. Pinned by
+  `CurrencyRedeemAtomicityTests.ConcurrentRedeems_PublishOrderMatchesDurableSaveOrder`
+  and `ConcurrentApprovals_PublishOrderMatchesDurableSaveOrder` (gated first
+  publish; second redeem/approval given every chance to overtake).
 - **Approval-gated rewards** (`RequiresApproval`) publish nothing at redeem
   time (the row stays `Pending`); `ApproveRedemptionAsync` publishes exactly
   one event once the approval is saved. Rejection refunds and publishes

@@ -29,6 +29,10 @@ namespace VyralBot.UI.Tests;
 ///    end-to-end dispatch test at the bottom pins that seam).
 ///  • Gates — insufficient balance / cooldown / per-user limit / disabled /
 ///    not-found: no charge, no row, no event.
+///  • Publish ordering (issue #129) — under rapid concurrent redeems of the
+///    same reward, the <see cref="CurrencyRewardRedeemedEvent"/> publish
+///    order must match the durable-save order, so workflows are not
+///    dispatched out of redeem order.
 /// </summary>
 public class CurrencyRedeemAtomicityTests
 {
@@ -38,6 +42,21 @@ public class CurrencyRedeemAtomicityTests
         public List<CurrencyRedemption> Redemptions { get; } = new();
         public bool ThrowOnSaveRedemption { get; set; }
         public bool ThrowOnSaveReward { get; set; }
+
+        // Usernames in the order SaveCurrencyRedemptionAsync calls completed
+        // successfully — i.e. durable-save order, including approval re-saves
+        // of existing rows. The issue #129 ordering pins compare publish
+        // order against this.
+        private readonly object _saveOrderGate = new();
+        private readonly List<string> _redemptionSaveOrder = new();
+
+        public string[] RedemptionSaveOrderSnapshot()
+        {
+            lock (_saveOrderGate)
+            {
+                return _redemptionSaveOrder.ToArray();
+            }
+        }
 
         public new Task<CurrencyReward?> GetCurrencyRewardAsync(string id)
             => Task.FromResult(Rewards.TryGetValue(id, out var r) ? r : null);
@@ -74,7 +93,15 @@ public class CurrencyRedeemAtomicityTests
             if (ThrowOnSaveRedemption)
                 throw new InvalidOperationException("simulated redemption save failure");
             if (!Redemptions.Any(r => r.Id == redemption.Id))
+            {
                 Redemptions.Add(redemption);
+            }
+
+            lock (_saveOrderGate)
+            {
+                _redemptionSaveOrder.Add(redemption.Username);
+            }
+
             return Task.CompletedTask;
         }
 
@@ -96,6 +123,68 @@ public class CurrencyRedeemAtomicityTests
         {
             Published.Add(@event);
             return Task.CompletedTask;
+        }
+
+        public Task<Guid> SubscribeAsync<TEvent>(Func<TEvent, Task> handler, CancellationToken cancellationToken = default) where TEvent : IEvent
+            => Task.FromResult(Guid.NewGuid());
+
+        public void Unsubscribe(Guid subscriptionId) { }
+        public int SubscriptionCount => 0;
+    }
+
+    /// <summary>
+    /// Bus whose FIRST <see cref="CurrencyRewardRedeemedEvent"/> publish
+    /// blocks until the test releases it; later publishes complete at once.
+    /// Records usernames in publish-<i>completion</i> order (the order the
+    /// enqueue finishes — what downstream dispatch can observe). Models a
+    /// publish that does not complete instantly (e.g. a full EventBus
+    /// channel), which is exactly the window in which a rapid second redeem
+    /// can overtake the first redeem's publish.
+    /// </summary>
+    private sealed class GatedFirstPublishBus : IEventBus
+    {
+        private readonly object _gate = new();
+        private readonly List<string> _publishOrder = new();
+        private int _currencyPublishes;
+
+        public TaskCompletionSource FirstPublishEntered { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource ReleaseFirstPublish { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource SecondPublishCompleted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public string[] PublishOrderSnapshot()
+        {
+            lock (_gate)
+            {
+                return _publishOrder.ToArray();
+            }
+        }
+
+        public async Task PublishAsync<TEvent>(TEvent @event, CancellationToken cancellationToken = default) where TEvent : IEvent
+        {
+            if (@event is CurrencyRewardRedeemedEvent currencyEvent)
+            {
+                var ordinal = Interlocked.Increment(ref _currencyPublishes);
+                if (ordinal == 1)
+                {
+                    FirstPublishEntered.TrySetResult();
+                    await ReleaseFirstPublish.Task;
+                }
+
+                lock (_gate)
+                {
+                    _publishOrder.Add(currencyEvent.Username);
+                }
+
+                if (ordinal == 2)
+                {
+                    SecondPublishCompleted.TrySetResult();
+                }
+            }
         }
 
         public Task<Guid> SubscribeAsync<TEvent>(Func<TEvent, Task> handler, CancellationToken cancellationToken = default) where TEvent : IEvent
@@ -348,6 +437,138 @@ public class CurrencyRedeemAtomicityTests
         Assert.Equal(500, currency.Balances["alice|Twitch"]);
         AssertSingleRefund(currency);
         Assert.Empty(bus.Published);
+    }
+
+    // ===== publish ordering under concurrent redeems (issue #129) =====
+
+    [Fact]
+    public async Task ConcurrentRedeems_PublishOrderMatchesDurableSaveOrder()
+    {
+        // Two rapid redeems of the SAME reward. Alice's redeem durably saves
+        // first, then her publish blocks (gated bus). Bob's redeem starts
+        // while Alice's publish is still in flight and gets every chance to
+        // complete its save AND its publish first. The contract: workflow
+        // dispatch order (publish-completion order) must match durable-save
+        // order — [alice, bob] — never [bob, alice].
+        var data = new RedeemDataService();
+        var reward = new CurrencyReward
+        {
+            Id = Guid.NewGuid().ToString(),
+            Name = "Hydrate",
+            Cost = 100,
+            IsEnabled = true,
+            RequiresApproval = false,
+        };
+        data.Rewards[reward.Id] = reward;
+
+        var currency = new Wave2TestCurrencyService(data);
+        currency.Balances["alice|Twitch"] = 500;
+        currency.Balances["bob|Twitch"] = 500;
+
+        var bus = new GatedFirstPublishBus();
+        var service = new CurrencyRewardsService(
+            NullLogger<CurrencyRewardsService>.Instance, data, currency, bus);
+
+        var redeemAlice = service.RedeemRewardAsync(reward.Id, "alice", "Twitch", "first");
+        // Alice is durably saved and inside her (blocked) publish.
+        await bus.FirstPublishEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(new[] { "alice" }, data.RedemptionSaveOrderSnapshot());
+
+        var redeemBob = service.RedeemRewardAsync(reward.Id, "bob", "Twitch", "second");
+
+        try
+        {
+            // Give Bob every opportunity to overtake: in the buggy shape his
+            // whole redeem (save + publish) completes here, before Alice's
+            // blocked publish is released. In the correct shape Bob cannot
+            // even save until Alice's publish completes, so this simply
+            // elapses.
+            _ = await Task.WhenAny(
+                bus.SecondPublishCompleted.Task,
+                Task.Delay(TimeSpan.FromSeconds(2)));
+        }
+        finally
+        {
+            bus.ReleaseFirstPublish.TrySetResult();
+        }
+
+        var redemptionIds = await Task.WhenAll(redeemAlice, redeemBob)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.All(redemptionIds, Assert.NotNull);
+
+        Assert.Equal(new[] { "alice", "bob" }, data.RedemptionSaveOrderSnapshot());
+        Assert.Equal(
+            data.RedemptionSaveOrderSnapshot(),
+            bus.PublishOrderSnapshot());
+    }
+
+    [Fact]
+    public async Task ConcurrentApprovals_PublishOrderMatchesDurableSaveOrder()
+    {
+        // Approval twin of the pin above: ApproveRedemptionAsync is the one
+        // fan-out for approval-gated rewards, so it holds the same per-reward
+        // gate across save + publish (issue #129). Alice's approval durably
+        // saves first, then her publish blocks; Bob's approval of a different
+        // pending redemption for the same reward starts meanwhile and must
+        // not save + publish ahead of her.
+        var data = new RedeemDataService();
+        var reward = new CurrencyReward
+        {
+            Id = Guid.NewGuid().ToString(),
+            Name = "Hydrate",
+            Cost = 100,
+            IsEnabled = true,
+            RequiresApproval = true,
+        };
+        data.Rewards[reward.Id] = reward;
+
+        CurrencyRedemption PendingRow(string username) => new()
+        {
+            Id = Guid.NewGuid().ToString(),
+            RewardId = reward.Id,
+            RewardName = reward.Name,
+            Username = username,
+            Platform = "Twitch",
+            Cost = reward.Cost,
+            Status = "Pending",
+            RedeemedAt = DateTime.UtcNow,
+        };
+        var aliceRow = PendingRow("alice");
+        var bobRow = PendingRow("bob");
+        data.Redemptions.Add(aliceRow);
+        data.Redemptions.Add(bobRow);
+
+        var currency = new Wave2TestCurrencyService(data);
+        var bus = new GatedFirstPublishBus();
+        var service = new CurrencyRewardsService(
+            NullLogger<CurrencyRewardsService>.Instance, data, currency, bus);
+
+        var approveAlice = service.ApproveRedemptionAsync(aliceRow.Id, "mod1");
+        // Alice's approval is durably saved and inside her (blocked) publish.
+        await bus.FirstPublishEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(new[] { "alice" }, data.RedemptionSaveOrderSnapshot());
+
+        var approveBob = service.ApproveRedemptionAsync(bobRow.Id, "mod1");
+
+        try
+        {
+            _ = await Task.WhenAny(
+                bus.SecondPublishCompleted.Task,
+                Task.Delay(TimeSpan.FromSeconds(2)));
+        }
+        finally
+        {
+            bus.ReleaseFirstPublish.TrySetResult();
+        }
+
+        var results = await Task.WhenAll(approveAlice, approveBob)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.All(results, Assert.True);
+
+        Assert.Equal(new[] { "alice", "bob" }, data.RedemptionSaveOrderSnapshot());
+        Assert.Equal(
+            data.RedemptionSaveOrderSnapshot(),
+            bus.PublishOrderSnapshot());
     }
 
     // ===== end-to-end: the event reaches the "rewardredeemed" workflow dispatch =====
