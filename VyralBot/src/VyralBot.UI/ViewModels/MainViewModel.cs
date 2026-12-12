@@ -2676,6 +2676,11 @@ public partial class MainViewModel : ViewModelBase
         // Dispose Chat Hub (hub page, re-initializes each time)
         if (_chatHubViewModel != null && _chatHubViewModel != excludeViewModel)
         {
+            // Singleton trap as with OBS/Restream below: the scope holds a
+            // singleton, so its Dispose never runs the VM's — dispose
+            // explicitly or the PlatformConnectionChangedEvent handler
+            // (#171) stays subscribed after navigating away.
+            _chatHubViewModel.Dispose();
             _chatHubScope?.Dispose();
             _chatHubScope = null;
             _chatHubViewModel = null;
