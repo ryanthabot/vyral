@@ -13,7 +13,7 @@ XAML view for the chat interface. Displays messages from multiple platforms with
 - Platform selector dropdown
 - Per-platform settings popups (Twitch, Kick, YouTube, TikTok)
 - Message input with send button
-- Badge display via `ChatMessage.BadgeImages`: uncached badge images load single-flight in the background (never on the caller thread) and publish frozen `BitmapImage`s via `PropertyChanged("BadgeImages")`; already-cached badges appear immediately
+- Badge display via `ChatMessage.BadgeImages`: uncached badge images load single-flight in the background (never on the caller thread) and publish frozen `BitmapImage`s via `PropertyChanged("BadgeImages")`; already-cached badges appear immediately. A failed load is retried by the next sighting of that badge URL, a badge completing while a message is being constructed still publishes to it, and badges mutated into the `Badges` dictionary after an empty setter (YouTube path) publish when `InitializeBadges()` runs
 
 ## All Files
 | File | Description |

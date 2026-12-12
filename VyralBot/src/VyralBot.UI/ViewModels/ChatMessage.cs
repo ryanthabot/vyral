@@ -20,8 +20,9 @@ public class ChatMessage : INotifyPropertyChanged
 	// download. The Lazy wrapper is what ConcurrentDictionary.GetOrAdd may
 	// duplicate under contention; only the stored Lazy is ever forced, so
 	// discarded candidates never start a request. Entries whose load failed
-	// (null/faulted/canceled) are evicted on the next sighting so a later
-	// message retries instead of the badge being dead until restart.
+	// (null/faulted/canceled) are evicted and retried by the next sighting
+	// itself (#116), so a later message gets a fresh load instead of the
+	// badge being dead until restart.
 	private static readonly ConcurrentDictionary<string, Lazy<Task<BitmapImage?>>> _badgeImageCache;
 
 	// Completed (successful) loads by URL, for synchronous lookup when a
@@ -114,10 +115,17 @@ public class ChatMessage : INotifyPropertyChanged
 
 	public void InitializeBadges()
 	{
+		// A non-null _badgeImages only means *something* was computed — e.g.
+		// the YouTube path runs the Badges setter with an empty dictionary
+		// and then mutates that dictionary directly (#116). Compare the
+		// desired badges against the ones the last compute used, so late
+		// mutations still compute while setter-then-Initialize callers
+		// (desired unchanged) remain a no-op.
+		var desired = BuildDesiredBadges();
 		bool needsCompute;
 		lock (_badgeImagesLock)
 		{
-			needsCompute = _badgeImages == null;
+			needsCompute = _badgeImages == null || !desired.SequenceEqual(_desiredBadges);
 		}
 		if (needsCompute && _badges.Count > 0)
 		{
@@ -147,17 +155,28 @@ public class ChatMessage : INotifyPropertyChanged
 	/// </summary>
 	internal static Task<BitmapImage?> LoadBadgeImageAsync(string url)
 	{
-		var lazy = _badgeImageCache.GetOrAdd(url, u => new Lazy<Task<BitmapImage?>>(
-			() => DownloadBadgeImageAsync(u),
-			LazyThreadSafetyMode.ExecutionAndPublication));
+		var lazy = _badgeImageCache.GetOrAdd(url, CreateBadgeLazy);
 		var task = lazy.Value;
 		if (IsFailedBadgeLoad(task, url))
 		{
-			// Evict so the NEXT sighting retries; awaiters of this task
-			// still observe the (null) failure and stay usable.
+			// This sighting retries itself (#116): evict the failed entry
+			// and return a fresh load's task instead of the failed one.
+			// Awaiters of the old task still observe its (null) failure and
+			// stay usable. Only one retry per sighting, so a load that
+			// fails synchronously (e.g. a bad data: URI) cannot loop here;
+			// the following sighting retries again.
 			EvictBadgeLoad(url, lazy);
+			var retryLazy = _badgeImageCache.GetOrAdd(url, CreateBadgeLazy);
+			return retryLazy.Value;
 		}
 		return task;
+	}
+
+	private static Lazy<Task<BitmapImage?>> CreateBadgeLazy(string url)
+	{
+		return new Lazy<Task<BitmapImage?>>(
+			() => DownloadBadgeImageAsync(url),
+			LazyThreadSafetyMode.ExecutionAndPublication);
 	}
 
 	private static bool IsFailedBadgeLoad(Task<BitmapImage?> task, string url)
@@ -233,8 +252,12 @@ public class ChatMessage : INotifyPropertyChanged
 		return _completedBadgeImages.TryGetValue(url, out image);
 	}
 
-	// Caller must hold _badgeImagesLock.
-	private List<BadgeInfo> BuildAvailableBadgeImages()
+	// Caller must hold _badgeImagesLock. Each desired URL is checked exactly
+	// once in this pass: cached URLs go into the result, the rest are
+	// appended to pendingUrls (when given) — the caller attaches loads for
+	// precisely that pending set, captured atomically with this snapshot
+	// (#116 lost-publish window).
+	private List<BadgeInfo> BuildAvailableBadgeImages(List<string>? pendingUrls = null)
 	{
 		var list = new List<BadgeInfo>();
 		foreach (var (name, url) in _desiredBadges)
@@ -246,6 +269,10 @@ public class ChatMessage : INotifyPropertyChanged
 					Name = name,
 					Image = bitmapImage
 				});
+			}
+			else
+			{
+				pendingUrls?.Add(url);
 			}
 		}
 		return list;
@@ -301,7 +328,7 @@ public class ChatMessage : INotifyPropertyChanged
 		}
 	}
 
-	private List<BadgeInfo> ComputeBadgeImages()
+	private List<(string Name, string Url)> BuildDesiredBadges()
 	{
 		var desired = new List<(string Name, string Url)>();
 		foreach (KeyValuePair<string, string> item in _badges.OrderBy<KeyValuePair<string, string>, int>((KeyValuePair<string, string> b) => GetBadgePriority(b.Key)))
@@ -337,28 +364,39 @@ public class ChatMessage : INotifyPropertyChanged
 			}
 		}
 
+		return desired;
+	}
+
+	private List<BadgeInfo> ComputeBadgeImages()
+	{
+		var desired = BuildDesiredBadges();
+
 		List<BadgeInfo> available;
+		List<string> pendingUrls;
 		int generation;
 		lock (_badgeImagesLock)
 		{
 			generation = ++_badgeGeneration;
 			_desiredBadges = desired;
-			available = BuildAvailableBadgeImages();
+			pendingUrls = new List<string>();
+			available = BuildAvailableBadgeImages(pendingUrls);
 			_badgeImages = available;
 		}
 		this.PropertyChanged?.Invoke(this, new PropertyChangedEventArgs("BadgeImages"));
 
-		// Already-cached badges are in the list above; uncached remote badges
-		// load in the background (single-flight per URL) and publish via
-		// PropertyChanged("BadgeImages") on completion. The caller thread
-		// never waits on the network.
+		// Already-cached badges are in the list above; badges pending at
+		// snapshot time load in the background (single-flight per URL) and
+		// publish via PropertyChanged("BadgeImages") on completion. The
+		// caller thread never waits on the network. Attach exactly the
+		// pending set captured under the lock above — do NOT re-check the
+		// cache here: a download completing between the snapshot and this
+		// loop must still attach (its already-completed task publishes a
+		// rebuilt list that now includes it), otherwise that message would
+		// permanently lack the badge (#116 lost-publish window).
 		SynchronizationContext? syncContext = SynchronizationContext.Current;
-		foreach (var (name, url) in desired)
+		foreach (var url in pendingUrls)
 		{
-			if (!TryGetCachedBadgeImage(url, out _))
-			{
-				AttachBadgeLoadAsync(generation, url, syncContext);
-			}
+			AttachBadgeLoadAsync(generation, url, syncContext);
 		}
 		return available;
 	}
