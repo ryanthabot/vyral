@@ -1,0 +1,518 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using Xunit;
+using VyralBot.UI.ViewModels;
+
+namespace VyralBot.UI.Tests;
+
+/// <summary>
+/// Issue #24: ChatMessage used to download badge images with sync-over-async
+/// HTTP inside the Badges setter / InitializeBadges, blocking the caller
+/// (EventBus handler / UI thread) on network I/O for the first sighting of
+/// each badge URL. The fix loads badges single-flight and asynchronously:
+/// uncached remote badges resolve to an initially-empty list and publish
+/// via PropertyChanged("BadgeImages") when the download completes, while
+/// already-cached badges appear synchronously as before.
+/// </summary>
+public class ChatMessageBadgeAsyncTests
+{
+    private const string ChatMessageRelativePath =
+        "VyralBot/src/VyralBot.UI/ViewModels/ChatMessage.cs";
+
+    // 1x1 transparent PNG.
+    private const string PngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+
+    private const string SubscriberBadgeId = "5d9f2208-5dd8-11e7-8513-2ff4adfae661";
+    private const string VipBadgeId = "b817aba4-fad8-49e2-b88a-7cc744dfa6ec";
+
+    [Fact]
+    public void ChatMessageSource_HasNoSyncOverAsyncBadgeDownload()
+    {
+        var root = FindRepoRoot()
+            ?? throw new InvalidOperationException(
+                "Could not locate the repo root from " + AppContext.BaseDirectory);
+
+        var path = Path.Combine(root, ChatMessageRelativePath);
+        Assert.True(File.Exists(path), $"Expected source file at {path}");
+        var source = File.ReadAllText(path);
+
+        // The blocking calls at the heart of issue #24.
+        Assert.DoesNotContain("GetAwaiter().GetResult()", source);
+        Assert.DoesNotContain(".GetResult()", source);
+    }
+
+    [Fact]
+    public void BadgesSetter_UncachedRemoteBadge_DoesNotBlockCaller()
+    {
+        // Ensure the subscriber badge URL is NOT in the static cache, so the
+        // setter hits the download path (the first-sighting case from #24).
+        ClearBadgeCaches();
+
+        long elapsedMs = -1;
+        int immediateCount = -1;
+        Exception? threadError = null;
+
+        // BitmapImage creation is STA-friendly in the app (UI thread), so run
+        // the probe on an STA thread just like production caller threads.
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var message = new ChatMessage { Username = "alice", Message = "hi" };
+                var sw = Stopwatch.StartNew();
+                message.Badges = new Dictionary<string, string>
+                {
+                    ["subscriber"] = "1",
+                };
+                sw.Stop();
+                elapsedMs = sw.ElapsedMilliseconds;
+                immediateCount = message.BadgeImages.Count;
+            }
+            catch (Exception ex)
+            {
+                threadError = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        Assert.Null(threadError);
+        Assert.True(elapsedMs >= 0, "Badges setter did not run.");
+
+        // Async loading contract: the setter must return without waiting on
+        // the network. A generous bound — the sync-over-async path blocks
+        // for the full download (up to the 5s HttpClient timeout) — while
+        // the async path returns in milliseconds.
+        Assert.True(elapsedMs < 1500,
+            $"Badges setter blocked the caller for {elapsedMs}ms on an uncached remote badge " +
+            "(sync-over-async download) — expected non-blocking async load.");
+
+        // Uncached remote badges are not yet available when the setter
+        // returns: the list starts empty and is published later via
+        // PropertyChanged("BadgeImages") when the download completes.
+        // (Pre-fix, a fast download instead populates the list synchronously
+        // during the setter, which is exactly the reported blocking.)
+        Assert.Equal(0, immediateCount);
+    }
+
+    [Fact]
+    public void ConcurrentMessages_UncachedBadge_ShareSingleDownload_AndPublishOnCompletion()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new StubHandler(async (request, cancellationToken) =>
+        {
+            await gate.Task.ConfigureAwait(false);
+            return PngResponse();
+        });
+        var (fakeClient, originalClient) = InstallFakeClient(handler);
+        try
+        {
+            const int messageCount = 5;
+            var messages = new ChatMessage?[messageCount];
+            var immediateCounts = new int[messageCount];
+            var notifications = new int[messageCount];
+            var notificationsAtReturn = new int[messageCount];
+            var errors = new Exception?[messageCount];
+            using var barrier = new Barrier(messageCount);
+            var threads = new Thread[messageCount];
+
+            for (int i = 0; i < messageCount; i++)
+            {
+                int index = i;
+                threads[i] = new Thread(() =>
+                {
+                    try
+                    {
+                        var message = new ChatMessage { Username = "user" + index, Message = "hi" };
+                        message.PropertyChanged += (_, e) =>
+                        {
+                            if (e.PropertyName == "BadgeImages")
+                            {
+                                Interlocked.Increment(ref notifications[index]);
+                            }
+                        };
+                        // Release all setters at once so they race on the
+                        // same uncached badge URL.
+                        barrier.SignalAndWait(TimeSpan.FromSeconds(10));
+                        message.Badges = new Dictionary<string, string>
+                        {
+                            ["subscriber"] = "1",
+                        };
+                        messages[index] = message;
+                        immediateCounts[index] = message.BadgeImages.Count;
+                        notificationsAtReturn[index] = Volatile.Read(ref notifications[index]);
+                    }
+                    catch (Exception ex)
+                    {
+                        errors[index] = ex;
+                    }
+                });
+                threads[i].SetApartmentState(ApartmentState.STA);
+                threads[i].Start();
+            }
+
+            foreach (var thread in threads)
+            {
+                Assert.True(thread.Join(TimeSpan.FromSeconds(15)),
+                    "A Badges setter did not return while the badge download was still gated " +
+                    "(sync-over-async blocking?).");
+            }
+
+            for (int i = 0; i < messageCount; i++)
+            {
+                Assert.Null(errors[i]);
+                Assert.Equal(0, immediateCounts[i]);
+            }
+
+            // Single-flight: five concurrent first-sightings, one download.
+            Assert.Equal(1, handler.CallCount);
+
+            gate.SetResult();
+
+            Assert.True(
+                WaitUntil(() => messages.All(m => m != null && m.BadgeImages.Count == 1)),
+                "Badge images never published after the gated download completed.");
+
+            for (int i = 0; i < messageCount; i++)
+            {
+                var message = messages[i]!;
+                Assert.True(notifications[i] > notificationsAtReturn[i],
+                    $"Message {i} did not raise PropertyChanged(\"BadgeImages\") after its badge download completed.");
+                var image = message.BadgeImages[0].Image;
+                Assert.Equal("Subscriber", message.BadgeImages[0].Name);
+                Assert.True(image.IsFrozen, "Published badge image must be frozen for cross-thread UI use.");
+                Assert.Equal(1, image.PixelWidth);
+            }
+
+            Assert.Equal(1, handler.CallCount);
+        }
+        finally
+        {
+            RestoreFakeClient(fakeClient, originalClient);
+        }
+    }
+
+    [Fact]
+    public void FailedBadgeDownload_LeavesMessageUsableWithOtherBadges()
+    {
+        var handler = new StubHandler(async (request, cancellationToken) =>
+        {
+            await Task.Delay(30, cancellationToken).ConfigureAwait(false);
+            if (request.RequestUri!.ToString().Contains(SubscriberBadgeId))
+            {
+                throw new HttpRequestException("simulated badge CDN failure");
+            }
+            return PngResponse();
+        });
+        var (fakeClient, originalClient) = InstallFakeClient(handler);
+        try
+        {
+            ChatMessage? message = null;
+            var error = RunOnStaThread(() =>
+            {
+                message = new ChatMessage { Username = "alice", Message = "hello" };
+                message.Badges = new Dictionary<string, string>
+                {
+                    ["subscriber"] = "1",
+                    ["vip"] = "1",
+                };
+                // Construction-path callers invoke this too; it must not
+                // throw or block on the failed download either.
+                message.InitializeBadges();
+            });
+
+            Assert.Null(error);
+            Assert.NotNull(message);
+            Assert.True(
+                WaitUntil(() => message!.BadgeImages.Any(b => b.Name == "VIP")),
+                "The surviving VIP badge never appeared.");
+
+            // Give the failed subscriber download time to (not) publish.
+            Thread.Sleep(400);
+            var result = message!;
+            Assert.Equal("alice", result.Username);
+            Assert.Equal("hello", result.Message);
+            Assert.Single(result.BadgeImages);
+            Assert.Equal("VIP", result.BadgeImages[0].Name);
+            Assert.True(result.BadgeImages[0].Image.IsFrozen);
+        }
+        finally
+        {
+            RestoreFakeClient(fakeClient, originalClient);
+        }
+    }
+
+    [Fact]
+    public void TimedOutBadgeDownload_LeavesMessageUsableWithOtherBadges()
+    {
+        var handler = new StubHandler(async (request, cancellationToken) =>
+        {
+            if (request.RequestUri!.ToString().Contains(SubscriberBadgeId))
+            {
+                // Far longer than the fake client's 300ms timeout.
+                await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
+            }
+            return PngResponse();
+        });
+        var (fakeClient, originalClient) = InstallFakeClient(
+            handler, timeout: TimeSpan.FromMilliseconds(300));
+        try
+        {
+            ChatMessage? message = null;
+            var error = RunOnStaThread(() =>
+            {
+                message = new ChatMessage { Username = "bob", Message = "hey" };
+                message.Badges = new Dictionary<string, string>
+                {
+                    ["subscriber"] = "1",
+                    ["vip"] = "1",
+                };
+            });
+
+            Assert.Null(error);
+            Assert.NotNull(message);
+            Assert.True(
+                WaitUntil(() => message!.BadgeImages.Any(b => b.Name == "VIP")),
+                "The surviving VIP badge never appeared.");
+
+            Thread.Sleep(600);
+            var result = message!;
+            Assert.Single(result.BadgeImages);
+            Assert.Equal("VIP", result.BadgeImages[0].Name);
+        }
+        finally
+        {
+            RestoreFakeClient(fakeClient, originalClient);
+        }
+    }
+
+    [Fact]
+    public void InitializeBadges_UncachedRemoteBadge_DoesNotBlockCaller()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new StubHandler(async (request, cancellationToken) =>
+        {
+            await gate.Task.ConfigureAwait(false);
+            return PngResponse();
+        });
+        var (fakeClient, originalClient) = InstallFakeClient(handler);
+        try
+        {
+            ChatMessage? message = null;
+            long elapsedMs = -1;
+            int immediateCount = -1;
+            var error = RunOnStaThread(() =>
+            {
+                var created = new ChatMessage { Username = "carol", Message = "hi" };
+                // ChatViewModel populates the backing dictionary and then
+                // calls InitializeBadges; mirror that without going through
+                // the Badges setter's own resolution.
+                var badgesField = typeof(ChatMessage).GetField(
+                        "_badges", BindingFlags.NonPublic | BindingFlags.Instance)
+                    ?? throw new InvalidOperationException("ChatMessage._badges moved — update the #24 tests");
+                badgesField.SetValue(created, new Dictionary<string, string>
+                {
+                    ["subscriber"] = "1",
+                });
+                var sw = Stopwatch.StartNew();
+                created.InitializeBadges();
+                sw.Stop();
+                elapsedMs = sw.ElapsedMilliseconds;
+                immediateCount = created.BadgeImages.Count;
+                message = created;
+            });
+
+            Assert.Null(error);
+            Assert.True(elapsedMs >= 0 && elapsedMs < 1500,
+                $"InitializeBadges blocked the caller for {elapsedMs}ms on an uncached remote badge.");
+            Assert.Equal(0, immediateCount);
+
+            gate.SetResult();
+            Assert.True(
+                WaitUntil(() => message!.BadgeImages.Count == 1),
+                "Badge image never published after the gated download completed.");
+            Assert.Equal("Subscriber", message!.BadgeImages[0].Name);
+        }
+        finally
+        {
+            RestoreFakeClient(fakeClient, originalClient);
+        }
+    }
+
+    [Fact]
+    public async Task DataUriBadge_ResolvesWithoutHttp_AndInvalidDataDoesNotThrow()
+    {
+        var handler = new StubHandler((request, cancellationToken) =>
+            Task.FromResult(PngResponse()));
+        var (fakeClient, originalClient) = InstallFakeClient(handler);
+        try
+        {
+            var image = await ChatMessage.LoadBadgeImageAsync(
+                "data:image/png;base64," + PngBase64);
+            Assert.NotNull(image);
+            Assert.True(image!.IsFrozen);
+            Assert.Equal(1, image.PixelWidth);
+            Assert.Equal(0, handler.CallCount);
+
+            var invalid = await ChatMessage.LoadBadgeImageAsync(
+                "data:image/png;base64,!!!not-base64!!!");
+            Assert.Null(invalid);
+            Assert.Equal(0, handler.CallCount);
+        }
+        finally
+        {
+            RestoreFakeClient(fakeClient, originalClient);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
+
+    private static HttpResponseMessage PngResponse()
+    {
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(Convert.FromBase64String(PngBase64)),
+        };
+    }
+
+    private static (HttpClient Fake, HttpClient Original) InstallFakeClient(
+        HttpMessageHandler handler, TimeSpan? timeout = null)
+    {
+        var original = ChatMessage.HttpClientForTests;
+        var fake = new HttpClient(handler)
+        {
+            Timeout = timeout ?? TimeSpan.FromSeconds(5),
+        };
+        ChatMessage.HttpClientForTests = fake;
+        ChatMessage.ClearBadgeImageCacheForTests();
+        return (fake, original);
+    }
+
+    private static void RestoreFakeClient(HttpClient fake, HttpClient original)
+    {
+        ChatMessage.HttpClientForTests = original;
+        ChatMessage.ClearBadgeImageCacheForTests();
+        fake.Dispose();
+    }
+
+    private static Exception? RunOnStaThread(Action action, int timeoutMs = 15000)
+    {
+        Exception? error = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        if (!thread.Join(timeoutMs))
+        {
+            return new TimeoutException("STA action did not finish within " + timeoutMs + "ms.");
+        }
+        return error;
+    }
+
+    private static bool WaitUntil(Func<bool> condition, int timeoutMs = 10000)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (condition())
+            {
+                return true;
+            }
+            Thread.Sleep(20);
+        }
+        return condition();
+    }
+
+    /// <summary>
+    /// Clears every static dictionary-typed cache on ChatMessage via
+    /// reflection, without assuming the cache's concrete shape.
+    /// </summary>
+    private static void ClearBadgeCaches()
+    {
+        foreach (var field in typeof(ChatMessage).GetFields(
+                     BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public))
+        {
+            object? value;
+            try
+            {
+                value = field.GetValue(null);
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (value == null)
+            {
+                continue;
+            }
+
+            var clear = value.GetType().GetMethod("Clear", Type.EmptyTypes);
+            if (clear != null && field.FieldType.Name.Contains("Dictionary"))
+            {
+                clear.Invoke(value, null);
+            }
+        }
+    }
+
+    private static string? FindRepoRoot()
+    {
+        foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            var dir = new DirectoryInfo(start);
+            for (var i = 0; i < 12 && dir != null; i++)
+            {
+                var candidate = Path.Combine(dir.FullName, ChatMessageRelativePath);
+                if (File.Exists(candidate))
+                {
+                    return dir.FullName;
+                }
+
+                dir = dir.Parent;
+            }
+        }
+
+        return null;
+    }
+
+    private sealed class StubHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _respond;
+        private int _callCount;
+
+        public StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond)
+        {
+            _respond = respond;
+        }
+
+        public int CallCount => Volatile.Read(ref _callCount);
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _callCount);
+            return _respond(request, cancellationToken);
+        }
+    }
+}
