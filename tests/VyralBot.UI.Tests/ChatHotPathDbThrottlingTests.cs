@@ -2,6 +2,7 @@ using System.Reflection;
 using Microsoft.Extensions.Logging.Abstractions;
 using VyralBot.Core.Services;
 using VyralBot.Core.Services.Currency;
+using VyralBot.Core.Services.EventBus;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
 using Xunit;
@@ -57,6 +58,39 @@ public class ChatHotPathDbThrottlingTests
         public int GetUserWatchtimeCalls { get; private set; }
         public int SaveUserWatchtimeCalls { get; private set; }
         public List<CurrencyTransaction> Transactions { get; } = new();
+
+        /// <summary>
+        /// Issue #140 fault injection: when set, the first
+        /// <c>SaveUserCurrencyAsync</c> whose row matches this predicate throws
+        /// instead of persisting (the predicate then clears itself, so exactly
+        /// one save fails). Lets tests drive the failed-payout paths.
+        /// </summary>
+        public Func<UserCurrency, bool>? FailSaveUserCurrencyWhen { get; set; }
+
+        /// <summary>Same one-shot fault injection for watchtime saves.</summary>
+        public Func<UserWatchtime, bool>? FailSaveUserWatchtimeWhen { get; set; }
+
+        /// <summary>
+        /// Models switching to a different profile: the backing store is a
+        /// different (empty) database, so every row and counter resets. The
+        /// in-memory stamps under test live in the services, not here — that
+        /// is exactly the leak these pins watch for.
+        /// </summary>
+        public void SimulateNewProfile()
+        {
+            lock (_sync)
+            {
+                _currencies.Clear();
+                _watchtimes.Clear();
+                Transactions.Clear();
+                GetUserCurrencyCalls = 0;
+                SaveUserCurrencyCalls = 0;
+                GetUserWatchtimeCalls = 0;
+                SaveUserWatchtimeCalls = 0;
+                FailSaveUserCurrencyWhen = null;
+                FailSaveUserWatchtimeWhen = null;
+            }
+        }
 
         private static string Key(string username, string platform) => username + "|" + platform;
 
@@ -164,6 +198,12 @@ public class ChatHotPathDbThrottlingTests
                     lock (_sync)
                     {
                         SaveUserCurrencyCalls++;
+                        if (FailSaveUserCurrencyWhen != null && FailSaveUserCurrencyWhen(row))
+                        {
+                            FailSaveUserCurrencyWhen = null;
+                            throw new InvalidOperationException(
+                                "Injected SaveUserCurrencyAsync failure (#140 pin).");
+                        }
                         _currencies[Key(row.Username, row.Platform)] = CloneCurrency(row);
                     }
                     return Task.CompletedTask;
@@ -197,6 +237,12 @@ public class ChatHotPathDbThrottlingTests
                     lock (_sync)
                     {
                         SaveUserWatchtimeCalls++;
+                        if (FailSaveUserWatchtimeWhen != null && FailSaveUserWatchtimeWhen(row))
+                        {
+                            FailSaveUserWatchtimeWhen = null;
+                            throw new InvalidOperationException(
+                                "Injected SaveUserWatchtimeAsync failure (#140 pin).");
+                        }
                         _watchtimes[Key(row.Username, row.Platform)] = CloneWatchtime(row);
                     }
                     return Task.CompletedTask;
@@ -242,8 +288,13 @@ public class ChatHotPathDbThrottlingTests
 
     private sealed class Harness
     {
-        public Harness()
+        public Harness(bool wireEventBusForProfileSwitch = false)
         {
+            // The profile-switch pins wire the same shared bus DI hands both
+            // services in production, so their ProfileSwitchedEvent handlers
+            // (stamp clearing) are really subscribed — as in App.xaml.cs.
+            Bus = wireEventBusForProfileSwitch ? new Wave15DispatchingEventBus() : null;
+
             var proxy = DispatchProxy.Create<IDataService, CountingDataHandler>();
             Data = (CountingDataHandler)(object)proxy;
             Currency = new CurrencyService(
@@ -251,10 +302,12 @@ public class ChatHotPathDbThrottlingTests
                 proxy,
                 new StubBoostService(),
                 new StubLoyaltyTierService(),
+                eventBus: Bus,
                 utcNow: () => Now);
             Watchtime = new WatchtimeService(
                 proxy,
                 NullLogger<WatchtimeService>.Instance,
+                eventBus: Bus,
                 utcNow: () => Now);
         }
 
@@ -262,10 +315,30 @@ public class ChatHotPathDbThrottlingTests
         public CurrencyService Currency { get; }
         public WatchtimeService Watchtime { get; }
 
+        /// <summary>Inline-dispatch bus (see <see cref="Wave15DispatchingEventBus"/>), or null when not wired.</summary>
+        public Wave15DispatchingEventBus? Bus { get; }
+
         /// <summary>Fake clock fed to both services; starts at real "now".</summary>
         public DateTime Now { get; private set; } = DateTime.UtcNow;
 
         public void Advance(TimeSpan by) => Now = Now.Add(by);
+
+        /// <summary>
+        /// Switches profile the way production does: subsequent data access
+        /// hits the new profile's (empty) database, then
+        /// <see cref="ProfileSwitchedEvent"/> is published on the shared bus
+        /// so profile-keyed in-memory stamps must be dropped.
+        /// </summary>
+        public async Task SwitchProfileAsync()
+        {
+            Data.SimulateNewProfile();
+            await Bus!.PublishAsync(new ProfileSwitchedEvent
+            {
+                Source = "System",
+                OldProfileName = "profile-a",
+                NewProfileName = "profile-b",
+            });
+        }
     }
 
     // ----------------------------------------------------------------------
@@ -454,6 +527,171 @@ public class ChatHotPathDbThrottlingTests
         await Task.WhenAll(Enumerable.Range(0, 10)
             .Select(_ => h.Currency.AwardFirstChatBonusAsync("newbie", Platform)));
 
+        Assert.Equal(50, h.Data.BalanceOf("newbie", Platform));
+    }
+
+    // ----------------------------------------------------------------------
+    // Issue #140 pins: failed-payout paths must stay retryable and must
+    // never double-credit; profile switches must not leak stamps.
+    // ----------------------------------------------------------------------
+
+    [Fact]
+    public async Task ChatActivity_FailedPayout_ExistingUser_NextMessageRetriesAndPaysOnce()
+    {
+        var h = new Harness();
+        h.Data.SeedCurrency("alice", Platform, balance: 0, lastChatActivity: h.Now.AddMinutes(-10));
+
+        // The payout's balance save fails (transient DB fault): nothing is
+        // credited, and — critically — no cooldown stamp may be recorded for
+        // a payout that never landed, or the retry below is swallowed by the
+        // in-memory cooldown check and the award is lost.
+        h.Data.FailSaveUserCurrencyWhen = _ => true;
+
+        await h.Currency.AwardChatActivityAsync("alice", Platform);
+        Assert.Equal(0, h.Data.BalanceOf("alice", Platform));
+
+        // Next message retries against the DB and pays exactly once.
+        await h.Currency.AwardChatActivityAsync("alice", Platform);
+        Assert.Equal(5, h.Data.BalanceOf("alice", Platform));
+
+        // And the successful retry stamps the cooldown normally.
+        await h.Currency.AwardChatActivityAsync("alice", Platform);
+        Assert.Equal(5, h.Data.BalanceOf("alice", Platform));
+    }
+
+    [Fact]
+    public async Task ChatActivity_FailedPayout_NewUser_NextMessageRetriesAndPaysOnce()
+    {
+        var h = new Harness();
+
+        // Brand-new viewer (no currency row yet): the add that would create
+        // the row fails once. The next message must retry and pay once.
+        h.Data.FailSaveUserCurrencyWhen = _ => true;
+
+        await h.Currency.AwardChatActivityAsync("alice", Platform);
+        Assert.Equal(0, h.Data.BalanceOf("alice", Platform));
+
+        await h.Currency.AwardChatActivityAsync("alice", Platform);
+        Assert.Equal(5, h.Data.BalanceOf("alice", Platform));
+
+        await h.Currency.AwardChatActivityAsync("alice", Platform);
+        Assert.Equal(5, h.Data.BalanceOf("alice", Platform));
+    }
+
+    [Fact]
+    public async Task ChatActivity_CooldownStampSaveFails_NoDoubleCreditOnNextMessage()
+    {
+        var h = new Harness();
+        h.Data.SeedCurrency("alice", Platform, balance: 0, lastChatActivity: h.Now.AddMinutes(-10));
+
+        // The payout itself succeeds, but persisting the cooldown timestamp
+        // afterwards fails. The award has landed, so the viewer must not be
+        // paid a second time by the next message just because the persisted
+        // stamp never updated.
+        h.Data.FailSaveUserCurrencyWhen = row => row.LastChatActivityUpdate == h.Now;
+
+        await h.Currency.AwardChatActivityAsync("alice", Platform);
+        Assert.Equal(5, h.Data.BalanceOf("alice", Platform));
+
+        await h.Currency.AwardChatActivityAsync("alice", Platform);
+        Assert.Equal(5, h.Data.BalanceOf("alice", Platform));
+    }
+
+    [Fact]
+    public async Task Watchtime_FailedPersist_StampDropped_NextMessageRetries()
+    {
+        var h = new Harness();
+        h.Data.FailSaveUserWatchtimeWhen = _ => true;
+
+        // A failed persist surfaces to the caller (the chat handler logs it)
+        // but must drop its throttle stamp: the very next message — still
+        // inside the 1-minute window — retries instead of being throttled
+        // by a write that never happened.
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => h.Watchtime.RecordUserActivityAsync("alice", Platform));
+        Assert.False(h.Data.HasWatchtimeRow("alice", Platform));
+
+        await h.Watchtime.RecordUserActivityAsync("alice", Platform);
+        Assert.True(h.Data.HasWatchtimeRow("alice", Platform));
+        Assert.Equal(2, h.Data.GetUserWatchtimeCalls);
+    }
+
+    [Fact]
+    public async Task FirstChatBonus_FailedPayout_NotRemembered_NextMessageRetries()
+    {
+        var h = new Harness();
+
+        // The bonus payout's balance save fails once. The decision must NOT
+        // be remembered (that would forfeit the bonus forever); the next
+        // message retries and pays exactly once.
+        h.Data.FailSaveUserCurrencyWhen = _ => true;
+
+        await h.Currency.AwardFirstChatBonusAsync("newbie", Platform);
+        Assert.Equal(0, h.Data.BalanceOf("newbie", Platform));
+
+        await h.Currency.AwardFirstChatBonusAsync("newbie", Platform);
+        Assert.Equal(50, h.Data.BalanceOf("newbie", Platform));
+
+        await h.Currency.AwardFirstChatBonusAsync("newbie", Platform);
+        Assert.Equal(50, h.Data.BalanceOf("newbie", Platform));
+    }
+
+    [Fact]
+    public async Task ProfileSwitch_Watchtime_StampsDoNotLeak_FirstMessagePersistsInNewProfile()
+    {
+        var h = new Harness(wireEventBusForProfileSwitch: true);
+        Assert.Equal(2, h.Bus!.SubscriptionCount); // both services subscribed
+
+        await h.Watchtime.RecordUserActivityAsync("alice", Platform);
+        Assert.True(h.Data.HasWatchtimeRow("alice", Platform));
+
+        // Same fake-clock instant: still inside alice's 1-minute throttle
+        // window from the OLD profile. If the stamp leaked, her first
+        // message in the new profile would return without persisting.
+        await h.SwitchProfileAsync();
+        Assert.False(h.Data.HasWatchtimeRow("alice", Platform));
+
+        await h.Watchtime.RecordUserActivityAsync("alice", Platform);
+
+        // First-message-always-persists holds in the new profile.
+        Assert.True(h.Data.HasWatchtimeRow("alice", Platform));
+        Assert.Equal(1, h.Data.GetUserWatchtimeCalls);
+        Assert.Equal(1, h.Data.SaveUserWatchtimeCalls);
+
+        // ...and throttling works normally within the new profile.
+        await h.Watchtime.RecordUserActivityAsync("alice", Platform);
+        Assert.Equal(1, h.Data.GetUserWatchtimeCalls);
+    }
+
+    [Fact]
+    public async Task ProfileSwitch_ChatActivityAndFirstBonus_StampsDoNotLeak_NewProfilePays()
+    {
+        var h = new Harness(wireEventBusForProfileSwitch: true);
+
+        // Old profile: alice earns chat activity (cooldown stamp set) and
+        // newbie's first-chat bonus decision is made (known stamp set).
+        h.Data.SeedCurrency("alice", Platform, balance: 0, lastChatActivity: h.Now.AddMinutes(-10));
+        await h.Currency.AwardChatActivityAsync("alice", Platform);
+        Assert.Equal(5, h.Data.BalanceOf("alice", Platform));
+        await h.Currency.AwardFirstChatBonusAsync("newbie", Platform);
+        Assert.Equal(50, h.Data.BalanceOf("newbie", Platform));
+
+        // New profile, same instant: its database is empty. Neither stamp
+        // may leak — alice's chat activity is due again in the new profile
+        // (no persisted cooldown there) and newbie's first-chat bonus must
+        // be decided fresh, not suppressed by the old profile's memory.
+        await h.SwitchProfileAsync();
+
+        await h.Currency.AwardChatActivityAsync("alice", Platform);
+        Assert.Equal(5, h.Data.BalanceOf("alice", Platform));
+
+        await h.Currency.AwardFirstChatBonusAsync("newbie", Platform);
+        Assert.Equal(50, h.Data.BalanceOf("newbie", Platform));
+
+        // Repeats inside the new profile still throttle / remember normally.
+        await h.Currency.AwardChatActivityAsync("alice", Platform);
+        Assert.Equal(5, h.Data.BalanceOf("alice", Platform));
+        await h.Currency.AwardFirstChatBonusAsync("newbie", Platform);
         Assert.Equal(50, h.Data.BalanceOf("newbie", Platform));
     }
 }

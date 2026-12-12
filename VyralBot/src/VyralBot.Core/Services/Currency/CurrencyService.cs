@@ -901,29 +901,59 @@ public class CurrencyService : ICurrencyService
             // Award currency (platform x boost x tier multipliers applied; floored
             // to int). Ungated add: this method already holds the account gate.
             var awardAmount = await ApplyEarnMultipliersAsync(settings.ChatActivityAmount, username, platform);
+
+            // Issue #140: a FAILED payout must stay retryable. The add reports
+            // failure by false (it never throws), so capture it — stamping the
+            // cooldown for a payout that never landed would swallow the retry:
+            // the next message would hit the in-memory cooldown above and the
+            // award would be lost until the window lapsed. (For a brand-new
+            // viewer the missing row accidentally left things retryable; for
+            // an existing viewer the row is there, so the stamp was written.)
+            var payoutLanded = awardAmount <= 0;
             if (awardAmount > 0)
             {
-                await AddCurrencyUngatedAsync(chatCanonicalUser, chatCanonicalPlatform, awardAmount,
+                payoutLanded = await AddCurrencyUngatedAsync(chatCanonicalUser, chatCanonicalPlatform, awardAmount,
                     "Chat activity", "Earn", platform, username);
+            }
+
+            if (!payoutLanded)
+            {
+                return; // Nothing credited, nothing stamped — next message retries.
             }
 
             // Update cooldown timestamp. Re-fetch first: a brand-new viewer's record was
             // null above and is only created inside the add — without the re-fetch
             // LastChatActivityUpdate would stay null and the next message would double-pay.
             var awardedAt = _utcNow();
-            var currencyForCooldown = await _dataService.GetUserCurrencyAsync(chatCanonicalUser, chatCanonicalPlatform);
-            if (currencyForCooldown != null)
+            try
             {
-                currencyForCooldown.LastChatActivityUpdate = awardedAt;
-                await _dataService.SaveUserCurrencyAsync(currencyForCooldown);
-
-                // Mirror the persisted stamp in memory (only when it actually
-                // persisted — a missing row means the add failed and the next
-                // message must retry against the DB, as before).
-                _chatActivityStamps[chatStampKey] = awardedAt;
-                PruneHotPathStamps(_chatActivityStamps, awardedAt,
-                    TimeSpan.FromSeconds(Math.Max(settings.ChatActivityCooldown, 60)));
+                var currencyForCooldown = await _dataService.GetUserCurrencyAsync(chatCanonicalUser, chatCanonicalPlatform);
+                if (currencyForCooldown != null)
+                {
+                    currencyForCooldown.LastChatActivityUpdate = awardedAt;
+                    await _dataService.SaveUserCurrencyAsync(currencyForCooldown);
+                }
             }
+            catch (Exception ex)
+            {
+                // The balance above has already been awarded: a failed
+                // persisted-stamp write must not escape (the caller would log
+                // a failed award for a payout that landed) and must not leave
+                // the viewer unstamped, or the next message re-reads the old
+                // persisted timestamp and double-pays. The in-memory stamp
+                // below still records the award for this process; the
+                // persisted value lags until the next successful award.
+                _logger.LogError(ex,
+                    "Chat activity cooldown stamp could not be persisted for {Username} ({Platform}) — the award landed, stamping in memory only",
+                    chatCanonicalUser, chatCanonicalPlatform);
+            }
+
+            // Mirror the award in memory whether or not the persisted stamp
+            // landed: the payout succeeded, so repeats inside the cooldown
+            // must be answered here, never paid twice.
+            _chatActivityStamps[chatStampKey] = awardedAt;
+            PruneHotPathStamps(_chatActivityStamps, awardedAt,
+                TimeSpan.FromSeconds(Math.Max(settings.ChatActivityCooldown, 60)));
         }
         finally
         {
