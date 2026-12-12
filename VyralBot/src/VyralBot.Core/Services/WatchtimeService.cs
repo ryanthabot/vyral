@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
+using VyralBot.Core.Services.EventBus;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
 using VyralBot.Core.Services.Currency;
@@ -18,17 +20,50 @@ public class WatchtimeService
     private readonly IStreamLiveRegistry? _streamLiveRegistry;
     private readonly TimeSpan _inactiveThreshold = TimeSpan.FromMinutes(5);
     private const int MinutesPerUpdate = 1; // Track every minute
+    private readonly Func<DateTime> _utcNow;
+
+    // Issue #91: RecordUserActivityAsync runs on EVERY chat message and used
+    // to SELECT+UPDATE the watchtime row each time. It now persists at most
+    // once per ActivityPersistInterval per viewer: repeat messages inside the
+    // window are answered from this bounded in-memory stamp instead (the
+    // first message from a viewer always persists, so row creation — which
+    // first-time-chatter detection reads — is never delayed). The DB
+    // LastSeenAt can lag the real last message by under one interval; the
+    // 5-minute inactive threshold absorbs that easily. A non-empty streamId
+    // that differs from the stamped one bypasses the throttle so a stream
+    // restart still resets the session promptly. Mirrors the bounded-dedup
+    // pattern in FirstTimeChatterService; stamps are dropped whenever the
+    // active profile (and therefore the database) changes.
+    private static readonly TimeSpan ActivityPersistInterval = TimeSpan.FromMinutes(1);
+    private const int ActivityStampPruneThreshold = 4096;
+    private readonly ConcurrentDictionary<string, (DateTime At, string? StreamId)> _lastPersistedActivity = new(StringComparer.Ordinal);
+    private readonly object _activityStampSync = new();
 
     public WatchtimeService(
         IDataService dataService,
         ILogger<WatchtimeService> logger,
         ICurrencyService? currencyService = null,
-        IStreamLiveRegistry? streamLiveRegistry = null)
+        IStreamLiveRegistry? streamLiveRegistry = null,
+        IEventBus? eventBus = null,
+        Func<DateTime>? utcNow = null)
     {
         _dataService = dataService ?? throw new ArgumentNullException(nameof(dataService));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _currencyService = currencyService;
         _streamLiveRegistry = streamLiveRegistry;
+        _utcNow = utcNow ?? (static () => DateTime.UtcNow);
+
+        // The stamps are keyed to the active profile's database rows; drop
+        // them on a profile switch so the new profile's first messages are
+        // recorded against its own rows immediately.
+        if (eventBus != null)
+        {
+            eventBus.SubscribeAsync<ProfileSwitchedEvent>(async e =>
+            {
+                _lastPersistedActivity.Clear();
+                await Task.CompletedTask;
+            });
+        }
     }
 
     /// <summary>
@@ -59,41 +94,115 @@ public class WatchtimeService
     /// </summary>
     public async Task RecordUserActivityAsync(string username, string platform, string? streamId = null)
     {
-        var watchtime = await _dataService.GetUserWatchtimeAsync(username, platform);
+        var now = _utcNow();
+        var stampKey = $"{username.ToLowerInvariant()}|{platform.ToLowerInvariant()}";
 
-        if (watchtime == null)
+        // Claim the persist slot atomically (lock held only for the in-memory
+        // check/stamp, never across the DB calls): concurrent messages from
+        // the same viewer collapse into one SELECT+UPDATE per interval, and
+        // repeats inside the window return without touching SQLite at all.
+        lock (_activityStampSync)
         {
-            // Create new watchtime record
-            watchtime = new UserWatchtime
+            if (_lastPersistedActivity.TryGetValue(stampKey, out var touch)
+                && now - touch.At < ActivityPersistInterval
+                && (string.IsNullOrEmpty(streamId) || string.Equals(streamId, touch.StreamId, StringComparison.Ordinal)))
             {
-                Username = username,
-                Platform = platform,
-                TotalMinutes = 0,
-                LastSeenAt = DateTime.UtcNow,
-                FirstSeenAt = DateTime.UtcNow,
-                StreamSessionMinutes = 0,
-                LastStreamId = streamId,
-                IsActive = true
-            };
-
-            await _dataService.SaveUserWatchtimeAsync(watchtime);
-            _logger.LogInformation("Created new watchtime record for {Username} ({Platform})", username, platform);
-        }
-        else
-        {
-            // Update last seen time and mark as active
-            watchtime.LastSeenAt = DateTime.UtcNow;
-            watchtime.IsActive = true;
-
-            // If stream ID changed, reset session minutes (new stream)
-            if (!string.IsNullOrEmpty(streamId) && streamId != watchtime.LastStreamId)
-            {
-                _logger.LogInformation("Stream ID changed for {Username} - resetting session", username);
-                watchtime.StreamSessionMinutes = 0;
-                watchtime.LastStreamId = streamId;
+                return; // Persisted recently — nothing new to record.
             }
 
-            await _dataService.SaveUserWatchtimeAsync(watchtime);
+            _lastPersistedActivity[stampKey] = (now, streamId);
+            PruneExpiredActivityStamps(now);
+        }
+
+        try
+        {
+            var watchtime = await _dataService.GetUserWatchtimeAsync(username, platform);
+
+            if (watchtime == null)
+            {
+                // Create new watchtime record
+                watchtime = new UserWatchtime
+                {
+                    Username = username,
+                    Platform = platform,
+                    TotalMinutes = 0,
+                    LastSeenAt = now,
+                    FirstSeenAt = now,
+                    StreamSessionMinutes = 0,
+                    LastStreamId = streamId,
+                    IsActive = true
+                };
+
+                await _dataService.SaveUserWatchtimeAsync(watchtime);
+                _logger.LogInformation("Created new watchtime record for {Username} ({Platform})", username, platform);
+            }
+            else
+            {
+                // Update last seen time and mark as active
+                watchtime.LastSeenAt = now;
+                watchtime.IsActive = true;
+
+                // If stream ID changed, reset session minutes (new stream)
+                if (!string.IsNullOrEmpty(streamId) && streamId != watchtime.LastStreamId)
+                {
+                    _logger.LogInformation("Stream ID changed for {Username} - resetting session", username);
+                    watchtime.StreamSessionMinutes = 0;
+                    watchtime.LastStreamId = streamId;
+                }
+
+                await _dataService.SaveUserWatchtimeAsync(watchtime);
+            }
+        }
+        catch
+        {
+            // The persist did not land: drop the claim so the next message
+            // retries instead of being throttled by a stamp for a write that
+            // never happened.
+            lock (_activityStampSync)
+            {
+                if (_lastPersistedActivity.TryGetValue(stampKey, out var touch) && touch.At == now)
+                {
+                    _lastPersistedActivity.TryRemove(stampKey, out _);
+                }
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Bounds <see cref="_lastPersistedActivity"/> past
+    /// <see cref="ActivityStampPruneThreshold"/> entries: drops stamps older
+    /// than the persist interval (inert — the next message re-persists), and
+    /// if still over capacity, drops the oldest excess.
+    /// Caller must hold <see cref="_activityStampSync"/>.
+    /// </summary>
+    private void PruneExpiredActivityStamps(DateTime now)
+    {
+        if (_lastPersistedActivity.Count <= ActivityStampPruneThreshold)
+        {
+            return;
+        }
+
+        foreach (var stale in _lastPersistedActivity
+                     .Where(kvp => now - kvp.Value.At >= ActivityPersistInterval)
+                     .Select(kvp => kvp.Key)
+                     .ToList())
+        {
+            _lastPersistedActivity.TryRemove(stale, out _);
+        }
+
+        if (_lastPersistedActivity.Count > ActivityStampPruneThreshold)
+        {
+            var excess = _lastPersistedActivity.Count - ActivityStampPruneThreshold;
+            foreach (var oldest in _lastPersistedActivity
+                         .OrderBy(kvp => kvp.Value.At)
+                         .Take(excess)
+                         .Select(kvp => kvp.Key)
+                         .ToList())
+            {
+                _lastPersistedActivity.TryRemove(oldest, out _);
+            }
         }
     }
 

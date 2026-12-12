@@ -27,11 +27,14 @@ workflows).
    read-only `SELECT EXISTS(...) OR SELECT EXISTS(...)`, case-insensitive
    username). Those are exactly the rows the app's own pipelines create the
    first time a viewer participates (`WatchtimeService.RecordUserActivityAsync`
-   runs on every chat message; currency rows appear with the first point).
+   runs on chat messages — throttled to at most one persist per minute per
+   viewer since issue #91, but a newcomer's first message always persists;
+   currency rows appear with the first point).
 4. **No row creation** — the check is read-only BY DESIGN: if it created rows,
    the lookup itself would mark every newcomer "known" and the event would stop
    firing. The watchtime recorder (a parallel handler for the same message)
-   creates the durable row, so the event fires exactly once per viewer.
+   creates the durable row — first messages are never throttled — so the event
+   fires exactly once per viewer.
 5. Publishes `FirstTimeChatterEvent` and logs an info line. Every failure is
    logged and swallowed — detection must never disturb the chat pipeline.
 

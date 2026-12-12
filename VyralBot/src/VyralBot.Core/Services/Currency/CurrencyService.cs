@@ -22,6 +22,31 @@ public class CurrencyService : ICurrencyService
     private CurrencySetting? _cachedSettings;
     private DateTime _settingsCacheTime = DateTime.MinValue;
     private readonly TimeSpan _settingsCacheDuration = TimeSpan.FromMinutes(5);
+    private readonly Func<DateTime> _utcNow;
+
+    // Issue #91: the generic chat handler calls AwardChatActivityAsync and
+    // AwardFirstChatBonusAsync for every non-command message, and both used
+    // to SELECT the currency row every time — the chat-activity one even when
+    // it then returned "still on cooldown". Two bounded in-memory maps now
+    // answer the repeat-message cases without SQLite:
+    //  - _chatActivityStamps: canonical "user:platform" -> last awarded (or
+    //    persisted-seeded) chat-activity time. Checked under the account
+    //    gate before any DB read, so cooled-down repeats are pure memory
+    //    while the gate still serializes the award itself. A stamp miss
+    //    falls through to the persisted LastChatActivityUpdate exactly as
+    //    before (restart/external writes seed the stamp from the DB value).
+    //  - _firstChatBonusKnown: canonical "user:platform" -> when the bonus
+    //    decision was made (paid, or a row already existed). The check itself
+    //    is unchanged on a miss; a failed payout deliberately does NOT mark
+    //    the viewer known, so the next message retries as before.
+    // Both die with the profile (cleared alongside the settings/unified
+    // caches below) and are pruned past a fixed capacity — pruning only ever
+    // costs one re-check against the DB, never a wrong award. Mirrors the
+    // bounded-dedup pattern in FirstTimeChatterService.
+    private static readonly TimeSpan FirstChatBonusKnownMaxAge = TimeSpan.FromHours(1);
+    private const int HotPathStampPruneThreshold = 4096;
+    private readonly ConcurrentDictionary<string, DateTime> _chatActivityStamps = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTime> _firstChatBonusKnown = new(StringComparer.Ordinal);
 
     public CurrencyService(
         ILogger<CurrencyService> logger,
@@ -30,7 +55,8 @@ public class CurrencyService : ICurrencyService
         ILoyaltyTierService loyaltyTierService,
         IMultiPlatformBonusService? multiPlatformBonus = null,
         IStreamLiveRegistry? streamLiveRegistry = null,
-        IEventBus? eventBus = null)
+        IEventBus? eventBus = null,
+        Func<DateTime>? utcNow = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _dataService = dataService ?? throw new ArgumentNullException(nameof(dataService));
@@ -38,6 +64,7 @@ public class CurrencyService : ICurrencyService
         _loyaltyTierService = loyaltyTierService ?? throw new ArgumentNullException(nameof(loyaltyTierService));
         _multiPlatformBonus = multiPlatformBonus;
         _streamLiveRegistry = streamLiveRegistry;
+        _utcNow = utcNow ?? (static () => DateTime.UtcNow);
 
         // The settings cache and the per-account unified-target cache are not
         // keyed by profile, so they must be dropped whenever the active profile
@@ -55,6 +82,8 @@ public class CurrencyService : ICurrencyService
                 _settingsCacheTime = DateTime.MinValue;
                 _unifiedCache.Clear();
                 _unifiedConfigCheckedAtUtc = DateTime.MinValue;
+                _chatActivityStamps.Clear();
+                _firstChatBonusKnown.Clear();
                 await Task.CompletedTask;
             });
         }
@@ -775,14 +804,32 @@ public class CurrencyService : ICurrencyService
         await chatGate.WaitAsync();
         try
         {
+            var chatStampKey = HotPathStampKey(chatCanonicalUser, chatCanonicalPlatform);
+            var chatNow = _utcNow();
+
+            // In-memory cooldown first (issue #91): a viewer awarded moments
+            // ago is answered from the stamp with no SELECT at all. The gate
+            // above still serializes check -> award -> stamp, so concurrent
+            // messages cannot both spend the same stamp.
+            if (_chatActivityStamps.TryGetValue(chatStampKey, out var chatStamp)
+                && chatNow - chatStamp < TimeSpan.FromSeconds(settings.ChatActivityCooldown))
+            {
+                return; // Still on cooldown (in-memory stamp, no DB read)
+            }
+
             var userCurrency = await _dataService.GetUserCurrencyAsync(chatCanonicalUser, chatCanonicalPlatform);
 
             // Check cooldown
             if (userCurrency?.LastChatActivityUpdate != null)
             {
-                var timeSinceLastUpdate = DateTime.UtcNow - userCurrency.LastChatActivityUpdate.Value;
+                var timeSinceLastUpdate = chatNow - userCurrency.LastChatActivityUpdate.Value;
                 if (timeSinceLastUpdate.TotalSeconds < settings.ChatActivityCooldown)
                 {
+                    // Seed the in-memory stamp from the persisted value so the
+                    // rest of this cooldown window needs no further SELECTs.
+                    _chatActivityStamps[chatStampKey] = userCurrency.LastChatActivityUpdate.Value;
+                    PruneHotPathStamps(_chatActivityStamps, chatNow,
+                        TimeSpan.FromSeconds(Math.Max(settings.ChatActivityCooldown, 60)));
                     return; // Still on cooldown
                 }
             }
@@ -799,11 +846,19 @@ public class CurrencyService : ICurrencyService
             // Update cooldown timestamp. Re-fetch first: a brand-new viewer's record was
             // null above and is only created inside the add — without the re-fetch
             // LastChatActivityUpdate would stay null and the next message would double-pay.
+            var awardedAt = _utcNow();
             var currencyForCooldown = await _dataService.GetUserCurrencyAsync(chatCanonicalUser, chatCanonicalPlatform);
             if (currencyForCooldown != null)
             {
-                currencyForCooldown.LastChatActivityUpdate = DateTime.UtcNow;
+                currencyForCooldown.LastChatActivityUpdate = awardedAt;
                 await _dataService.SaveUserCurrencyAsync(currencyForCooldown);
+
+                // Mirror the persisted stamp in memory (only when it actually
+                // persisted — a missing row means the add failed and the next
+                // message must retry against the DB, as before).
+                _chatActivityStamps[chatStampKey] = awardedAt;
+                PruneHotPathStamps(_chatActivityStamps, awardedAt,
+                    TimeSpan.FromSeconds(Math.Max(settings.ChatActivityCooldown, 60)));
             }
         }
         finally
@@ -1081,6 +1136,52 @@ public class CurrencyService : ICurrencyService
         }
     }
 
+    /// <summary>
+    /// Canonical hot-path stamp key ("username:platform", lower-cased — the
+    /// same shape <see cref="GetAccountGate"/> uses), so linked accounts
+    /// resolved to one canonical row share one stamp.
+    /// </summary>
+    private static string HotPathStampKey(string username, string platform)
+        => $"{username.ToLowerInvariant()}:{platform.ToLowerInvariant()}";
+
+    /// <summary>
+    /// Bounds a hot-path stamp map past <see cref="HotPathStampPruneThreshold"/>
+    /// entries: drops stamps older than <paramref name="maxAge"/> (inert —
+    /// the next message simply re-checks the DB), and if still over capacity
+    /// (a very large room inside the window), drops the oldest excess.
+    /// Pruning never changes an outcome, it only trades a bounded re-check
+    /// for bounded memory.
+    /// </summary>
+    private static void PruneHotPathStamps(
+        ConcurrentDictionary<string, DateTime> stamps, DateTime now, TimeSpan maxAge)
+    {
+        if (stamps.Count <= HotPathStampPruneThreshold)
+        {
+            return;
+        }
+
+        foreach (var stale in stamps
+                     .Where(kvp => now - kvp.Value >= maxAge)
+                     .Select(kvp => kvp.Key)
+                     .ToList())
+        {
+            stamps.TryRemove(stale, out _);
+        }
+
+        if (stamps.Count > HotPathStampPruneThreshold)
+        {
+            var excess = stamps.Count - HotPathStampPruneThreshold;
+            foreach (var oldest in stamps
+                         .OrderBy(kvp => kvp.Value)
+                         .Take(excess)
+                         .Select(kvp => kvp.Key)
+                         .ToList())
+            {
+                stamps.TryRemove(oldest, out _);
+            }
+        }
+    }
+
     public async Task AwardFirstChatBonusAsync(string username, string platform)
     {
         var settings = await GetSettingsRequiredAsync();
@@ -1093,19 +1194,47 @@ public class CurrencyService : ICurrencyService
         var firstTarget = await ResolveUnifiedTargetAsync(username, platform);
         var firstCanonicalUser = firstTarget?.Username ?? username;
         var firstCanonicalPlatform = firstTarget?.Platform ?? platform;
+        var firstStampKey = HotPathStampKey(firstCanonicalUser, firstCanonicalPlatform);
+
+        // Issue #91 fast path: this viewer's bonus decision (paid, or a row
+        // already existed) is remembered in memory, so their hundredth
+        // message does not SELECT forever. Checked again under the gate.
+        if (_firstChatBonusKnown.ContainsKey(firstStampKey))
+        {
+            return;
+        }
 
         var firstGate = GetAccountGate(firstCanonicalUser, firstCanonicalPlatform);
         await firstGate.WaitAsync();
         try
         {
+            if (_firstChatBonusKnown.ContainsKey(firstStampKey))
+            {
+                return; // A concurrent first message already decided this.
+            }
+
             // Check if user already has a currency record (not first time)
             var existing = await _dataService.GetUserCurrencyAsync(firstCanonicalUser, firstCanonicalPlatform);
-            if (existing != null) return;
+            if (existing != null)
+            {
+                var decidedAt = _utcNow();
+                _firstChatBonusKnown[firstStampKey] = decidedAt;
+                PruneHotPathStamps(_firstChatBonusKnown, decidedAt, FirstChatBonusKnownMaxAge);
+                return;
+            }
 
-            await AddCurrencyUngatedAsync(firstCanonicalUser, firstCanonicalPlatform,
+            var paid = await AddCurrencyUngatedAsync(firstCanonicalUser, firstCanonicalPlatform,
                 settings.FirstChatBonusAmount, "First-time chatter bonus", "FirstChat", platform, username);
 
-            _logger.LogInformation("Awarded first-chat bonus to {Username} ({Platform})", username, platform);
+            if (paid)
+            {
+                var decidedAt = _utcNow();
+                _firstChatBonusKnown[firstStampKey] = decidedAt;
+                PruneHotPathStamps(_firstChatBonusKnown, decidedAt, FirstChatBonusKnownMaxAge);
+                _logger.LogInformation("Awarded first-chat bonus to {Username} ({Platform})", username, platform);
+            }
+            // A failed payout leaves the viewer unknown on purpose: the next
+            // message re-checks and retries, exactly as before this cache.
         }
         finally
         {
