@@ -41,7 +41,7 @@ Manages profile settings, PIN security, and exposes sub-ViewModels for web serve
 - Dialog flags: `ShowDeleteConfirmation`, `ShowChangePinDialog`, `ShowCreateProfileDialog`, `ShowSwitchProfileDialog`
 - PIN fields: `CurrentPin`, `NewPin`, `ConfirmNewPin`, `SwitchProfilePin`
 - New profile: `NewProfileName`, `NewProfileDisplayName`, `NewProfilePin`
-- Platform state: `IsTwitchConnected`, `IsKickConnected`, `IsYouTubeConnected`
+- Platform state: `IsTwitchConnected`, `IsKickConnected`, `IsYouTubeConnected` (+ TikTok/Discord/OBS flags) — all live-resolved via `PlatformConnectionService.IsPlatformConnected` (also a constructor dependency), never the persisted DB status alone (issue #97). Facebook/Rumble cards have no command; Twitch routes to Connections, not the relabeled TwitchSettings stub.
 - Platform settings: `SelectedPlatformViewModel`, `ShowPlatformGrid`
 
 ## All Files

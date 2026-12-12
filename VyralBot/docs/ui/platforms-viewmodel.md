@@ -18,6 +18,7 @@ Manages platform connection UI for Twitch and Kick. Handles OAuth setup flows an
 - `KickLibOAuthService`
 - `KickWebSetupViewModel`
 - `IProfileService`
+- `PlatformConnectionService` (live connected/configured resolution — see `ResolveLiveStatus`)
 
 ## Observable Properties
 - `string TwitchStatus`, `bool IsTwitchConnected`, `string TwitchChannel`, `string TwitchUsername`
@@ -25,6 +26,7 @@ Manages platform connection UI for Twitch and Kick. Handles OAuth setup flows an
 - `bool ShowTwitchConnection`, `bool ShowKickConnection`
 - `string StatusMessage`, `bool IsConnecting`, `bool NeedsSetup`, `bool IsConfigured`
 - `bool ShowPlatformSelection`, `bool ShowTwitchSetup`, `bool ShowKickSetup`
+- Status semantics (issue #97): `Is*Connected`/`*Status` come from live service state first (`ResolveLiveStatus`); credentials without a live service show "Configured — not connected" and open the connection card (Reconnect) instead of the setup wizard. TikTok is always not-connected/"Coming Soon" — no pipeline exists.
 
 ## Exposed Sub-ViewModels
 - `TwitchWebSetupViewModel WebSetupViewModel` — Twitch OAuth browser flow

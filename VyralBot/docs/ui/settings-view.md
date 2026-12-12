@@ -12,7 +12,7 @@ XAML view for application settings with profile management, platform configurati
 - Category sidebar (Profile, Platforms, etc.)
 - Profile CRUD (create, switch, delete)
 - PIN entry dialogs
-- Platform connection grid
+- Platform connection grid — honest availability (issue #97): Facebook/Rumble/TikTok are disabled "Coming Soon" cards; Discord routes to Discord Bots and OBS to the embedded OBS page (both live); Twitch/YouTube route to the Connections page; Kick opens its real settings page. Connected flags come from live `PlatformConnectionService.IsPlatformConnected`, not the DB row.
 - Web server settings (via WebServerSettingsViewModel)
 - Variables management (via VariablesViewModel)
 - Notifications panel: master toggles for event messages in chat (`Notifications.ShowEventsInChat`), event sounds (`Notifications.EventSoundsEnabled`), do-not-disturb/focus mode (`Notifications.DoNotDisturb`, mutes event sounds + overlay alerts), and a Preview Notification button — see `docs/features/settings-system.md`

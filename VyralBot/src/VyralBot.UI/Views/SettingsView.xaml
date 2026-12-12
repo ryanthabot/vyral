@@ -868,13 +868,15 @@
                                          Columns="2"
                                          Margin="0,0,0,24"
                                          Visibility="{Binding ShowPlatformGrid, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                <!-- Twitch Platform Card -->
-                                <Button Command="{Binding NavigateToTwitchSettingsCommand}"
+                                <!-- Twitch Platform Card: routes to the real Twitch
+                                     connection surface on the Connections page
+                                     (the old stub settings page is relabeled, not routed to) -->
+                                <Button Command="{Binding DataContext.NavigateToPlatformsCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                         Style="{StaticResource MaterialDesignRaisedButton}"
                                         Height="140"
                                         Margin="0,0,8,8"
                                         Background="{DynamicResource CardBackgroundBrush}"
-                                        IsEnabled="{Binding IsTwitchConnected}">
+                                        ToolTip="Manage your Twitch connection in Connections">
                                     <StackPanel>
                                         <Image Source="/Resources/Images/twitch-logo.png" 
                                                Width="64" 
@@ -891,10 +893,10 @@
                                                    Margin="0,4,0,0">
                                             <TextBlock.Style>
                                                 <Style TargetType="TextBlock">
-                                                    <Setter Property="Text" Value="Configure Twitch integration"/>
+                                                    <Setter Property="Text" Value="Manage Twitch connection"/>
                                                     <Style.Triggers>
                                                         <DataTrigger Binding="{Binding IsTwitchConnected}" Value="False">
-                                                            <Setter Property="Text" Value="Not connected"/>
+                                                            <Setter Property="Text" Value="Not connected — set up in Connections"/>
                                                         </DataTrigger>
                                                     </Style.Triggers>
                                                 </Style>
@@ -903,13 +905,14 @@
                                     </StackPanel>
                                 </Button>
 
-                                <!-- Kick Platform Card -->
+                                <!-- Kick Platform Card (real Kick settings page; always
+                                     reachable so a configured-but-offline account can
+                                     reconnect from there) -->
                                 <Button Command="{Binding NavigateToKickSettingsCommand}"
                                         Style="{StaticResource MaterialDesignRaisedButton}"
                                         Height="140"
                                         Margin="8,0,0,8"
-                                        Background="{DynamicResource CardBackgroundBrush}"
-                                        IsEnabled="{Binding IsKickConnected}">
+                                        Background="{DynamicResource CardBackgroundBrush}">
                                     <StackPanel>
                                         <Image Source="/Resources/Images/kick-logo.png" 
                                                Width="64" 
@@ -938,14 +941,14 @@
                                     </StackPanel>
                                 </Button>
 
-                                <!-- YouTube Platform Card -->
-                                <Button Style="{StaticResource MaterialDesignRaisedButton}"
+                                <!-- YouTube Platform Card: routes to the real YouTube
+                                     connection surface on the Connections page -->
+                                <Button Command="{Binding DataContext.NavigateToPlatformsCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                        Style="{StaticResource MaterialDesignRaisedButton}"
                                         Height="140"
                                         Margin="0,0,8,8"
                                         Background="{DynamicResource CardBackgroundBrush}"
-                                        IsEnabled="False"
-                                        ToolTipService.ShowOnDisabled="True"
-                                        ToolTip="Configure YouTube chat in the Chat hub">
+                                        ToolTip="Manage your YouTube connection in Connections">
                                     <StackPanel>
                                         <Image Source="/Resources/Images/youtube-logo.png"
                                                Width="64"
@@ -962,10 +965,10 @@
                                                    Margin="0,4,0,0">
                                             <TextBlock.Style>
                                                 <Style TargetType="TextBlock">
-                                                    <Setter Property="Text" Value="Configure YouTube integration"/>
+                                                    <Setter Property="Text" Value="Manage YouTube connection"/>
                                                     <Style.Triggers>
                                                         <DataTrigger Binding="{Binding IsYouTubeConnected}" Value="False">
-                                                            <Setter Property="Text" Value="Not connected"/>
+                                                            <Setter Property="Text" Value="Not connected — set up in Connections"/>
                                                         </DataTrigger>
                                                     </Style.Triggers>
                                                 </Style>
@@ -992,32 +995,22 @@
                                                    FontWeight="SemiBold"
                                                    HorizontalAlignment="Center"
                                                    Foreground="{DynamicResource TextPrimaryBrush}"/>
-                                        <TextBlock FontSize="12"
+                                        <TextBlock Text="Coming Soon"
+                                                   FontSize="12"
                                                    HorizontalAlignment="Center"
                                                    Foreground="{DynamicResource TextSecondaryBrush}"
-                                                   Margin="0,4,0,0">
-                                            <TextBlock.Style>
-                                                <Style TargetType="TextBlock">
-                                                    <Setter Property="Text" Value="Configure TikTok integration"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding IsTikTokConnected}" Value="False">
-                                                            <Setter Property="Text" Value="Not connected"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                        </TextBlock>
+                                                   Margin="0,4,0,0"/>
                                     </StackPanel>
                                 </Button>
 
-                                <!-- Discord Platform Card -->
-                                <Button Style="{StaticResource MaterialDesignRaisedButton}"
+                                <!-- Discord Platform Card: Discord chat/bots are live —
+                                     routes to the Discord Bots management page -->
+                                <Button Command="{Binding DataContext.NavigateToDiscordBotsCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                        Style="{StaticResource MaterialDesignRaisedButton}"
                                         Height="140"
                                         Margin="0,0,8,0"
                                         Background="{DynamicResource CardBackgroundBrush}"
-                                        IsEnabled="False"
-                                        ToolTipService.ShowOnDisabled="True"
-                                        ToolTip="This platform is not available yet">
+                                        ToolTip="Manage your Discord bots">
                                     <StackPanel>
                                         <Image Source="/Resources/Images/discord-logo.png"
                                                Width="64"
@@ -1034,10 +1027,10 @@
                                                    Margin="0,4,0,0">
                                             <TextBlock.Style>
                                                 <Style TargetType="TextBlock">
-                                                    <Setter Property="Text" Value="Configure Discord integration"/>
+                                                    <Setter Property="Text" Value="Manage Discord bots"/>
                                                     <Style.Triggers>
                                                         <DataTrigger Binding="{Binding IsDiscordConnected}" Value="False">
-                                                            <Setter Property="Text" Value="Not connected"/>
+                                                            <Setter Property="Text" Value="Add or manage Discord bots"/>
                                                         </DataTrigger>
                                                     </Style.Triggers>
                                                 </Style>
@@ -1046,14 +1039,14 @@
                                     </StackPanel>
                                 </Button>
 
-                                <!-- OBS Platform Card -->
-                                <Button Style="{StaticResource MaterialDesignRaisedButton}"
+                                <!-- OBS Platform Card: embedded OBS is live (sidebar) —
+                                     routes to the OBS page -->
+                                <Button Command="{Binding DataContext.NavigateToObsCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                        Style="{StaticResource MaterialDesignRaisedButton}"
                                         Height="140"
                                         Margin="8,0,0,0"
                                         Background="{DynamicResource CardBackgroundBrush}"
-                                        IsEnabled="False"
-                                        ToolTipService.ShowOnDisabled="True"
-                                        ToolTip="This platform is not available yet">
+                                        ToolTip="Open the embedded OBS page">
                                     <StackPanel>
                                         <Image Source="/Resources/Images/obs-logo.png"
                                                Width="64"
@@ -1064,31 +1057,22 @@
                                                    FontWeight="SemiBold"
                                                    HorizontalAlignment="Center"
                                                    Foreground="{DynamicResource TextPrimaryBrush}"/>
-                                        <TextBlock FontSize="12"
+                                        <TextBlock Text="Open embedded OBS"
+                                                   FontSize="12"
                                                    HorizontalAlignment="Center"
                                                    Foreground="{DynamicResource TextSecondaryBrush}"
-                                                   Margin="0,4,0,0">
-                                            <TextBlock.Style>
-                                                <Style TargetType="TextBlock">
-                                                    <Setter Property="Text" Value="Configure OBS integration"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding IsOBSConnected}" Value="False">
-                                                            <Setter Property="Text" Value="Not connected"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                        </TextBlock>
+                                                   Margin="0,4,0,0"/>
                                     </StackPanel>
                                 </Button>
 
-                                <!-- Facebook Gaming Platform Card -->
-                                <Button Command="{Binding SelectFacebookCommand}"
-                                        Style="{StaticResource MaterialDesignRaisedButton}"
+                                <!-- Facebook Gaming Platform Card (coming soon: disabled, TikTok pattern) -->
+                                <Button Style="{StaticResource MaterialDesignRaisedButton}"
                                         Height="140"
                                         Margin="0,8,8,0"
                                         Background="{DynamicResource CardBackgroundBrush}"
-                                        ToolTipService.ShowOnDisabled="True">
+                                        IsEnabled="False"
+                                        ToolTipService.ShowOnDisabled="True"
+                                        ToolTip="Coming Soon — this platform is not available yet">
                                     <StackPanel>
                                         <materialDesign:PackIcon Kind="Facebook"
                                                                  Width="64"
@@ -1101,7 +1085,7 @@
                                                    FontWeight="SemiBold"
                                                    HorizontalAlignment="Center"
                                                    Foreground="{DynamicResource TextPrimaryBrush}"/>
-                                        <TextBlock Text="Configure Facebook integration"
+                                        <TextBlock Text="Coming Soon"
                                                    FontSize="12"
                                                    HorizontalAlignment="Center"
                                                    Foreground="{DynamicResource TextSecondaryBrush}"
@@ -1109,13 +1093,14 @@
                                     </StackPanel>
                                 </Button>
 
-                                <!-- Rumble Platform Card -->
-                                <Button Command="{Binding SelectRumbleCommand}"
-                                        Style="{StaticResource MaterialDesignRaisedButton}"
+                                <!-- Rumble Platform Card (coming soon: disabled, TikTok pattern) -->
+                                <Button Style="{StaticResource MaterialDesignRaisedButton}"
                                         Height="140"
                                         Margin="8,8,0,0"
                                         Background="{DynamicResource CardBackgroundBrush}"
-                                        ToolTipService.ShowOnDisabled="True">
+                                        IsEnabled="False"
+                                        ToolTipService.ShowOnDisabled="True"
+                                        ToolTip="Coming Soon — this platform is not available yet">
                                     <StackPanel>
                                         <materialDesign:PackIcon Kind="VideoOutline"
                                                                  Width="64"
@@ -1128,7 +1113,7 @@
                                                    FontWeight="SemiBold"
                                                    HorizontalAlignment="Center"
                                                    Foreground="{DynamicResource TextPrimaryBrush}"/>
-                                        <TextBlock Text="Configure Rumble integration"
+                                        <TextBlock Text="Coming Soon"
                                                    FontSize="12"
                                                    HorizontalAlignment="Center"
                                                    Foreground="{DynamicResource TextSecondaryBrush}"

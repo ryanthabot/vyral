@@ -1,7 +1,7 @@
 # Twitch Settings ViewModel
 
 ## Overview
-Minimal Twitch settings ViewModel. Most Twitch configuration is handled by PlatformsViewModel and TwitchWebSetupViewModel.
+Legacy minimal ViewModel, relabeled in issue #97: its page no longer presents a stub "coming soon" settings surface — it points at the real surfaces. Settings → Platforms → Twitch routes to the Connections page (PlatformsViewModel), and chat event settings live in TwitchChatSettingsViewModel (Chat hub). Most Twitch configuration is handled by PlatformsViewModel and TwitchWebSetupViewModel.
 
 ## Source File
 - **File:** `src/VyralBot.UI/ViewModels/TwitchSettingsViewModel.cs` (~28 lines)
