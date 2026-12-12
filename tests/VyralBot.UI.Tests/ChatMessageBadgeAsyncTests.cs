@@ -233,11 +233,20 @@ public class ChatMessageBadgeAsyncTests
     [Fact]
     public void FailedBadgeDownload_LeavesMessageUsableWithOtherBadges()
     {
+        // Issue #165: the subscriber failure is gated (released by the test
+        // after VIP publishes) instead of racing a Task.Delay, and the
+        // negative below waits on the failed load's task completion rather
+        // than sleeping. Once that task has completed, its captured result
+        // (null — DownloadBadgeImageAsync swallows the failure) is fixed:
+        // the Attach continuation, whenever it runs, sees null and returns
+        // without publishing, so the subscriber can never appear late.
+        var subscriberFailureGate = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
         var handler = new StubHandler(async (request, cancellationToken) =>
         {
-            await Task.Delay(30, cancellationToken).ConfigureAwait(false);
             if (request.RequestUri!.ToString().Contains(SubscriberBadgeId))
             {
+                await subscriberFailureGate.Task.ConfigureAwait(false);
                 throw new HttpRequestException("simulated badge CDN failure");
             }
             return PngResponse();
@@ -265,8 +274,10 @@ public class ChatMessageBadgeAsyncTests
                 WaitUntil(() => message!.BadgeImages.Any(b => b.Name == "VIP")),
                 "The surviving VIP badge never appeared.");
 
-            // Give the failed subscriber download time to (not) publish.
-            Thread.Sleep(400);
+            subscriberFailureGate.SetResult();
+            Assert.True(
+                WaitUntil(() => IsBadgeLoadCompleted(SubscriberBadgeUrl), timeoutMs: 5000),
+                "The failed subscriber load never completed.");
             var result = message!;
             Assert.Equal("alice", result.Username);
             Assert.Equal("hello", result.Message);
@@ -276,6 +287,7 @@ public class ChatMessageBadgeAsyncTests
         }
         finally
         {
+            subscriberFailureGate.TrySetResult();
             RestoreFakeClient(fakeClient, originalClient);
         }
     }
@@ -313,7 +325,15 @@ public class ChatMessageBadgeAsyncTests
                 WaitUntil(() => message!.BadgeImages.Any(b => b.Name == "VIP")),
                 "The surviving VIP badge never appeared.");
 
-            Thread.Sleep(600);
+            // Issue #165: wait on the timed-out load's own completion
+            // (the fake client's 300ms timeout cancels the handler's long
+            // delay; DownloadBadgeImageAsync swallows it and completes
+            // with null) instead of sleeping a guessed grace period. The
+            // captured null result is fixed at completion, so the Attach
+            // continuation can never publish the subscriber badge late.
+            Assert.True(
+                WaitUntil(() => IsBadgeLoadCompleted(SubscriberBadgeUrl), timeoutMs: 5000),
+                "The timed-out subscriber load never completed.");
             var result = message!;
             Assert.Single(result.BadgeImages);
             Assert.Equal("VIP", result.BadgeImages[0].Name);
@@ -675,6 +695,19 @@ public class ChatMessageBadgeAsyncTests
     /// still gated in flight. When the download later completes, the stale
     /// badge must not publish — the empty compute must invalidate the
     /// pending generation / desired set.
+    ///
+    /// Issue #165: deterministic negative. The pre-#165 version asserted
+    /// "not published" after Thread.Sleep(400) once the load task had
+    /// completed — but load-task completion does not order the stale
+    /// publish attempt (AttachBadgeLoadAsync's continuation), so the
+    /// assertion could run before the attempt it claimed to rule out.
+    /// Here a queued SynchronizationContext is installed on the setter
+    /// thread: AttachBadgeLoadAsync captures it and Posts its
+    /// PublishBadgeImages attempt to it when the gated load completes.
+    /// The test waits on that Post signal (a positive, gated fact), pumps
+    /// exactly that one attempt, and only then asserts empty — the
+    /// attempt has provably run and been muted by the generation check.
+    /// No wall-clock sleep is involved in the negative.
     /// </summary>
     [Fact]
     public void BadgeDictClearedWhileLoadPending_InitializeBadgesPreventsLateBadgePublish()
@@ -686,41 +719,101 @@ public class ChatMessageBadgeAsyncTests
             return PngResponse();
         });
         var (fakeClient, originalClient) = InstallFakeClient(handler);
+        var syncContext = new QueuedSyncContext();
         try
         {
             ChatMessage? message = null;
             int immediateCount = -1;
             var error = RunOnStaThread(() =>
             {
-                var created = new ChatMessage { Username = "viewer", Message = "hi" };
-                created.Badges = new Dictionary<string, string>
+                var previous = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(syncContext);
+                try
                 {
-                    ["subscriber"] = "1",
-                };
-                created.Badges.Clear();
-                created.InitializeBadges();
-                immediateCount = created.BadgeImages.Count;
-                message = created;
+                    var created = new ChatMessage { Username = "viewer", Message = "hi" };
+                    created.Badges = new Dictionary<string, string>
+                    {
+                        ["subscriber"] = "1",
+                    };
+                    created.Badges.Clear();
+                    created.InitializeBadges();
+                    immediateCount = created.BadgeImages.Count;
+                    message = created;
+                }
+                finally
+                {
+                    SynchronizationContext.SetSynchronizationContext(previous);
+                }
             });
             Assert.Null(error);
             Assert.NotNull(message);
             Assert.Equal(0, immediateCount);
             Assert.Equal(1, handler.CallCount);
+            // Load still gated: no publish attempt can have been posted yet.
+            Assert.Equal(0, syncContext.PendingCount);
 
             gate.SetResult();
-            Assert.True(
-                WaitUntil(() => IsBadgeLoadCompleted(SubscriberBadgeUrl), timeoutMs: 5000),
-                "The gated badge load never completed.");
-            // Give any late publish from the completed load time to land.
-            Thread.Sleep(400);
 
+            // Deterministic completion-not-published signal: the stale
+            // Attach continuation Posts its PublishBadgeImages attempt to
+            // the captured context exactly once when the load completes.
+            Assert.True(
+                syncContext.Posted.Wait(TimeSpan.FromSeconds(10)),
+                "The stale publish attempt never posted after the gated load completed.");
+            Assert.Equal(1, syncContext.PumpAll());
+            Assert.Equal(0, syncContext.PendingCount);
+
+            // The attempt ran and was muted by the emptied generation.
             Assert.Empty(message!.BadgeImages);
+            Assert.Equal(1, handler.CallCount);
         }
         finally
         {
             gate.TrySetResult();
             RestoreFakeClient(fakeClient, originalClient);
+            syncContext.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Issue #165 deterministic gate: a SynchronizationContext that queues
+    /// Posts instead of running them, signalling <see cref="Posted"/> so a
+    /// test can wait until ChatMessage's AttachBadgeLoadAsync has posted
+    /// its PublishBadgeImages attempt and then pump that attempt itself.
+    /// This gives the pending-load negative a happens-before (attempt
+    /// provably enqueued, then provably executed) with no wall-clock sleep.
+    /// </summary>
+    private sealed class QueuedSyncContext : SynchronizationContext, IDisposable
+    {
+        private readonly ConcurrentQueue<(SendOrPostCallback Callback, object? State)> _queue = new();
+
+        /// <summary>Set when the first Post arrives; never reset (one attempt per test).</summary>
+        public ManualResetEventSlim Posted { get; } = new(false);
+
+        public int PendingCount => _queue.Count;
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            _queue.Enqueue((d, state));
+            Posted.Set();
+        }
+
+        public override void Send(SendOrPostCallback d, object? state)
+            => throw new NotSupportedException("QueuedSyncContext does not support synchronous Send.");
+
+        /// <summary>Executes every queued callback on the caller thread; returns how many ran.</summary>
+        public int PumpAll()
+        {
+            var pumped = 0;
+            while (_queue.TryDequeue(out var item))
+            {
+                item.Callback(item.State);
+                pumped++;
+            }
+            return pumped;
+        }
+
+        public void Dispose() => Posted.Dispose();
     }
 
     // ------------------------------------------------------------------

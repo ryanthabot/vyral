@@ -396,6 +396,14 @@ public class EventBusSyncSubscribeTests
 
         public bool Settled => Volatile.Read(ref _settled) != 0;
 
+        /// <summary>
+        /// Issue #165: the task handed back to the default Subscribe, kept
+        /// so tests can await deterministic settlement (fault/cancel) of
+        /// the in-flight registration instead of sleeping a grace period
+        /// after the gate. Null only on the NullTask outcome.
+        /// </summary>
+        public Task<Guid>? SubscribeTask { get; private set; }
+
         public int SubscriptionCount => _subscriptions.Values.Sum(list => list.Count);
 
         private Guid Register<TEvent>(Func<TEvent, Task> handler)
@@ -435,16 +443,20 @@ public class EventBusSyncSubscribeTests
             {
                 case SpeculativeOutcome.SyncCancelled:
                     Register(handler);
-                    return Task.FromCanceled<Guid>(new CancellationToken(true));
+                    SubscribeTask = Task.FromCanceled<Guid>(new CancellationToken(true));
+                    return SubscribeTask;
                 case SpeculativeOutcome.SyncFaulted:
                     Register(handler);
-                    return Task.FromException<Guid>(
+                    SubscribeTask = Task.FromException<Guid>(
                         new InvalidOperationException("sync registration fault"));
+                    return SubscribeTask;
                 case SpeculativeOutcome.NullTask:
                     Register(handler);
+                    SubscribeTask = null;
                     return null!;
                 default:
-                    return CompleteAfterGateAsync(handler);
+                    SubscribeTask = CompleteAfterGateAsync(handler);
+                    return SubscribeTask;
             }
         }
 
@@ -523,19 +535,33 @@ public class EventBusSyncSubscribeTests
                 return Task.CompletedTask;
             }));
 
-        // During the window, before the fault lands.
+        // During the window, before the fault lands. The entry is present
+        // in the fake's registry right now but muted by the gate.
         await fake.PublishAsync(new TestEvent { Source = "test", Value = 1 });
         Assert.Equal(0, received);
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
 
         fakeImpl.Gate.SetResult();
-        await WaitUntilAsync(() => fakeImpl.Settled);
+        // Issue #165: await the fake's own task for deterministic
+        // settlement (its ExecuteSynchronously roll-back continuation has
+        // run by completion) instead of a grace-period sleep.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => fakeImpl.SubscribeTask!);
         Assert.True(fakeImpl.Settled);
-        await Task.Delay(200);
 
         // After the fault there is no ID to roll back with, so only the gate
-        // can keep this handler silent — forever.
+        // can keep this handler silent — forever. Issue #165 pin: the
+        // muted entry remains in this broken fake's registry (the caller
+        // was never issued an ID to unsubscribe with, and production
+        // EventBus never registers speculatively), so SubscriptionCount
+        // stays 1 — but it is inert: repeated publishes deliver nothing
+        // and the count does not change.
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
         await fake.PublishAsync(new TestEvent { Source = "test", Value = 2 });
         Assert.Equal(0, received);
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 3 });
+        Assert.Equal(0, received);
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
     }
 
     [Fact]
@@ -554,14 +580,24 @@ public class EventBusSyncSubscribeTests
 
         await fake.PublishAsync(new TestEvent { Source = "test", Value = 1 });
         Assert.Equal(0, received);
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
 
         fakeImpl.Gate.SetResult();
-        await WaitUntilAsync(() => fakeImpl.Settled);
+        // Issue #165: deterministic settlement via the fake's own task
+        // (see the faulted variant), no grace-period sleep.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fakeImpl.SubscribeTask!);
         Assert.True(fakeImpl.Settled);
-        await Task.Delay(200);
 
+        // Issue #165 inert pin (see the faulted variant): no ID was ever
+        // issued, so the muted entry stays in the fake's registry at
+        // count 1, delivers nothing, and the count is stable.
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
         await fake.PublishAsync(new TestEvent { Source = "test", Value = 2 });
         Assert.Equal(0, received);
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 3 });
+        Assert.Equal(0, received);
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
     }
 
     [Fact]
@@ -584,6 +620,14 @@ public class EventBusSyncSubscribeTests
         // was ever handed out, so the handler must stay gated off.
         await fake.PublishAsync(new TestEvent { Source = "test", Value = 1 });
         Assert.Equal(0, received);
+
+        // Issue #165 inert pin: the muted entry remains in the fake's
+        // registry at count 1 (no ID exists to roll back with), delivers
+        // nothing on repeated publishes, and the count is stable.
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 2 });
+        Assert.Equal(0, received);
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
     }
 
     [Fact]
@@ -603,6 +647,13 @@ public class EventBusSyncSubscribeTests
 
         await fake.PublishAsync(new TestEvent { Source = "test", Value = 1 });
         Assert.Equal(0, received);
+
+        // Issue #165 inert pin: see SyncCancelled — muted entry pinned at
+        // count 1, inert across repeated publishes.
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 2 });
+        Assert.Equal(0, received);
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
     }
 
     [Fact]
@@ -624,6 +675,13 @@ public class EventBusSyncSubscribeTests
 
         await fake.PublishAsync(new TestEvent { Source = "test", Value = 1 });
         Assert.Equal(0, received);
+
+        // Issue #165 inert pin: see SyncCancelled — muted entry pinned at
+        // count 1, inert across repeated publishes.
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 2 });
+        Assert.Equal(0, received);
+        Assert.Equal(1, fakeImpl.SubscriptionCount);
     }
 
     [Fact]
