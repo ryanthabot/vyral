@@ -60,6 +60,14 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     private bool _disposed;
     private bool _intentionalDisconnect;
     private CancellationTokenSource? _reconnectCts;
+
+    // Single-flight guard (#107): 0 = no reconnect/refresh loop active,
+    // 1 = one loop (ReconnectAsync or RefreshAndReconnectAsync) is running.
+    // Acquired via Interlocked.CompareExchange in TryBeginReconnectLoop and
+    // cleared in EndReconnectLoop (the loop wrapper's finally) so repeated
+    // disconnect/auth-failure signals cannot stack concurrent loops that
+    // dispose and replace each other's _client.
+    private int _reconnectLoopRunning;
     private Platform? _platform;
 
     public bool IsConnected => _client?.IsConnected ?? false;
@@ -210,7 +218,7 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     public async Task DisconnectAsync()
     {
         _intentionalDisconnect = true;
-        _reconnectCts?.Cancel();
+        CancelReconnectLoop();
 
         if (_eventSubService != null)
         {
@@ -1487,6 +1495,82 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
 
 #endregion
 
+    /// <summary>
+    /// Claims the single reconnect/refresh slot (#107). Returns the new loop's
+    /// <see cref="CancellationTokenSource"/> — installed as
+    /// <see cref="_reconnectCts"/>, cancelling AND disposing any previous
+    /// source so disconnects cannot leak undisposed sources — or <c>null</c>
+    /// when a loop is already running (or the service is disposed), in which
+    /// case the caller must not spawn another loop. The slot is held for the
+    /// loop's whole life and released by <see cref="EndReconnectLoop"/> from
+    /// the loop wrapper's <c>finally</c>.
+    /// </summary>
+    private CancellationTokenSource? TryBeginReconnectLoop()
+    {
+        if (_disposed)
+        {
+            return null;
+        }
+
+        if (Interlocked.CompareExchange(ref _reconnectLoopRunning, 1, 0) != 0)
+        {
+            return null;
+        }
+
+        var cts = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _reconnectCts, cts);
+        if (previous != null)
+        {
+            try { previous.Cancel(); } catch (ObjectDisposedException) { }
+            previous.Dispose();
+        }
+
+        // Dispose may have raced the claim above (it flips _disposed first,
+        // then takes _reconnectCts): if the service is now disposed, hand the
+        // slot straight back instead of running a loop on a dead service.
+        // Either Dispose already cancelled this source via its exchange, or
+        // this check observes _disposed and ends the loop without starting it.
+        if (_disposed)
+        {
+            EndReconnectLoop(cts);
+            return null;
+        }
+
+        return cts;
+    }
+
+    /// <summary>
+    /// Releases the single-flight slot held by <paramref name="loopCts"/> and
+    /// disposes that source. Order matters: the field is detached (only if it
+    /// still points at this loop's source) and the source disposed BEFORE the
+    /// flag is cleared, and the flag clear is the final step — a new loop can
+    /// only be claimed afterwards, so this method can never clear a successor
+    /// loop's flag. Dispose may already have taken and disposed the source;
+    /// <see cref="CancellationTokenSource.Dispose"/> is idempotent, so the
+    /// double dispose here is safe.
+    /// </summary>
+    private void EndReconnectLoop(CancellationTokenSource loopCts)
+    {
+        Interlocked.CompareExchange(ref _reconnectCts, null, loopCts);
+        loopCts.Dispose();
+        Interlocked.Exchange(ref _reconnectLoopRunning, 0);
+    }
+
+    /// <summary>
+    /// Cancels the current loop's token without disposing the source (the
+    /// loop wrapper's finally owns disposal via <see cref="EndReconnectLoop"/>,
+    /// and <see cref="Dispose"/> takes ownership while tearing down). Never
+    /// waits on the single-flight guard, so shutdown stays prompt.
+    /// </summary>
+    private void CancelReconnectLoop()
+    {
+        var cts = _reconnectCts;
+        if (cts == null) return;
+
+        try { cts.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
     private void OnConnected(object? sender, EventArgs e)
     {
         _logger.LogInformation("Twitch client connected");
@@ -1497,20 +1581,41 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
         _logger.LogWarning("Twitch authentication failed - attempting token refresh");
 
         // Attempt token refresh if we have a refresh token
-        if (!string.IsNullOrEmpty(_refreshToken))
-        {
-            _ = Task.Run(async () => await RefreshAndReconnectAsync());
-        }
-        else
+        if (string.IsNullOrEmpty(_refreshToken))
         {
             _logger.LogError("No refresh token available - cannot refresh Twitch token");
+            return;
         }
+
+        // Single-flight (#107): never stack a second refresh/reconnect loop.
+        var reconnectCts = TryBeginReconnectLoop();
+        if (reconnectCts == null)
+        {
+            _logger.LogInformation("Twitch reconnect/refresh already in progress - ignoring authentication failure");
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RefreshAndReconnectAsync(reconnectCts.Token);
+            }
+            finally
+            {
+                EndReconnectLoop(reconnectCts);
+            }
+        });
     }
 
-    private async Task RefreshAndReconnectAsync()
+    private async Task RefreshAndReconnectAsync(CancellationToken cancellationToken = default)
     {
         try
         {
+            // Cancelled (Dispose / intentional disconnect) while this loop was
+            // queued behind the single-flight guard: do not resurrect a client.
+            if (cancellationToken.IsCancellationRequested) return;
+
             _logger.LogInformation("Refreshing Twitch access token...");
             // Ensure OAuth client credentials are loaded before attempting a refresh
             try
@@ -1532,6 +1637,14 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
                 await _oAuthService.SaveTokensAsync(_botUsername!, _accessToken, _refreshToken);
 
                 _logger.LogInformation("Successfully refreshed Twitch access token, reconnecting...");
+
+                // Cancelled during the refresh round-trips: tokens are saved
+                // above, but do not tear down/recreate the client anymore.
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    _logger.LogInformation("Twitch token refresh cancelled before reconnect - not reconnecting");
+                    return;
+                }
 
                 // Disconnect old client
                 if (_client != null)
@@ -1577,9 +1690,29 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
             !string.IsNullOrEmpty(_accessToken) &&
             !string.IsNullOrEmpty(_channel))
         {
+            // Single-flight (#107): the read loop can raise Disconnected
+            // repeatedly; only the first signal starts a loop. The token is
+            // captured from the local source, never re-read from the field
+            // on the thread-pool thread (where it may already be replaced).
+            var reconnectCts = TryBeginReconnectLoop();
+            if (reconnectCts == null)
+            {
+                _logger.LogInformation("Twitch reconnect/refresh already in progress - ignoring disconnect");
+                return;
+            }
+
             _logger.LogInformation("Attempting to reconnect to Twitch...");
-            _reconnectCts = new CancellationTokenSource();
-            _ = Task.Run(async () => await ReconnectAsync(_reconnectCts.Token));
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await ReconnectAsync(reconnectCts.Token);
+                }
+                finally
+                {
+                    EndReconnectLoop(reconnectCts);
+                }
+            });
         }
     }
 
@@ -1827,22 +1960,33 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     {
         if (_disposed) return;
 
+        // Flip _disposed FIRST (#107): TryBeginReconnectLoop re-checks it after
+        // claiming the single-flight slot, so a disconnect racing Dispose can
+        // never install a fresh loop on this dead service. Taking the source
+        // via Exchange (instead of field-read + Cancel + Dispose) makes the
+        // cancel race-free against the loop wrapper's EndReconnectLoop, and
+        // nothing here waits on the loop or the guard — cancellation is
+        // prompt and Dispose cannot hang on a running loop.
+        _disposed = true;
         _intentionalDisconnect = true;
-
-        try
+        var reconnectCts = Interlocked.Exchange(ref _reconnectCts, null);
+        if (reconnectCts != null)
         {
-            _reconnectCts?.Cancel();
-        }
-        catch (Exception ex)
-        {
-            // A previous partial Dispose may already have disposed the
-            // reconnect CTS: cancelling it again throws
-            // ObjectDisposedException, which must neither surface to
-            // callers nor skip the shutdown handling below (#156).
-            _logger.LogWarning(ex, "Error cancelling Twitch reconnect");
-        }
+            try
+            {
+                reconnectCts.Cancel();
+            }
+            catch (Exception ex)
+            {
+                // A previous partial Dispose may already have disposed the
+                // reconnect CTS: cancelling it again throws
+                // ObjectDisposedException, which must neither surface to
+                // callers nor skip the shutdown handling below (#156).
+                _logger.LogWarning(ex, "Error cancelling Twitch reconnect");
+            }
 
-        _reconnectCts?.Dispose();
+            reconnectCts.Dispose();
+        }
 
         // Stop the chat-store consumer (#54): complete the queue and cancel
         // the loop WITHOUT waiting for it (no shutdown hang); the discarded
@@ -1888,8 +2032,6 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
             _client.Dispose();
             _client = null;
         }
-
-        _disposed = true;
 
         _logger.LogInformation("TwitchService disposed");
     }

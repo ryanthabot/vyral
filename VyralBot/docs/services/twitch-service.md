@@ -49,11 +49,13 @@ Twitch chat integration using a custom WebSocket IRC client (`LightweightTwitchI
   - `string? _channel`, `_botUsername`, `_accessToken`, `_refreshToken`
   - `bool _disposed`, `_intentionalDisconnect`
   - `CancellationTokenSource? _reconnectCts`
+  - `int _reconnectLoopRunning` — single-flight guard (#107)
   - `Platform? _platform`
 - **Event handling:**
   - `OnConnected` → logging
   - `OnAuthenticationFailed` → `RefreshAndReconnectAsync()` using TwitchOAuthService
   - `OnDisconnected` → `ReconnectAsync()` with exponential backoff (max 5 retries, up to 30s)
+  - Reconnect/refresh are single-flight (#107): `TryBeginReconnectLoop()` claims the slot via `Interlocked.CompareExchange` and installs a fresh `_reconnectCts` (cancelling AND disposing any previous source); repeated disconnect/auth-failure signals while a loop runs are ignored. The loop wrapper's `finally` calls `EndReconnectLoop()` — detaches and disposes that loop's source, then clears the flag last — so a later genuine disconnect can reconnect again. `Dispose()` flips `_disposed` first, exchanges out and cancels/disposes the current source, and never waits on the guard.
   - `OnMessageReceived` → publishes `TwitchChatMessageEvent` to EventBus, stores in IChatMessageStore (respects `TwitchChatEnabled` flag) via the private `SafeStoreAsync` helper — since #54 the helper is a non-blocking TryWrite enqueue onto a bounded (1024) DropOldest channel drained serially, in arrival order, by one background consumer task; faults are caught and logged by the consumer, never discarded (#44). `Dispose()` completes the queue, cancels the consumer without waiting for it, and disposes the shutdown CTS (`_storeShutdownCts`) — immediately with no consumer, otherwise on consumer completion without waiting — exactly once on every dispose path (#156, mirroring the #115 YouTube fix)
 
 ## All Files
