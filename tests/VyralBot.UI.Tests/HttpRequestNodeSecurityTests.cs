@@ -641,7 +641,9 @@ public class HttpRequestNodeSecurityTests
     // url-encoded separators ("%3A"/"%3D"/"%3B"), or an auth-scheme prefix
     // glued to its value ("Bearer:…", "Basic …") — and it must still never
     // reach the node error (and from there logs/chat). The numeric status
-    // must survive every variant (#161/#133 semantics).
+    // must survive every variant (#161/#133 semantics). Issue #204 adds
+    // the percent-encoded-space separators ("%20"/"%09") to this theory;
+    // see ReasonPhraseScrubbing204Tests for the full variant set.
 
     [Theory]
     [InlineData("Oops token:SECRET_REASON_189")]
@@ -666,6 +668,14 @@ public class HttpRequestNodeSecurityTests
     [InlineData("Oops token: Bearer SECRET_REASON_189")]
     [InlineData("Oops Basic SECRET_REASON_189")]
     [InlineData("Oops Basic:SECRET_REASON_189")]
+    // Issue #204: percent-encoded-space ("%20"/"%09") separators, glued
+    // and spaced — the shared scrubber must drop the value either way.
+    [InlineData("Oops token%20SECRET_REASON_189")]
+    [InlineData("Oops token%09SECRET_REASON_189")]
+    [InlineData("Oops Bearer%20SECRET_REASON_189")]
+    [InlineData("Oops Bearer%09SECRET_REASON_189")]
+    [InlineData("Oops token %20 SECRET_REASON_189")]
+    [InlineData("Oops token%20%20SECRET_REASON_189")]
     public async Task Non2xxReasonPhrase_ExoticCredentialSeparator_IsScrubbed(string reason)
     {
         var handler = new FakeHandler(_ =>
