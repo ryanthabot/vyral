@@ -28,6 +28,32 @@ public interface IAlertService
         int durationSeconds = 5,
         bool applySettings = true);
 
+    /// <summary>
+    /// Like <see cref="ShowAlertAsync"/>, but reports whether the alert
+    /// actually showed (or was accepted into the bounded FIFO queue):
+    /// false when suppressed by do-not-disturb, the master toggle or the
+    /// per-event toggle, or when showing failed. The default implementation
+    /// delegates to <see cref="ShowAlertAsync"/> and reports true, so
+    /// existing implementers keep compiling; <see cref="AlertService"/>
+    /// overrides it with the real gating-aware result. Used by the
+    /// workflow show-alert bridge so a suppressed alert fails its node
+    /// instead of reporting false success.
+    /// </summary>
+    async Task<bool> TryShowAlertAsync(
+        string title,
+        string username,
+        string? message = null,
+        string? imageUrl = null,
+        Views.AlertAnimation animation = Views.AlertAnimation.SlideInFromTop,
+        Views.AlertPosition position = Views.AlertPosition.TopCenter,
+        int durationSeconds = 5,
+        bool applySettings = true)
+    {
+        await ShowAlertAsync(title, username, message, imageUrl, animation, position, durationSeconds, applySettings)
+            .ConfigureAwait(false);
+        return true;
+    }
+
     Task HideCurrentAlertAsync();
 
     bool IsAlertVisible { get; }
@@ -125,7 +151,18 @@ public class AlertService : IAlertService
         _ttsService = ttsService;
     }
 
-    public async Task ShowAlertAsync(
+    public Task ShowAlertAsync(
+        string title,
+        string username,
+        string? message = null,
+        string? imageUrl = null,
+        Views.AlertAnimation animation = Views.AlertAnimation.SlideInFromTop,
+        Views.AlertPosition position = Views.AlertPosition.TopCenter,
+        int durationSeconds = 5,
+        bool applySettings = true) =>
+        TryShowAlertAsync(title, username, message, imageUrl, animation, position, durationSeconds, applySettings);
+
+    public async Task<bool> TryShowAlertAsync(
         string title,
         string username,
         string? message = null,
@@ -152,7 +189,7 @@ public class AlertService : IAlertService
                 if (bool.TryParse(doNotDisturb, out var dnd) && dnd)
                 {
                     _logger.LogDebug("Do-not-disturb active (Settings → Notifications) - skipping alert '{Title}'", title);
-                    return;
+                    return false;
                 }
 
                 var settings = await GetAlertSettingsAsync();
@@ -160,13 +197,13 @@ public class AlertService : IAlertService
                 if (!settings.AlertsEnabled)
                 {
                     _logger.LogDebug("Alerts disabled in settings - skipping alert '{Title}'", title);
-                    return;
+                    return false;
                 }
 
                 if (!IsEventAlertEnabled(settings, title))
                 {
                     _logger.LogDebug("Alerts for the event of '{Title}' disabled in settings - skipping", title);
-                    return;
+                    return false;
                 }
 
                 // Persisted settings are the source of truth for styling; the
@@ -176,6 +213,9 @@ public class AlertService : IAlertService
                 effectiveDuration = Math.Clamp(settings.DurationSeconds, MinDurationSeconds, MaxDurationSeconds);
             }
 
+            // True when shown now or accepted into the FIFO queue below;
+            // stays false when the UI-thread body fails before accepting it.
+            var accepted = false;
             await Application.Current.Dispatcher.InvokeAsync(async () =>
             {
                 try
@@ -199,6 +239,7 @@ public class AlertService : IAlertService
                             _pendingAlerts.Enqueue(queued);
                             _logger.LogDebug("Alert queued ({Count} pending): {Title} - {Username}",
                                 _pendingAlerts.Count, title, username);
+                            accepted = true;
                             return;
                         }
 
@@ -208,6 +249,7 @@ public class AlertService : IAlertService
                     await ShowCore(new QueuedAlert(
                         title, username, message, imageUrl,
                         effectiveAnimation, effectivePosition, effectiveDuration));
+                    accepted = true;
                     _logger.LogInformation("Alert shown: {Title} - {Username}", title, username);
 
                     // Spoken alerts: AFTER the popup is on screen, fire-and-forget.
@@ -225,10 +267,12 @@ public class AlertService : IAlertService
                     }
                 }
             });
+            return accepted;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error showing alert: {Title} - {Username}", title, username);
+            return false;
         }
     }
 

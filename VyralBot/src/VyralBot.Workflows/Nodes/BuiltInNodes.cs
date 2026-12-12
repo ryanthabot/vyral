@@ -28,6 +28,7 @@ public static class BuiltInNodes
         registry.Register(new WaitResponseNode());
         registry.Register(new HttpRequestNode());
         registry.Register(new PlaySoundNode());
+        registry.Register(new ShowAlertNode());
 
         // Smart lights (flash + power) through the Core ILightsService the UI
         // registers over the ILightsClient singleton (same seam the VyralDeck
