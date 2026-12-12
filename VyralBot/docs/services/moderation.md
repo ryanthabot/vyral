@@ -129,9 +129,19 @@ in the ModActions log.
   async (`Func<Task<string?>>`, resolved by
   `ModCommandEngine.ResolveModChannelIdAsync`: `Mod.ChannelId` config wins,
   else the primary bot's `DiscordBots.ModChannelId`, else — with no primary —
-  the first bot with one set; empty = inert) and is awaited by both the App
-  subscriber filter and `HandleMessageAsync`, so per-message resolution never
-  blocks a handler thread on SQLite.
+  the first bot with one set; empty = inert). Resolution happens exactly
+  once per Discord message (issue #117): the App subscriber filter resolves
+  it, gates on it, and threads the result onto the forwarded
+  `ModChannelMessage` (`ResolvedModChannelId` + `HasResolvedModChannelId`,
+  where a supplied null/empty is authoritative "no mod channel");
+  `HandleMessageAsync` consumes the threaded value verbatim and only calls
+  the provider itself for direct callers that supply none. There is no
+  cache, so a config/bot change is picked up by the next message. A
+  resolution fault (filter or provider) never escapes unhandled: the
+  message is forwarded/engine-handled down a fault path that logs it and
+  answers an actual `!mod` attempt with the generic
+  "Something went wrong" reply in the origin channel (ordinary chatter
+  gets no reply).
 - `ModTiers` — cumulative ladder TrialMod ⊂ Mod ⊂ SeniorMod ⊂ Admin.
 - `ModRoleService` — persisted `ModRoleAssignment` upsert + best-effort
   Discord role grant.
