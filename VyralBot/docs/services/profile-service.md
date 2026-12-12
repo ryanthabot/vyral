@@ -31,7 +31,7 @@ File-based profile management with portable storage at `{projectRoot}/appdata/pr
   - `UpdateProfilePinAsync(string, string?, string?)` — change/remove PIN (requires current PIN; exposed in Settings)
   - `UpdateProfileAsync(Profile)`
   - `ExportProfileAsync(string, string)` → ZIP of the WHOLE profile directory, including the credentials folder. Platform tokens in there are DPAPI-wrapped (CurrentUser scope, machine+user bound) — Data Management shows a pre-export warning that imported logins only work on the exporting PC.
-  - `ImportProfileAsync(string)` → ZIP import (called by Data Management's "Import Profile Backup" button in Settings → Data Management — see `docs/ui/data-management.md`; refuses with `InvalidOperationException` when a profile with the ZIP's name already exists)
+  - `ImportProfileAsync(string)` → ZIP import (called by Data Management's "Import Profile Backup" button in Settings → Data Management — see `docs/ui/data-management.md`; refuses with `InvalidOperationException` when a profile with the ZIP's name already exists, and — before any path is built or anything extracted — when the ZIP's `profile.json` name fails the same `^[a-zA-Z0-9_-]+$` rule `CreateProfileAsync` enforces, so import metadata is never trusted as a filesystem path)
 
 ### Profile Model
 - **File:** `src/VyralBot.Core/Models/Profile.cs`
