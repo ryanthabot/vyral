@@ -475,6 +475,242 @@ public class HttpRequestNodeSecurityTests
         Assert.Empty(handler.Urls);
     }
 
+    // ── issue #133: query/fragment redaction in error messages ────────────
+
+    private const string SecretQuery = "token=SECRET_TOKEN_133&api_key=SECRET_KEY_133";
+
+    [Fact]
+    public async Task Non2xxError_RedactsQueryAndFragmentFromUrl()
+    {
+        var handler = new FakeHandler(_ => Respond(HttpStatusCode.InternalServerError, "err"));
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"),
+                 ("Url", $"https://api.example.com/data?{SecretQuery}#SECRET_FRAG_133")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("500", result.Error);
+        Assert.DoesNotContain("SECRET", result.Error);
+    }
+
+    [Fact]
+    public async Task InvalidUrlError_RedactsQueryFromUrl()
+    {
+        var handler = new FakeHandler(_ => Respond(HttpStatusCode.OK, "ok"));
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"),
+                 ("Url", $"http://127.0.0.1%09/admin?{SecretQuery}")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Empty(handler.Urls);
+        Assert.DoesNotContain("SECRET", result.Error);
+    }
+
+    [Fact]
+    public async Task BlockedNonPublicError_RedactsQueryFromUrl()
+    {
+        var result = await new HttpRequestNode().ExecuteAsync(
+            Node(("Method", "GET"),
+                 ("Url", $"http://127.0.0.1/admin?{SecretQuery}")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("non-public", result.Error);
+        Assert.DoesNotContain("SECRET", result.Error);
+    }
+
+    [Fact]
+    public async Task RedirectLoopError_RedactsQueryFromUrl()
+    {
+        var handler = new FakeHandler(_ => Respond(HttpStatusCode.Found, "", "/loop"));
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"),
+                 ("Url", $"https://api.example.com/loop?{SecretQuery}")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("redirect", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("SECRET", result.Error);
+    }
+
+    [Fact]
+    public async Task RedirectToNonHttpError_RedactsQueryFromUrl()
+    {
+        var handler = new FakeHandler(_ =>
+            Respond(HttpStatusCode.Found, "", $"ftp://files.example.com/x?{SecretQuery}"));
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", "https://api.example.com/start")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.DoesNotContain("SECRET", result.Error);
+    }
+
+    [Fact]
+    public async Task TruncatedError_RedactsQueryFromUrl()
+    {
+        string big = new('a', HttpRequestNode.MaxResponseBytes * 2);
+        var handler = new FakeHandler(_ => Respond(HttpStatusCode.OK, big));
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"),
+                 ("Url", $"https://api.example.com/big?{SecretQuery}")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("truncated", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("SECRET", result.Error);
+    }
+
+    [Fact]
+    public async Task TransportError_RedactsQueryEmbeddedInExceptionMessage()
+    {
+        var handler = new FakeHandler(request =>
+            throw new HttpRequestException($"send failed for {request.RequestUri}"));
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"),
+                 ("Url", $"https://api.example.com/data?{SecretQuery}")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.DoesNotContain("SECRET", result.Error);
+    }
+
+    [Fact]
+    public async Task ResolveError_RedactsQueryEmbeddedInResolverMessage()
+    {
+        var handler = new FakeHandler(_ => Respond(HttpStatusCode.OK, "ok"));
+        Func<string, CancellationToken, Task<IPAddress[]>> resolver = (_, _) =>
+            throw new InvalidOperationException(
+                $"explode https://api.example.com/?{SecretQuery}");
+        var result = await SeamNode(handler, resolver).ExecuteAsync(
+            Node(("Method", "GET"),
+                 ("Url", $"https://api.example.com/data?{SecretQuery}")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Empty(handler.Urls);
+        Assert.DoesNotContain("SECRET", result.Error);
+    }
+
+    // ── issue #133: exotic IP spellings must never be fetched as public ───
+
+    [Theory]
+    // decimal / short forms of non-public addresses (Uri normalises; pin it)
+    [InlineData("http://2130706433/")]                    // 127.0.0.1 decimal
+    [InlineData("http://3232235777/")]                    // 192.168.1.1 decimal
+    [InlineData("http://2852039166/latest/meta-data/")]   // 169.254.169.254 decimal
+    [InlineData("http://0/")]                             // 0.0.0.0
+    [InlineData("http://127.1/")]                         // short form
+    [InlineData("http://192.168.257/")]                   // short form, last part spans 2 octets
+    // octal forms
+    [InlineData("http://0177.0.0.1/")]
+    [InlineData("http://017700000001/")]
+    [InlineData("http://0177.1/")]
+    // hex forms
+    [InlineData("http://0x7f.0.0.1/")]
+    [InlineData("http://0x7f000001/")]
+    [InlineData("http://0x7f.1/")]
+    [InlineData("http://0xa9fea9fe/latest/meta-data/")]
+    [InlineData("http://0X7F000001/")]
+    // trailing-dot forms (Uri keeps the dot; must still classify the literal)
+    [InlineData("http://127.0.0.1./")]
+    [InlineData("http://192.168.1.1./")]
+    [InlineData("http://2130706433./")]
+    [InlineData("http://0x7f.0.0.1./")]
+    [InlineData("http://0177.0.0.01./")]
+    // IPv6 zone id
+    [InlineData("http://[fe80::1%25en0]/")]
+    public async Task ExoticSpellingNonPublicUrls_AreBlockedAndNeverSent(string url)
+    {
+        var handler = new FakeHandler(_ => Respond(HttpStatusCode.OK, "should-not-be-fetched"));
+
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", url)), Context());
+
+        Assert.False(result.Succeeded, $"exotic non-public URL {url} must be blocked");
+        Assert.Contains("non-public", result.Error);
+        Assert.Empty(handler.Urls);
+    }
+
+    [Theory]
+    // public addresses in exotic spellings normalise safely and stay allowed
+    [InlineData("http://134744072/")]   // 8.8.8.8 decimal
+    [InlineData("http://0x08080808/")]  // 8.8.8.8 hex
+    [InlineData("http://010.0.0.010/")] // 8.0.0.8 octal
+    [InlineData("http://8.8.8.8./")]    // trailing-dot public literal
+    public async Task ExoticSpellingPublicUrls_AreAllowed(string url)
+    {
+        var handler = new FakeHandler(_ => Respond(HttpStatusCode.OK, "pub"));
+
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", url)), Context());
+
+        Assert.True(result.Succeeded, result.Error);
+        Assert.Single(handler.Urls);
+    }
+
+    [Theory]
+    [InlineData("http://0xa9fea9fe/latest/meta-data/")]      // hex metadata via redirect
+    [InlineData("http://169.254.169.254./latest/meta-data/")] // trailing-dot metadata via redirect
+    [InlineData("http://2130706433/")]                        // decimal loopback via redirect
+    public async Task RedirectToExoticNonPublic_TargetIsNeverSent(string location)
+    {
+        var handler = new FakeHandler(request =>
+            request.RequestUri!.AbsolutePath == "/start"
+                ? Respond(HttpStatusCode.Found, "", location)
+                : Respond(HttpStatusCode.OK, "cloud-secret"));
+
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", "https://api.example.com/start")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("non-public", result.Error);
+        Assert.Single(handler.Urls);
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1\r\n")]
+    [InlineData("127.0.0.1%09")]
+    [InlineData("%31%32%37.0.0.1")]
+    [InlineData("127.0.0.1\t.evil.com")]
+    [InlineData("127.0.0.1%0d%0a.evil.com")]
+    public async Task SubstitutedUrlWithCrlfOrWhitespaceInHost_IsBlocked(string args)
+    {
+        var handler = new FakeHandler(_ => Respond(HttpStatusCode.OK, "should-not-be-fetched"));
+        var ctx = Context();
+        ctx.SetVariable("args", args);
+
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", "http://{args}/")), ctx);
+
+        Assert.False(result.Succeeded, $"host args '{args}' must be blocked");
+        Assert.Empty(handler.Urls);
+    }
+
+    [Fact]
+    public async Task SubstitutedUrlWithCrlfInPath_IsEncodedSafelyNotInjected()
+    {
+        var handler = new FakeHandler(_ => Respond(HttpStatusCode.OK, "ok"));
+        var ctx = Context();
+        ctx.SetVariable("args", "foo\r\nInjected: evil");
+
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", "https://api.example.com/{args}")), ctx);
+
+        Assert.True(result.Succeeded, result.Error);
+        var sent = Assert.Single(handler.Seen);
+        Assert.DoesNotContain("\r", sent.Url);
+        Assert.DoesNotContain("\n", sent.Url);
+        Assert.Contains("%0D%0A", sent.Url, StringComparison.OrdinalIgnoreCase);
+        Assert.False(sent.Headers.ContainsKey("Injected"),
+            "CRLF in a substituted URL must not inject headers");
+    }
+
+    [Fact]
+    public async Task TrailingDotPublicHostname_StillResolvesAndSucceeds()
+    {
+        var handler = new FakeHandler(_ => Respond(HttpStatusCode.OK, "ok"));
+
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", "https://api.example.com./data")), Context());
+
+        Assert.True(result.Succeeded, result.Error);
+        Assert.Single(handler.Urls);
+    }
+
     // ── fakes ─────────────────────────────────────────────────────────────
 
     private sealed record SeenRequest(string Method, string Url, string? Body,
@@ -493,7 +729,7 @@ public class HttpRequestNodeSecurityTests
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            string url = request.RequestUri!.ToString();
+            string url = request.RequestUri!.AbsoluteUri; // wire form (ToString() unescapes it)
             Urls.Add(url);
             string? body = request.Content is null
                 ? null
