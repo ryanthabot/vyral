@@ -143,7 +143,11 @@ per-profile SQLite table `DiscordDmMessages` (`DapperDataService`).
   the same synthesis the text path uses; DMs seed an empty list). The bridge
   copies all three to the engine records (null `RoleNames` stays null =
   unseeded), and `WorkflowTriggerService` seeds `{userId}`/`{userRoles}` +
-  `userRolesSeeded` from them. The generic
+  `userRolesSeeded` from them. `{userRoles}` uses the delimiter-safe
+  `UserRolesCodec` encoding (issue #127: commas/backslashes inside role
+  names are backslash-escaped), and every consumer — permission option,
+  role conditions, moderator derivations, the AllowedChannels bypass —
+  matches on exactly decoded names, never fragments/substrings. The generic
   `ChatMessageReceivedEvent.RoleNames` carries the same list for Discord text
   commands, merged with the badge names in `ChatViewModel` (which also now
   passes `evt.UserId` and `evt.ChannelId` into `TryHandleCommand`).

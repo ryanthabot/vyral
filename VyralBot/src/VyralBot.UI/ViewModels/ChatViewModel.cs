@@ -4304,7 +4304,9 @@ public class ChatViewModel : ViewModelBase
 				}
 			}
 		}
-		return string.Join(",", list);
+		// Delimiter-safe encoding (issue #127): Discord role names may
+		// contain commas; plain joining would break role matching downstream.
+		return UserRolesCodec.Encode(list);
 	}
 
 	private string ResolveChannelName(ChatMessageReceivedEvent evt)
