@@ -169,7 +169,7 @@ public static class BlockCatalog
             ActionColor, true, BlockSections.Messaging,
             new ParamField("TimeoutSeconds", "Timeout (seconds)", ParamKind.Number, null, null, "30")),
         new("http_request", BlockGroup.Action, "🌐", "HTTP Request",
-            "Call an external API. Response body stored as {http_response}, status as {http_status}.",
+            "Call a public external API (private/loopback addresses blocked, redirects re-checked). Response body stored as {http_response}, status as {http_status}; non-2xx and over-1 MiB responses fail to the error port.",
             ActionColor, false, BlockSections.Utility,
             new ParamField("Method", "Method", ParamKind.Select, null,
                 new[] { "GET", "POST", "PUT", "DELETE" }, "GET"),
