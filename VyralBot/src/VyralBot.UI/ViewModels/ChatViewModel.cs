@@ -6244,15 +6244,9 @@ public class ChatViewModel : ViewModelBase
 				UpdateConnectedPlatforms();
 			});
 		}
-		string channelName = ((!string.IsNullOrEmpty(evt.Channel)) ? evt.Channel : (evt.ChannelId ?? "Unknown"));
-		try
-		{
-			await _chatStore.AddAsync("Discord", channelName, evt);
-		}
-		catch (Exception exception)
-		{
-			_logger.LogWarning(exception, "Failed to persist Discord chat message from {Username}", evt.Username);
-		}
+		// No inline persistence here (#90): DiscordService enqueues the
+		// message to its bounded DropOldest store consumer from the gateway
+		// callback, so the UI add below no longer waits on the SQLite INSERT.
 		await ((DispatcherObject)Application.Current).Dispatcher.InvokeAsync((Action)delegate
 		{
 			Dictionary<string, string> dictionary = new Dictionary<string, string>();
