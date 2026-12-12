@@ -12,7 +12,7 @@ LIFX cloud style).
 - `src/VyralBot.Integrations/Lights/ILightsClient.cs` — provider contract; every method returns a user-facing result string and never throws
 - `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power)
 - `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token
-- `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the flash debounce lock (one flash loop at a time — concurrent triggers are dropped, not queued)
+- `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the flash debounce lock (one flash loop at a time — concurrent triggers are dropped, not queued); **enforces the device guardrails** (Provider=None kill, offline gate, per-action flash cooldown, SetPower debounce, Settings-test exemption — see **Device guardrails** below) for every gated entry point, since they all funnel through this singleton
 - `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`
 - `src/VyralBot.UI/Services/StreamEffectSubscriber.cs` — EventBus subscriber: `StreamEffectEvent` → `ILightsClient` / `IStreamDeckService`; started once at app startup, never throws
 - `src/VyralBot.Core/Services/StreamEffects/` — `StreamEffectEvent`, `StreamEffectPayloads` (verb list, anchored `TryMatchVerb` detection and the pinned Discord-only reply), `StreamEffectCommandRouter` (`!flashlights` requires Mod, `!lightson`/`!lightsoff` require SeniorMod, `!streamdeck` requires Admin — see Discord gating below; audited to ModActions; Discord mod channels only). On Twitch/Kick/YouTube the same verbs never fire: the unified chat handler replies once (`'!<verb>' runs only in Discord mod channels.`) and publishes/audits nothing
@@ -25,7 +25,8 @@ LIFX cloud style).
    `Lights.Provider`, `Lights.Hue.BridgeIp`, `Lights.Hue.AppKey`,
    `Lights.Hue.LightIds` (CSV), `Lights.Webhook.Url`, `Lights.Webhook.Token`,
    `Lights.Flash.Times`, `Lights.Flash.IntervalMs`, `Lights.Flash.Color`,
-   `StreamDeck.Actions`. Defaults when a key is missing/empty (and, for the
+   `Lights.Flash.CooldownSeconds` (default **3**), `Lights.Power.DebounceMs`
+   (default **1000**), `StreamDeck.Actions`. Defaults when a key is missing/empty (and, for the
    two ints, unparseable), from `StreamEffectsConfigService`
    (`DefaultProvider` / `DefaultFlashTimes` / `DefaultFlashIntervalMs` /
    `DefaultFlashColor`): provider **None**, flash times **5**, flash
@@ -87,6 +88,52 @@ LIFX cloud style).
    them as failures carrying the bridge's description — never as a false
    "Flashed"/"Lights on." A failed restore PUT is counted and reported as
    `restore(s) failed` without blocking the remaining lights' restores.
+
+### Device guardrails (issue #89)
+
+One gate in `LightsManager` — the `ILightsClient` singleton behind the
+Discord subscriber and the workflow `ILightsService` adapter (and used by
+VyralDeck) — checked per call, in this order: provider configured →
+**offline gate** → per-action cooldown/debounce → delegate. Blocked calls
+return a ⚠️ string and never touch the provider; blocked attempts do not
+extend the cooldown window (the window starts when an attempt is admitted).
+Defaults are the PM-decided #89 values (2026-12-12).
+
+- **Kill switch = provider opt-in**: provider **None** blocks *every*
+  path (chat, workflow, deck — and the test flash) on every call, since
+  the snapshot is re-read per call. There is no separate kill-switch
+  setting. It gates *lights only*: `StreamDeckAction` effects are
+  unchanged. `GetLightsAsync` (read-only discovery for the picker) is
+  not gated.
+- **Offline gate**: chat/workflow/deck effects fire only when at least
+  one of Twitch/Kick/YouTube is live per `IStreamLiveRegistry`
+  (`LightsConfig.RequireLive`, default true; fail-closed when no registry
+  is wired). Discord alone never registers live, so a Discord-only
+  "stream" cannot fire lights — by design (nothing fires while offline).
+  **Exemption**: the Settings-page manual test flash (the streamer's own
+  local UI action, `settingsManualTest: true` — passed only by
+  `SettingsViewModel.TestFlashAsync`) skips the offline gate. The
+  provider check and the while-running flash lock still apply to it.
+- **Cooldown / debounce** (streamer-editable in Settings → Stream FX):
+  per-verb flash cooldown **3s** (`Lights.Flash.CooldownSeconds`)
+  between admitted gated flashes — the while-running flash lock is
+  unchanged — and SetPower debounce **1000ms** (`Lights.Power.DebounceMs`)
+  between admitted gated power changes (toggle strobes are dropped).
+  Separate timestamps per action; a rapid repeat is dropped with a ⚠️
+  message, never queued. The Settings test flash skips cooldown admission
+  and does not consume the chat cooldown.
+- **Allow-list**: Hue chat/workflow/deck triggers require an explicit
+  **non-empty** `LightIds` selection; empty fails closed with an explicit
+  ⚠️ "No lights selected…" — it never means every light on the bridge.
+  The Settings manual test may use the configured list as today (empty
+  there falls back to every reachable light, reachable only via that
+  local test button). The webhook provider has no light ids; its
+  configured URL is its allow-list entry.
+- **Cost: none by default (by design).** No currency is charged for a
+  light effect: for chat, the mod-tier gating below *is* the cost;
+  workflow authors who want a charge use the existing currency nodes
+  explicitly. No per-viewer cooldown either (the cooldowns above are
+  per-action) — see **Not implemented**.
 
 ### Discord gating (tiers and channels)
 
@@ -151,6 +198,11 @@ itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
   effectively run in the mod channel only.)
 
 ## Not implemented (honest gaps)
+- **No per-viewer cost / per-viewer cooldown (by design)**: light effects
+  charge no currency — tier gating is the chat cost, and workflow authors
+  charge explicitly with currency nodes. Cooldowns are per-action
+  (global), not per-viewer; the `ILightsClient` seam carries no
+  viewer/platform identity.
 - **No stream-event hooks**: follow/sub/raid events do NOT trigger light FX
   directly. There is no event→light mapping config and no pipeline from the
   alert/event system into `ILightsClient`; stream events reach lights only
@@ -193,6 +245,17 @@ entry points (`StreamEffectCommandRouter`, `ModCommandEngine`): invalid
 arguments (bare `streamdeck`, malformed `flashlights` colour) get a ❌
 usage reply with zero events/audits, audit failure publishes nothing, and
 valid input produces identical event/reply/audit on both paths.
+`tests/VyralBot.UI.Tests/LightsDeviceGuardrailTests.cs` — the issue #89
+guardrail contract (PM defaults): Hue empty-selection refusal on gated
+paths (flash + power, no PUTs, incl. through the manager while live),
+Settings-test exemption (offline flash fires, empty selection uses the
+configured list as today, Provider=None still blocks), Provider=None
+blocking at the manager, the workflow adapter and the Discord subscriber,
+offline blocks, SetPower debounce, flash cooldown (incl. the
+streamer-editable 0 = off), the same debounce through the workflow
+`LightsServiceAdapter`, the subscriber over the real manager (None →
+nothing, offline → nothing, live + configured → fires), and the snapshot
+config defaults (3s / 1000ms, parsed values, garbage fallback).
 `tests/VyralBot.UI.Tests/StreamEffectSubscriberTests.cs` — the
 payload-to-call contract: snapshot colour/times/interval fallbacks for
 `LightFlash` (incl. the router's `color:null` payload and invalid JSON),

@@ -375,14 +375,14 @@ public class WorkflowLightsNodesTests
         public string Message { get; set; } = "💡 Flashed 1 light(s) 1x.";
         public Exception? ExceptionToThrow { get; set; }
 
-        public Task<string> FlashAsync(string? hexColor, int times, int intervalMs, CancellationToken ct = default)
+        public Task<string> FlashAsync(string? hexColor, int times, int intervalMs, CancellationToken ct = default, bool settingsManualTest = false)
         {
             Flashes.Add((hexColor, times, intervalMs));
             if (ExceptionToThrow is not null) throw ExceptionToThrow;
             return Task.FromResult(Message);
         }
 
-        public Task<string> SetPowerAsync(bool on, CancellationToken ct = default)
+        public Task<string> SetPowerAsync(bool on, CancellationToken ct = default, bool settingsManualTest = false)
         {
             Powers.Add(on);
             if (ExceptionToThrow is not null) throw ExceptionToThrow;

@@ -16,7 +16,11 @@ public sealed record StreamEffectsSnapshot(
     int FlashTimes,
     int FlashIntervalMs,
     string FlashColor,
-    string DeckActionsJson);
+    string DeckActionsJson,
+    /// <summary>PM #89 default (streamer-editable): per-verb flash cooldown in seconds between admitted gated flashes.</summary>
+    int FlashCooldownSeconds = StreamEffectsConfigService.DefaultFlashCooldownSeconds,
+    /// <summary>PM #89 default (streamer-editable): SetPower debounce in milliseconds between admitted gated power changes.</summary>
+    int PowerDebounceMs = StreamEffectsConfigService.DefaultPowerDebounceMs);
 
 /// <summary>
 /// Wraps the IDataService config KV for the stream-effect feature (lights
@@ -46,12 +50,16 @@ public sealed class StreamEffectsConfigService
     public const string FlashTimesKey = "Lights.Flash.Times";
     public const string FlashIntervalMsKey = "Lights.Flash.IntervalMs";
     public const string FlashColorKey = "Lights.Flash.Color";
+    public const string FlashCooldownSecondsKey = "Lights.Flash.CooldownSeconds";
+    public const string PowerDebounceMsKey = "Lights.Power.DebounceMs";
     public const string DeckActionsKey = "StreamDeck.Actions";
 
     public const string DefaultProvider = "None";
     public const int DefaultFlashTimes = 5;
     public const int DefaultFlashIntervalMs = 250;
     public const string DefaultFlashColor = "#FF00AA";
+    public const int DefaultFlashCooldownSeconds = 3;
+    public const int DefaultPowerDebounceMs = 1000;
 
     private readonly IDataService _data;
 
@@ -111,10 +119,13 @@ public sealed class StreamEffectsConfigService
         var flashIntervalMs = ParseInt(await GetAsync(FlashIntervalMsKey).ConfigureAwait(false), DefaultFlashIntervalMs);
         var flashColor = await GetAsync(FlashColorKey, DefaultFlashColor).ConfigureAwait(false);
         var deckActionsJson = await GetAsync(DeckActionsKey, "[]").ConfigureAwait(false);
+        var flashCooldownSeconds = ParseInt(await GetAsync(FlashCooldownSecondsKey).ConfigureAwait(false), DefaultFlashCooldownSeconds);
+        var powerDebounceMs = ParseInt(await GetAsync(PowerDebounceMsKey).ConfigureAwait(false), DefaultPowerDebounceMs);
 
         return new StreamEffectsSnapshot(
             provider, bridgeIp, appKey, lightIds, webhookUrl, webhookToken,
-            flashTimes, flashIntervalMs, flashColor, deckActionsJson);
+            flashTimes, flashIntervalMs, flashColor, deckActionsJson,
+            flashCooldownSeconds, powerDebounceMs);
     }
 
     /// <summary>Convenience writer for the Settings page (all keys in one call).</summary>
@@ -130,6 +141,8 @@ public sealed class StreamEffectsConfigService
         await SetAsync(FlashIntervalMsKey, s.FlashIntervalMs.ToString(System.Globalization.CultureInfo.InvariantCulture)).ConfigureAwait(false);
         await SetAsync(FlashColorKey, s.FlashColor).ConfigureAwait(false);
         await SetAsync(DeckActionsKey, s.DeckActionsJson).ConfigureAwait(false);
+        await SetAsync(FlashCooldownSecondsKey, s.FlashCooldownSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture)).ConfigureAwait(false);
+        await SetAsync(PowerDebounceMsKey, s.PowerDebounceMs.ToString(System.Globalization.CultureInfo.InvariantCulture)).ConfigureAwait(false);
     }
 
     /// <summary>CSV split with trim, dropping empties ("A, B,,C" → A,B,C).</summary>

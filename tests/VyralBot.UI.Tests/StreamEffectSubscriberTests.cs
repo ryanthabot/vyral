@@ -230,13 +230,13 @@ public class StreamEffectSubscriberTests
         public List<(string? Color, int Times, int IntervalMs)> Flashes { get; } = new();
         public List<bool> Powers { get; } = new();
 
-        public Task<string> FlashAsync(string? hexColor, int times, int intervalMs, CancellationToken ct = default)
+        public Task<string> FlashAsync(string? hexColor, int times, int intervalMs, CancellationToken ct = default, bool settingsManualTest = false)
         {
             Flashes.Add((hexColor, times, intervalMs));
             return Task.FromResult("ok flash");
         }
 
-        public Task<string> SetPowerAsync(bool on, CancellationToken ct = default)
+        public Task<string> SetPowerAsync(bool on, CancellationToken ct = default, bool settingsManualTest = false)
         {
             Powers.Add(on);
             return Task.FromResult("ok power");

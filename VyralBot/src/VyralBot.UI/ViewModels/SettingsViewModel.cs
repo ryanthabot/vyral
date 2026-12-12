@@ -1370,6 +1370,14 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
     [ObservableProperty]
     private string _selectedLightProvider = StreamEffectsConfigService.DefaultProvider;
 
+    /// <summary>PM #89 default (streamer-editable): flash cooldown seconds between admitted gated flashes. The kill switch is the provider itself — Provider=None blocks all paths (see LightsManager).</summary>
+    [ObservableProperty]
+    private int _flashCooldownSeconds = StreamEffectsConfigService.DefaultFlashCooldownSeconds;
+
+    /// <summary>PM #89 default (streamer-editable): SetPower debounce milliseconds between admitted gated power changes.</summary>
+    [ObservableProperty]
+    private int _powerDebounceMs = StreamEffectsConfigService.DefaultPowerDebounceMs;
+
     [ObservableProperty]
     private string _hueBridgeIp = string.Empty;
 
@@ -1418,6 +1426,8 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
             _streamFxSnapshot = snapshot;
 
             SelectedLightProvider = snapshot.Provider;
+            FlashCooldownSeconds = snapshot.FlashCooldownSeconds;
+            PowerDebounceMs = snapshot.PowerDebounceMs;
             HueBridgeIp = snapshot.BridgeIp ?? string.Empty;
             HueAppKey = snapshot.AppKey ?? string.Empty;
             WebhookUrl = snapshot.WebhookUrl;
@@ -1466,7 +1476,9 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
                 string.IsNullOrWhiteSpace(FlashColor) ? StreamEffectsConfigService.DefaultFlashColor : FlashColor.Trim(),
                 JsonSerializer.Serialize(
                     DeckActions.Select(d => new StreamDeckAction(d.Id, d.Name, d.Uri)).ToList(),
-                    StreamFxJsonOpts));
+                    StreamFxJsonOpts),
+                FlashCooldownSeconds,
+                PowerDebounceMs);
 
             await _streamEffectsConfigService.SaveSnapshotCoreSettingsAsync(toSave);
             _streamFxSnapshot = toSave;
@@ -1678,7 +1690,10 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
     {
         try
         {
-            StreamFxStatus = await _lightsClient.FlashAsync(FlashColor?.Trim(), FlashTimes, FlashIntervalMs);
+            // Streamer's own local test button: exempt from the offline gate
+            // and the empty-selection refusal (issue #89 PM defaults). The
+            // provider check still applies — Provider=None blocks this too.
+            StreamFxStatus = await _lightsClient.FlashAsync(FlashColor?.Trim(), FlashTimes, FlashIntervalMs, settingsManualTest: true);
         }
         catch (Exception ex)
         {
