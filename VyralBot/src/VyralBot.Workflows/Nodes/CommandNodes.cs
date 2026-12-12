@@ -17,8 +17,10 @@ namespace VyralBot.Workflows.Nodes;
 /// Variable contract: the node builds the invocation "!Name Args" (variables
 /// substituted), seeds a <see cref="CommandContext"/> from the execution —
 /// username/platform/channel directly, the moderation/role flags from the
-/// pipeline-seeded "userRoles"/"isModerator" variables (the same
-/// moderator-derivation the permission option uses) and every execution
+/// pipeline-seeded "userRoles" variable (the same moderator-derivation
+/// the permission option uses — seeded roles authoritative, the
+/// "isModerator" variable honored only on the legacy unseeded
+/// non-Discord path, issue #174) and every execution
 /// variable as a custom variable so response templates like {username} or
 /// {args} still resolve — and stores the command's reply text into the
 /// {"OutputVariable"} execution variable for later nodes. A null reply
@@ -77,10 +79,10 @@ public class BuiltinCommandNode : INode
     /// <summary>
     /// Builds a Core <see cref="CommandContext"/> from the execution: identity
     /// fields directly, role flags derived from the pipeline-seeded
-    /// "userRoles"/"isModerator" variables (exactly the permission option's
-    /// derivation), the balance from "balance" when numeric, and every
-    /// execution variable forwarded as a custom variable so response
-    /// templates keep resolving.
+    /// "userRoles" variable (exactly the permission option's derivation —
+    /// see the moderator ordering below), the balance from "balance" when
+    /// numeric, and every execution variable forwarded as a custom variable
+    /// so response templates keep resolving.
     /// </summary>
     private static CommandContext BuildCommandContext(ExecutionContext ctx)
     {
@@ -89,7 +91,26 @@ public class BuiltinCommandNode : INode
         // superstrings like "notmoderator") count as moderator/VIP badges.
         var rolesRaw = ctx.GetVariable("userRoles");
         bool HasRole(string role) => UserRolesCodec.ContainsRole(rolesRaw, role);
+
+        // Moderator derivation mirrors TryAllowPermission's #146 ordering
+        // (issue #174): seeded identity is authoritative, so an
+        // "isModerator" variable — supplied, stale, or set by an earlier
+        // node — must never grant moderator standing on its own where the
+        // permission check would fail closed. Seeded (explicit
+        // "userRolesSeeded"="true", or legacy contexts built without the
+        // flag but with a present "userRoles" variable): decoded
+        // moderator/broadcaster roles only. Unseeded Discord: fail closed.
+        // Only the legacy unseeded non-Discord path (no flag, no
+        // "userRoles" variable) still honors the variable positively.
+        var seededRaw = ctx.GetVariable("userRolesSeeded");
+        var rolesSeeded = seededRaw != null
+            ? string.Equals(seededRaw, "true", StringComparison.OrdinalIgnoreCase)
+            : rolesRaw != null;
         var isModeratorVariable = string.Equals(ctx.GetVariable("isModerator"), "true", StringComparison.OrdinalIgnoreCase);
+        var isModerator = rolesSeeded
+            ? HasRole("moderator") || HasRole("broadcaster")
+            : !string.Equals(ctx.Platform, "Discord", StringComparison.OrdinalIgnoreCase)
+                && isModeratorVariable;
 
         var balance = 0;
         var balanceRaw = ctx.GetVariable("balance");
@@ -103,9 +124,7 @@ public class BuiltinCommandNode : INode
             Username = ctx.Username,
             Platform = ctx.Platform,
             Channel = ctx.Channel,
-            IsModerator = isModeratorVariable
-                || HasRole("moderator")
-                || HasRole("broadcaster"),
+            IsModerator = isModerator,
             IsBroadcaster = HasRole("broadcaster"),
             IsVIP = HasRole("vip"),
             IsSubscriber = HasRole("subscriber"),
