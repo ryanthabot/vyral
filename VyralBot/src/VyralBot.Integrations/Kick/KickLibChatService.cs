@@ -49,6 +49,11 @@ public class KickLibChatService : IKickService, IDisposable
     private readonly CancellationTokenSource _storeShutdownCts = new();
     private readonly Task? _storeConsumerTask;
 
+    // Exactly-once guard for disposing _storeShutdownCts (#156): 0 = not yet
+    // scheduled, 1 = scheduled/performed. Interlocked so a re-entered or
+    // concurrent Dispose cannot schedule the disposal twice.
+    private int _storeShutdownCtsDisposalScheduled;
+
     private sealed record ChatStoreItem(string Platform, string Channel, IEvent Event);
 
     /// <summary>
@@ -74,6 +79,10 @@ public class KickLibChatService : IKickService, IDisposable
 
     private readonly CancellationTokenSource _followerCountShutdownCts = new();
     private readonly Task? _followerCountConsumerTask;
+
+    // Exactly-once guard for disposing _followerCountShutdownCts (#156), same
+    // contract as _storeShutdownCtsDisposalScheduled above.
+    private int _followerCountShutdownCtsDisposalScheduled;
 
     private readonly IKickClient _kickClient;
     private readonly IKickApi _kickApi;
@@ -967,6 +976,39 @@ public class KickLibChatService : IKickService, IDisposable
 
     #endregion
 
+    /// <summary>
+    /// Disposes a shutdown CTS exactly once (#156, mirroring the #115
+    /// YouTube fix): immediately when no consumer is running, otherwise on
+    /// consumer completion — without waiting for it, so a stuck store or
+    /// variable write cannot hang shutdown and the consumer's
+    /// <c>ReadAllAsync</c> never observes a disposed token source (which
+    /// could surface ObjectDisposedException in the loop). The Interlocked
+    /// guard (one per CTS) keeps re-entered/concurrent Dispose calls from
+    /// scheduling the disposal twice; <see cref="CancellationTokenSource.Dispose"/>
+    /// is idempotent as a backstop.
+    /// </summary>
+    private void DisposeShutdownCtsWhenConsumerEnds(
+        CancellationTokenSource shutdownCts, Task? consumerTask, ref int disposalScheduled)
+    {
+        if (Interlocked.Exchange(ref disposalScheduled, 1) != 0)
+        {
+            return;
+        }
+
+        if (consumerTask is null || consumerTask.IsCompleted)
+        {
+            shutdownCts.Dispose();
+        }
+        else
+        {
+            _ = consumerTask.ContinueWith(
+                _ => shutdownCts.Dispose(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -1027,6 +1069,42 @@ public class KickLibChatService : IKickService, IDisposable
         catch (Exception ex)
         {
             _logger.LogError(ex, "❌ Error disposing KickLibChatService");
+        }
+        finally
+        {
+            // Guarantee the shutdown CTSs are cancelled and disposed on
+            // every exit (#156): a fault in the unsubscribe/disconnect
+            // steps above jumps straight to the catch and would otherwise
+            // skip the consumer cancels entirely (leaking both CTSs and
+            // leaving the consumers running). On the success path the
+            // cancels above already ran and these are harmless no-ops
+            // until disposal is scheduled below. Cancelling an
+            // already-disposed CTS (consumer ended after an earlier
+            // faulted Dispose) throws ObjectDisposedException — caught
+            // here so it never surfaces to callers; disposal scheduling
+            // itself is exactly-once via the helper's Interlocked guards.
+            try
+            {
+                _storeShutdownCts.Cancel();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Error cancelling Kick chat-store shutdown CTS during dispose");
+            }
+
+            try
+            {
+                _followerCountShutdownCts.Cancel();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Error cancelling Kick follower-count shutdown CTS during dispose");
+            }
+
+            DisposeShutdownCtsWhenConsumerEnds(
+                _storeShutdownCts, _storeConsumerTask, ref _storeShutdownCtsDisposalScheduled);
+            DisposeShutdownCtsWhenConsumerEnds(
+                _followerCountShutdownCts, _followerCountConsumerTask, ref _followerCountShutdownCtsDisposalScheduled);
         }
     }
 }

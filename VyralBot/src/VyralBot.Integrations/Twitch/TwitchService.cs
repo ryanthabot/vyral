@@ -43,6 +43,11 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     private readonly CancellationTokenSource _storeShutdownCts = new();
     private readonly Task? _storeConsumerTask;
 
+    // Exactly-once guard for disposing _storeShutdownCts (#156): 0 = not yet
+    // scheduled, 1 = scheduled/performed. Interlocked so a re-entered or
+    // concurrent Dispose cannot schedule the disposal twice.
+    private int _storeShutdownCtsDisposalScheduled;
+
     private sealed record ChatStoreItem(string Platform, string Channel, IEvent Event);
 
     private readonly IDataService? _dataService;
@@ -1786,12 +1791,57 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
         }
     }
 
+    /// <summary>
+    /// Disposes <see cref="_storeShutdownCts"/> exactly once (#156, mirroring
+    /// the #115 YouTube fix): immediately when no consumer is running,
+    /// otherwise on consumer completion — without waiting for it, so a stuck
+    /// store write cannot hang shutdown and the consumer's
+    /// <c>ReadAllAsync</c> never observes a disposed token source (which
+    /// could surface ObjectDisposedException in the loop). The Interlocked
+    /// guard keeps re-entered/concurrent Dispose calls from scheduling the
+    /// disposal twice; <see cref="CancellationTokenSource.Dispose"/> is
+    /// idempotent as a backstop.
+    /// </summary>
+    private void DisposeStoreShutdownCtsWhenConsumerEnds()
+    {
+        if (Interlocked.Exchange(ref _storeShutdownCtsDisposalScheduled, 1) != 0)
+        {
+            return;
+        }
+
+        if (_storeConsumerTask is null || _storeConsumerTask.IsCompleted)
+        {
+            _storeShutdownCts.Dispose();
+        }
+        else
+        {
+            _ = _storeConsumerTask.ContinueWith(
+                _ => _storeShutdownCts.Dispose(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
 
         _intentionalDisconnect = true;
-        _reconnectCts?.Cancel();
+
+        try
+        {
+            _reconnectCts?.Cancel();
+        }
+        catch (Exception ex)
+        {
+            // A previous partial Dispose may already have disposed the
+            // reconnect CTS: cancelling it again throws
+            // ObjectDisposedException, which must neither surface to
+            // callers nor skip the shutdown handling below (#156).
+            _logger.LogWarning(ex, "Error cancelling Twitch reconnect");
+        }
+
         _reconnectCts?.Dispose();
 
         // Stop the chat-store consumer (#54): complete the queue and cancel
@@ -1807,6 +1857,12 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
         {
             _logger.LogWarning(ex, "Error stopping Twitch chat-store consumer");
         }
+
+        // Dispose the shutdown CTS (#156): cancel-only leaked it. Outside
+        // the try/catch above so a failed TryComplete/Cancel cannot skip
+        // it, and scheduled before the EventSub/client disposal below so
+        // a fault there cannot skip it either.
+        DisposeStoreShutdownCtsWhenConsumerEnds();
 
         // Dispose EventSub
         if (_eventSubService != null)

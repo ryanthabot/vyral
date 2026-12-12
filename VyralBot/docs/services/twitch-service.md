@@ -54,7 +54,7 @@ Twitch chat integration using a custom WebSocket IRC client (`LightweightTwitchI
   - `OnConnected` → logging
   - `OnAuthenticationFailed` → `RefreshAndReconnectAsync()` using TwitchOAuthService
   - `OnDisconnected` → `ReconnectAsync()` with exponential backoff (max 5 retries, up to 30s)
-  - `OnMessageReceived` → publishes `TwitchChatMessageEvent` to EventBus, stores in IChatMessageStore (respects `TwitchChatEnabled` flag) via the private `SafeStoreAsync` helper — since #54 the helper is a non-blocking TryWrite enqueue onto a bounded (1024) DropOldest channel drained serially, in arrival order, by one background consumer task; faults are caught and logged by the consumer, never discarded (#44)
+  - `OnMessageReceived` → publishes `TwitchChatMessageEvent` to EventBus, stores in IChatMessageStore (respects `TwitchChatEnabled` flag) via the private `SafeStoreAsync` helper — since #54 the helper is a non-blocking TryWrite enqueue onto a bounded (1024) DropOldest channel drained serially, in arrival order, by one background consumer task; faults are caught and logged by the consumer, never discarded (#44). `Dispose()` completes the queue, cancels the consumer without waiting for it, and disposes the shutdown CTS (`_storeShutdownCts`) — immediately with no consumer, otherwise on consumer completion without waiting — exactly once on every dispose path (#156, mirroring the #115 YouTube fix)
 
 ## All Files
 | File | Description |
