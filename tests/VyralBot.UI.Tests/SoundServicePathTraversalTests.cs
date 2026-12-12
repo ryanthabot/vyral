@@ -13,6 +13,8 @@ using VyralBot.Core.Services.Profiles;
 using VyralBot.Workflows.Models;
 using VyralBot.Workflows.Nodes;
 using Xunit;
+using Xunit.Abstractions;
+using Xunit.Sdk;
 using ExecutionContext = VyralBot.Workflows.Runtime.ExecutionContext;
 
 namespace VyralBot.UI.Tests;
@@ -664,31 +666,143 @@ public class SoundServicePathTraversalTests : IDisposable
     // above (created by mklink /J, common from relocated profile folders
     // and sync tools). SoundService's component-wise resolution reads
     // DirectoryInfo.LinkTarget, which surfaces junctions too — these pins
-    // prove that against a real junction. Graceful skip only where the
-    // OS denies link creation (same convention as the symlink helpers).
-    private static bool TryCreateJunction(string linkPath, string targetPath)
+    // prove that against a real junction.
+    //
+    // Issue #199: creation failure must FAIL the test — the previous
+    // bool-returning helper let callers `return` early, passing
+    // vacuously when mklink failed for a non-OS reason. The only
+    // non-failure path is a documented OS-denied environment skipping
+    // explicitly with a reason; xUnit 2.9 has no Assert.Skip/dynamic
+    // skip (verified: Assert.Skip does not exist in 2.9.2, and a thrown
+    // SkipException reports Failed in the 2.8.2 runner), so the skip is
+    // discovery-time via JunctionFact below. On timeout the cmd.exe
+    // helper is killed (whole tree) so no orphan remains.
+    private static (bool Created, bool OsDenied, string Detail) TryCreateJunctionCore(string linkPath, string targetPath)
     {
+        var psi = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linkPath}\" \"{targetPath}\"")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+
+        Process process;
         try
         {
-            var psi = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linkPath}\" \"{targetPath}\"")
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-            };
-            using var process = Process.Start(psi)!;
+            process = Process.Start(psi)
+                ?? throw new InvalidOperationException("cmd.exe failed to start for mklink /J");
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            return (false, true, $"{ex.GetType().Name}: {ex.Message}");
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode is 5 or 1314)
+        {
+            // ERROR_ACCESS_DENIED / ERROR_PRIVILEGE_NOT_HELD.
+            return (false, true, $"Win32Exception({ex.NativeErrorCode}): {ex.Message}");
+        }
+
+        using (process)
+        {
             if (!process.WaitForExit(10000))
             {
-                return false;
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    // Exited between the timeout and the kill — nothing to reap.
+                }
+
+                process.WaitForExit(5000);
+                return (false, false,
+                    $"mklink /J timed out after 10s; killed cmd.exe (pid {process.Id})");
             }
 
-            return process.ExitCode == 0 && Directory.Exists(linkPath);
+            var stdout = process.StandardOutput.ReadToEnd().Trim();
+            var stderr = process.StandardError.ReadToEnd().Trim();
+            if (process.ExitCode == 0 && Directory.Exists(linkPath))
+            {
+                return (true, false, $"exit=0 stdout='{stdout}' stderr='{stderr}'");
+            }
+
+            var output = $"{stdout} {stderr}";
+            var osDenied =
+                output.Contains("access is denied", StringComparison.OrdinalIgnoreCase) ||
+                output.Contains("sufficient privilege", StringComparison.OrdinalIgnoreCase) ||
+                output.Contains("privilege", StringComparison.OrdinalIgnoreCase);
+            return (false, osDenied,
+                $"exit={process.ExitCode} stdout='{stdout}' stderr='{stderr}'");
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+    }
+
+    private static void CreateJunction(string linkPath, string targetPath)
+    {
+        var (created, osDenied, detail) = TryCreateJunctionCore(linkPath, targetPath);
+        if (created)
         {
-            return false;
+            return;
         }
+
+        Assert.Fail(
+            $"mklink /J junction creation failed (link='{linkPath}', target='{targetPath}'): {detail}" +
+            (osDenied
+                ? " — OS-denied; in such an environment the discovery-time JunctionFact skip should have skipped this test"
+                : ""));
+    }
+
+    /// <summary>
+    /// Discovery-time probe result: a skip reason when the OS denies
+    /// junction creation, otherwise <c>null</c> (run the test; any runtime
+    /// creation failure fails via <see cref="CreateJunction"/>). Cached
+    /// per discovery process; unexpected probe errors also yield
+    /// <c>null</c> so discovery can never break because of the probe.
+    /// </summary>
+    internal static readonly Lazy<string?> JunctionDeniedReason = new(ProbeJunctionDeniedReason);
+
+    private static string? ProbeJunctionDeniedReason()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "vyral-junction-probe-" + Guid.NewGuid().ToString("N"));
+        var target = Path.Combine(root, "target");
+        var link = Path.Combine(root, "link");
+        try
+        {
+            Directory.CreateDirectory(target);
+            var (created, osDenied, detail) = TryCreateJunctionCore(link, target);
+            if (created)
+            {
+                try { Directory.Delete(link, recursive: false); } catch { }
+                return null;
+            }
+
+            return osDenied
+                ? $"OS denied junction creation (mklink /J): {detail}"
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void CreateJunction_LinkPathAlreadyExists_Fails()
+    {
+        // Regression for #199: a deterministic, non-OS-denied mklink
+        // failure (link path already exists as a file) must fail the
+        // test via the helper — never return silently for the caller
+        // to pass on.
+        var target = Path.Combine(_soundsDir, "realdir");
+        Directory.CreateDirectory(target);
+        var existingFile = Path.Combine(_soundsDir, "seed.wav");
+
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => CreateJunction(existingFile, target));
     }
 
     private string CreateOutsideDirWithFile()
@@ -699,7 +813,7 @@ public class SoundServicePathTraversalTests : IDisposable
         return outsideDir;
     }
 
-    [Fact]
+    [JunctionFact]
     public async Task UploadSoundAsync_JunctionNamedAsSound_ThrowsAndOutsideUnchanged()
     {
         // A junction entry named like a sound, pointing at an outside
@@ -707,7 +821,7 @@ public class SoundServicePathTraversalTests : IDisposable
         var svc = CreateService();
         var outsideDir = CreateOutsideDirWithFile();
         var link = Path.Combine(_soundsDir, "escaping-junction.wav");
-        if (!TryCreateJunction(link, outsideDir)) return;
+        CreateJunction(link, outsideDir);
 
         var source = NewSourceFile();
         await Assert.ThrowsAsync<ArgumentException>(() => svc.UploadSoundAsync(source, "escaping-junction.wav"));
@@ -717,7 +831,7 @@ public class SoundServicePathTraversalTests : IDisposable
             Directory.GetFiles(outsideDir).Select(Path.GetFileName).OrderBy(n => n, StringComparer.Ordinal).ToArray());
     }
 
-    [Fact]
+    [JunctionFact]
     public async Task ViaJunctionToOutside_RejectedOnExistsPlayDeleteUpload()
     {
         // sounds/via-junction.wav -> sounds/jdir/outside.wav with jdir a
@@ -726,7 +840,7 @@ public class SoundServicePathTraversalTests : IDisposable
         var svc = CreateService();
         var outsideDir = CreateOutsideDirWithFile();
         var junction = Path.Combine(_soundsDir, "jdir");
-        if (!TryCreateJunction(junction, outsideDir)) return;
+        CreateJunction(junction, outsideDir);
         if (CreateSoundSymlink(
                 "via-junction.wav",
                 Path.Combine(_soundsDir, "jdir", "outside.wav")) is null) return;
@@ -747,7 +861,7 @@ public class SoundServicePathTraversalTests : IDisposable
         Assert.Equal("outside", File.ReadAllText(outside));
     }
 
-    [Fact]
+    [JunctionFact]
     public async Task ViaJunctionToInside_KeepsWorking()
     {
         // Control: a file link whose target passes through a junction
@@ -756,7 +870,7 @@ public class SoundServicePathTraversalTests : IDisposable
         var realDir = Path.Combine(_soundsDir, "realdir");
         Directory.CreateDirectory(realDir);
         File.WriteAllText(Path.Combine(realDir, "inside.wav"), "inside");
-        if (!TryCreateJunction(Path.Combine(_soundsDir, "jinside"), realDir)) return;
+        CreateJunction(Path.Combine(_soundsDir, "jinside"), realDir);
         if (CreateSoundSymlink(
                 "via-inside-junction.wav",
                 Path.Combine(_soundsDir, "jinside", "inside.wav")) is null) return;
@@ -1026,5 +1140,69 @@ public class SoundServicePathTraversalTests : IDisposable
         public Task UpdateProfileAsync(Profile profile) => throw new NotImplementedException();
         public Task<string> ExportProfileAsync(string profileName, string destinationPath) => throw new NotImplementedException();
         public Task<Profile> ImportProfileAsync(string zipPath) => throw new NotImplementedException();
+    }
+}
+
+/// <summary>
+/// Issue #199: a <c>mklink /J</c> junction test. In an OS-denied
+/// environment (junction creation refused) the test is skipped at
+/// discovery with this probe's reason; everywhere else it runs and any
+/// runtime creation failure fails via
+/// <c>SoundServicePathTraversalTests.CreateJunction</c>. xUnit 2.9 has
+/// no dynamic skip (no <c>Assert.Skip</c>; a thrown SkipException
+/// reports Failed), so discovery-time is the only explicit-skip path.
+/// </summary>
+[AttributeUsage(AttributeTargets.Method, AllowMultiple = false)]
+[XunitTestCaseDiscoverer("VyralBot.UI.Tests.JunctionFactDiscoverer", "VyralBot.UI.Tests")]
+public sealed class JunctionFactAttribute : FactAttribute
+{
+}
+
+public sealed class JunctionFactDiscoverer : FactDiscoverer
+{
+    public JunctionFactDiscoverer(IMessageSink diagnosticMessageSink)
+        : base(diagnosticMessageSink)
+    {
+    }
+
+    protected override IXunitTestCase CreateTestCase(
+        ITestFrameworkDiscoveryOptions discoveryOptions,
+        ITestMethod testMethod,
+        IAttributeInfo factAttribute)
+    {
+        var skipReason = SoundServicePathTraversalTests.JunctionDeniedReason.Value
+            ?? factAttribute.GetNamedArgument<string>("Skip");
+        return skipReason is null
+            ? base.CreateTestCase(discoveryOptions, testMethod, factAttribute)
+            : new JunctionTestCase(
+                DiagnosticMessageSink,
+                discoveryOptions.MethodDisplayOrDefault(),
+                testMethod,
+                skipReason);
+    }
+}
+
+/// <summary>
+/// Test case carrying a discovery-time skip reason. In xUnit v2,
+/// <c>TestMethodTestCase.SkipReason</c> has a protected setter, so a
+/// subclass is the supported route (the interface property is get-only
+/// and <c>XunitTestCase</c> has no skip-reason constructor parameter).
+/// The reason is stored in the base property, so it survives the
+/// serialization round-trip between discovery and execution.
+/// </summary>
+public sealed class JunctionTestCase : XunitTestCase
+{
+    public JunctionTestCase()
+    {
+    }
+
+    public JunctionTestCase(
+        IMessageSink diagnosticMessageSink,
+        TestMethodDisplay defaultMethodDisplay,
+        ITestMethod testMethod,
+        string skipReason)
+        : base(diagnosticMessageSink, defaultMethodDisplay, testMethod)
+    {
+        SkipReason = skipReason;
     }
 }
