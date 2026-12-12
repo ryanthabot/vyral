@@ -51,6 +51,30 @@ public class KickLibChatService : IKickService, IDisposable
 
     private sealed record ChatStoreItem(string Platform, string Channel, IEvent Event);
 
+    /// <summary>
+    /// Bounded follower-count queue (#64): <c>OnFollowersUpdated</c> only
+    /// enqueues here (non-blocking TryWrite); one background consumer drains
+    /// it serially. The count is a gauge — only the newest value matters —
+    /// so capacity is 1 with DropOldest: the single pending slot always
+    /// holds the latest count and intermediate values arriving mid-write
+    /// are coalesced away instead of queueing unbounded thread-pool work.
+    /// The globally last count can never be dropped (nothing arrives after
+    /// it), and the single consumer awaits each write before starting the
+    /// next, so applied writes never regress.
+    /// </summary>
+    private const int FollowerCountQueueCapacity = 1;
+
+    private readonly System.Threading.Channels.Channel<int> _followerCountQueue =
+        System.Threading.Channels.Channel.CreateBounded<int>(new BoundedChannelOptions(FollowerCountQueueCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleWriter = false,
+            SingleReader = true
+        });
+
+    private readonly CancellationTokenSource _followerCountShutdownCts = new();
+    private readonly Task? _followerCountConsumerTask;
+
     private readonly IKickClient _kickClient;
     private readonly IKickApi _kickApi;
 
@@ -82,6 +106,11 @@ public class KickLibChatService : IKickService, IDisposable
         {
             _storeConsumerTask = Task.Run(StoreWritesLoopAsync);
         }
+
+        // Single follower-count consumer (#64): it is the ONLY task that
+        // ever writes kick-followercount, so SQLite UPDATEs run serially
+        // and the latest count always wins.
+        _followerCountConsumerTask = Task.Run(FollowerCountWritesLoopAsync);
 
         // Create KickLib client (no authentication needed for reading chat)
         _kickClient = new KickClient(_logger);
@@ -578,6 +607,61 @@ public class KickLibChatService : IKickService, IDisposable
         }
     }
 
+    /// <summary>
+    /// Enqueues a follower count for persistence without blocking the Pusher
+    /// callback thread (#64). Non-blocking TryWrite to the capacity-1
+    /// DropOldest queue: it never spawns a task per event and never blocks;
+    /// a count still pending when a newer one arrives is coalesced away
+    /// (the count is a gauge — only the newest matters). The single
+    /// background consumer (<see cref="FollowerCountWritesLoopAsync"/>)
+    /// performs the real SQLite UPDATE serially.
+    /// </summary>
+    private void EnqueueFollowerCountWrite(int followersCount)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        // TryWrite returns false only once the queue is completed (Dispose);
+        // with DropOldest it otherwise always succeeds without blocking.
+        _followerCountQueue.Writer.TryWrite(followersCount);
+    }
+
+    /// <summary>
+    /// Single-consumer follower-count loop (#64): drains
+    /// <see cref="_followerCountQueue"/> serially, awaiting each UPDATE
+    /// before taking the next count, so at most one write is ever in flight
+    /// and an older count can never land after a newer one. A faulting
+    /// write is caught and logged (same message as the old per-event
+    /// Task.Run) and the loop continues with the next count.
+    /// </summary>
+    private async Task FollowerCountWritesLoopAsync()
+    {
+        try
+        {
+            await foreach (var followersCount in _followerCountQueue.Reader.ReadAllAsync(_followerCountShutdownCts.Token).ConfigureAwait(false))
+            {
+                try
+                {
+                    await _dataService.UpdateVariableValueAsync("kick-followercount", followersCount.ToString()).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to update kick-followercount variable");
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown (Dispose cancels the token) - fall through.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ Kick follower-count consumer loop terminated unexpectedly");
+        }
+    }
+
     #endregion
 
     #region Event Handlers - Convert KickLib events to VyralBot events
@@ -808,18 +892,9 @@ public class KickLibChatService : IKickService, IDisposable
 
     private void OnFollowersUpdated(object? sender, FollowersUpdatedEventArgs e)
     {
-        // Update variable in database
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await _dataService.UpdateVariableValueAsync("kick-followercount", e.Data.FollowersCount.ToString());
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to update kick-followercount variable");
-            }
-        });
+        // Update variable in database via the serial latest-wins consumer
+        // (#64): enqueue only — never a Task.Run per event racing the row.
+        EnqueueFollowerCountWrite(e.Data.FollowersCount);
 
         // Publish dedicated Follow event from Pusher ONLY when webhooks aren't covering
         // follows — Pusher reports only the follower count, not the username, so this
@@ -931,6 +1006,19 @@ public class KickLibChatService : IKickService, IDisposable
             catch (Exception storeEx)
             {
                 _logger.LogWarning(storeEx, "Error stopping Kick chat-store consumer");
+            }
+
+            // Stop the follower-count consumer (#64) the same way: complete
+            // the queue and cancel the loop WITHOUT waiting for it (no
+            // shutdown hang); any still-pending count is dropped.
+            try
+            {
+                _followerCountQueue.Writer.TryComplete();
+                _followerCountShutdownCts.Cancel();
+            }
+            catch (Exception followerCountEx)
+            {
+                _logger.LogWarning(followerCountEx, "Error stopping Kick follower-count consumer");
             }
 
             _disposed = true;
