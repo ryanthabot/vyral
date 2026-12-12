@@ -26,7 +26,7 @@ Manages platform connection UI for Twitch and Kick. Handles OAuth setup flows an
 - `bool ShowTwitchConnection`, `bool ShowKickConnection`
 - `string StatusMessage`, `bool IsConnecting`, `bool NeedsSetup`, `bool IsConfigured`
 - `bool ShowPlatformSelection`, `bool ShowTwitchSetup`, `bool ShowKickSetup`
-- Status semantics (issue #97): `Is*Connected`/`*Status` come from live service state first (`ResolveLiveStatus`); credentials without a live service show "Configured — not connected" and open the connection card (Reconnect) instead of the setup wizard. TikTok is always not-connected/"Coming Soon" — no pipeline exists.
+- Status semantics (issue #97): `Is*Connected`/`*Status` come from live service state first (`ResolveLiveStatus`); credentials without a live service show "Configured — not connected" and open the connection card (Reconnect) instead of the setup wizard. TikTok is always not-connected/"Coming Soon" — no pipeline exists. Facebook/Rumble have no select commands at all — their cards are disabled Coming Soon (issue #131); `IsFacebookConnected`/`IsRumbleConnected` stay false.
 
 ## Exposed Sub-ViewModels
 - `TwitchWebSetupViewModel WebSetupViewModel` — Twitch OAuth browser flow

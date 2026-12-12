@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using VyralBot.Core.Services.EventBus;
 using VyralBot.Core.Services.EventBus.Events;
 using VyralBot.Data;
+using VyralBot.Data.Entities;
 using VyralBot.UI.Services;
 
 namespace VyralBot.UI.ViewModels;
@@ -34,6 +35,23 @@ public partial class ChatHubViewModel : ViewModelBase
     [ObservableProperty]
     private bool _isDiscordConnected;
 
+    // Live-resolved status text per platform (see ResolveLiveStatus): the DB
+    // row alone is never echoed as Connected (issue #131, same rule as #123).
+    [ObservableProperty]
+    private string _twitchStatus = "Not connected";
+
+    [ObservableProperty]
+    private string _kickStatus = "Not connected";
+
+    [ObservableProperty]
+    private string _youTubeStatus = "Not connected";
+
+    [ObservableProperty]
+    private string _tiktokStatus = "Coming Soon";
+
+    [ObservableProperty]
+    private string _discordStatus = "Not connected";
+
     [ObservableProperty]
     private TwitchChatSettingsViewModel? _twitchSettings;
 
@@ -51,6 +69,10 @@ public partial class ChatHubViewModel : ViewModelBase
 
     [ObservableProperty]
     private bool _isCurrentPlatformConnected;
+
+    /// <summary>Honest live status text for the selected tab ("Connected" / "Configured — not connected" / "Error — not connected" / "Not connected"; TikTok: "Coming Soon").</summary>
+    [ObservableProperty]
+    private string _currentPlatformStatus = "Not connected";
 
     [ObservableProperty]
     private ViewModelBase? _currentPlatformSettings;
@@ -108,24 +130,50 @@ public partial class ChatHubViewModel : ViewModelBase
         try
         {
             var twitch = await _dataService.GetPlatformByNameAsync("Twitch");
-            IsTwitchConnected = twitch?.Status == "Connected";
+            (IsTwitchConnected, TwitchStatus) = ResolveLiveStatus("Twitch", twitch);
 
             var kick = await _dataService.GetPlatformByNameAsync("Kick");
-            IsKickConnected = kick?.Status == "Connected";
+            (IsKickConnected, KickStatus) = ResolveLiveStatus("Kick", kick);
 
             var youtube = await _dataService.GetPlatformByNameAsync("YouTube");
-            IsYouTubeConnected = youtube?.Status == "Connected";
+            (IsYouTubeConnected, YouTubeStatus) = ResolveLiveStatus("YouTube", youtube);
 
-            var tiktok = await _dataService.GetPlatformByNameAsync("TikTok");
-            IsTikTokConnected = tiktok?.Status == "Connected";
+            // No TikTok pipeline exists: a legacy "Connected" row is not a
+            // live connection and must not render as one (same rule as the
+            // Platforms page).
+            IsTikTokConnected = false;
+            TiktokStatus = "Coming Soon";
 
             var discord = await _dataService.GetPlatformByNameAsync("Discord");
-            IsDiscordConnected = discord?.Status == "Connected";
+            (IsDiscordConnected, DiscordStatus) = ResolveLiveStatus("Discord", discord);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error loading platform connections");
         }
+    }
+
+    /// <summary>
+    /// Resolves a tab's status from LIVE truth first
+    /// (<see cref="PlatformConnectionService.IsPlatformConnected"/>), falling
+    /// back to the persisted row only to distinguish "Configured — not
+    /// connected" (credentials stored, service down / token expired) and
+    /// "Error" from plain "Not connected". Mirrors
+    /// PlatformsViewModel.ResolveLiveStatus (#123/#131) — the DB row's Status
+    /// alone is never echoed as Connected.
+    /// </summary>
+    private (bool IsConnected, string Status) ResolveLiveStatus(string platformName, Platform? platform)
+    {
+        if (_platformConnectionService.IsPlatformConnected(platformName))
+            return (true, "Connected");
+
+        if (string.Equals(platform?.Status, "Error", StringComparison.OrdinalIgnoreCase))
+            return (false, "Error — not connected");
+
+        var isConfigured = platform != null && !string.IsNullOrEmpty(platform.AccessToken);
+        return isConfigured
+            ? (false, "Configured — not connected")
+            : (false, "Not connected");
     }
 
     private void UpdateCurrentPlatform()
@@ -135,22 +183,27 @@ public partial class ChatHubViewModel : ViewModelBase
             case "Twitch":
                 CurrentPlatformSettings = TwitchSettings;
                 IsCurrentPlatformConnected = IsTwitchConnected;
+                CurrentPlatformStatus = TwitchStatus;
                 break;
             case "Kick":
                 CurrentPlatformSettings = KickSettings;
                 IsCurrentPlatformConnected = IsKickConnected;
+                CurrentPlatformStatus = KickStatus;
                 break;
             case "YouTube":
                 CurrentPlatformSettings = YoutubeSettings;
                 IsCurrentPlatformConnected = IsYouTubeConnected;
+                CurrentPlatformStatus = YouTubeStatus;
                 break;
             case "TikTok":
                 CurrentPlatformSettings = TiktokSettings;
                 IsCurrentPlatformConnected = IsTikTokConnected;
+                CurrentPlatformStatus = TiktokStatus;
                 break;
             case "Discord":
                 CurrentPlatformSettings = DiscordSettings;
                 IsCurrentPlatformConnected = IsDiscordConnected;
+                CurrentPlatformStatus = DiscordStatus;
                 break;
         }
     }

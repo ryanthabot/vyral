@@ -1900,40 +1900,11 @@ public partial class PlatformsViewModel : ViewModelBase
 
     // ====== COMING SOON STUBS (FACEBOOK GAMING & RUMBLE) ======
     // Informational only: no setup wizard, no connection logic, no Platform-row
-    // loading. Clicking a card just tells the user support is on the way. The
-    // Settings page reuses these commands (SelectFacebookCommand/SelectRumbleCommand).
-
-    [RelayCommand]
-    private async Task SelectFacebookAsync()
-    {
-        await Task.CompletedTask;
-        try
-        {
-            _logger.LogInformation("SelectFacebook called");
-            StatusMessage = "Facebook Gaming support is coming soon — account linking is already compatible.";
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error in SelectFacebook");
-            StatusMessage = $"Error: {ex.Message}";
-        }
-    }
-
-    [RelayCommand]
-    private async Task SelectRumbleAsync()
-    {
-        await Task.CompletedTask;
-        try
-        {
-            _logger.LogInformation("SelectRumble called");
-            StatusMessage = "Rumble support is coming soon — account linking is already compatible.";
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error in SelectRumble");
-            StatusMessage = $"Error: {ex.Message}";
-        }
-    }
+    // loading, and no click commands. The Platforms and Settings cards are
+    // disabled "Coming Soon" cards (issue #131) — a click handler that only
+    // sets a StatusMessage duplicating the card's visible Coming Soon text
+    // was removed. IsFacebookConnected/IsRumbleConnected stay false for the
+    // cards' status rows.
 
     // ====== DISCORD PLATFORM METHODS ======
 
