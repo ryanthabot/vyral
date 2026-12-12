@@ -20,7 +20,10 @@ info updates, and structured Super Chat / membership events.
 - **Constructor params:** `ILogger<YouTubeChatService>`, `IDataService`, `IEventBus`, `IChatMessageStore?` (optional)
 - Polls `liveChat/messages` on YouTube's recommended interval; discovers the active
   broadcast via `liveBroadcasts` (re-checking every 30s while off-air). Token is
-  refreshed on 401 and proactively when close to expiry.
+  refreshed on 401 and proactively when close to expiry. Broadcast discovery
+  retries exactly once after a refresh on 401/403, then fails cleanly (#95) —
+  no unbounded refresh-retry recursion; discovery honours cancellation from
+  the poll loop.
 - Chat-message persistence is enqueue-only (#63, mirroring #61 for Twitch/Kick):
   `ProcessChatMessageAsync` `TryWrite`s to a bounded DropOldest channel (capacity
   1024) drained by one consumer task (started only when a store is supplied,
