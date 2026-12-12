@@ -769,21 +769,31 @@ public class ModCommandEngine : IModCommandEngine
 
     /// <summary>
     /// Reply-path failure for a mod-channel resolution fault (issue #117):
-    /// logs the fault and, for an actual <c>!mod</c> or stream-effect attempt
-    /// (issue #144), replies with the generic error text in the origin channel
-    /// through the resolved bot — the same surface as a failure inside
+    /// logs the fault and, for an actual <c>!mod</c> attempt (issue #144),
+    /// replies with the generic error text in the origin channel through the
+    /// resolved bot — the same surface as a failure inside
     /// <see cref="HandleCoreAsync"/>. Ordinary chatter never gets a reply (an
     /// SQLite outage must not spam every channel), and nothing here may throw:
     /// a missing/throwing bot resolver degrades to a log line, and
     /// <see cref="ReplyAsync"/> already swallows send failures.
+    ///
+    /// Plain stream-effect verbs (<c>!flashlights</c> …) deliberately get NO
+    /// reply from this path (issue #168): they are owned by the separate
+    /// router subscriber (ChatViewModel → StreamEffectCommandRouter), whose
+    /// independent channel gate may succeed during a partial outage while
+    /// this path faults. Replying here as well produced both the router's
+    /// “triggered” success reply and this generic fault reply for one
+    /// message. The fault path still executes nothing for plain verbs
+    /// (fail-closed, issue #144); only the reply belongs to the router.
     /// </summary>
     private async Task ReplyModChannelResolutionFaultAsync(ModChannelMessage message, Exception? fault)
     {
-        // Only actual command attempts surface (and log) the fault: ordinary
+        // Only actual !mod attempts surface (and log) the fault: ordinary
         // chatter would have been dropped by the parse/channel gates anyway,
         // and logging every message during a storage outage would spam.
-        if ((!TryParseCommand(message.Message.Trim(), out _, out _) &&
-                !StreamEffectPayloads.TryMatchVerb(message.Message, out _)) ||
+        // Plain stream-effect verbs are excluded (issue #168, see above):
+        // TryParseCommand matches !mod (bare or followed by whitespace) only.
+        if (!TryParseCommand(message.Message.Trim(), out _, out _) ||
             string.IsNullOrWhiteSpace(message.ChannelId))
         {
             return;
