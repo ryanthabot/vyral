@@ -84,14 +84,39 @@ public class ProfileService : IProfileService
         var profilePath = GetProfilePath(profileName);
         var profileJsonPath = Path.Combine(profilePath, "profile.json");
 
+        Profile? loadedProfile = null;
         if (File.Exists(profileJsonPath))
         {
             var json = await File.ReadAllTextAsync(profileJsonPath);
-            _currentProfile = JsonSerializer.Deserialize<Profile>(json) ?? throw new InvalidOperationException("Failed to deserialize profile");
+            loadedProfile = JsonSerializer.Deserialize<Profile>(json) ?? throw new InvalidOperationException("Failed to deserialize profile");
+
+            // Issue #167: never adopt the contained name unchecked. The
+            // directory (selected by current_profile.txt) is the identity the
+            // rest of the app resolves paths from; a valid-but-mismatched
+            // Name ("bob" inside alice/) would become _currentProfile and
+            // later saves keyed by that Name would write into the sibling
+            // "bob" directory, while an invalid traversal Name would be
+            // cached before SaveProfileAsync's backstop throws. Same rule
+            // GetProfilesAsync enforces: valid name, equal to the directory
+            // name. Anything else is refused and falls back to a regenerated
+            // profile named for the directory (the missing-file branch below).
+            if (!IsValidProfileName(loadedProfile.Name)
+                || !string.Equals(loadedProfile.Name, profileName, StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogWarning(
+                    "Refusing on-disk current profile in {Path}: contained name '{ProfileName}' is invalid or does not match the current profile directory '{ExpectedName}'; falling back to a profile named for the directory",
+                    profilePath, loadedProfile.Name, profileName);
+                loadedProfile = null;
+            }
+        }
+
+        if (loadedProfile != null)
+        {
+            _currentProfile = loadedProfile;
         }
         else
         {
-            // Create new profile
+            // Create new profile (profile.json missing, or refused above)
             _currentProfile = new Profile
             {
                 Name = profileName,
@@ -441,17 +466,41 @@ public class ProfileService : IProfileService
         // entries (empty Name) may repeat, but never collide with a file.
         var fileDestinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var dirDestinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Issue #167: proper-ancestor keys of every earlier destination, so
+        // a later FILE entry can be refused when an earlier entry nests
+        // under it (the reverse order is caught via fileDestinations).
+        var entryAncestorKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in archive.Entries)
         {
             if (EscapesDestination(entry.FullName))
                 throw new InvalidOperationException(
                     $"Invalid profile ZIP - entry '{entry.FullName}' resolves outside the profile directory");
             var segments = NormalizeEntrySegments(entry.FullName);
+
+            // Issue #167: ADS colons ("note.txt:hidden") are refused up
+            // front. The colon check in EscapesDestination only covers the
+            // drive-letter shape at FullName[1]; anywhere else on Windows
+            // ExtractToDirectory would silently create an alternate data
+            // stream instead of a file. No legitimate export contains ':'.
+            if (segments.Any(s => s.Contains(':')))
+                throw new InvalidOperationException(
+                    $"Invalid profile ZIP - entry '{entry.FullName}' contains ':' in a path segment (alternate data streams are not allowed)");
+
+            // Issue #167: all-dot/all-space segments ("...", " . ", " ")
+            // survive NormalizeEntrySegments as literal segments but Win32
+            // trims them to nothing/dots at extraction, failing only
+            // mid-ExtractToDirectory after a partial profile is on disk.
+            // (Single "." segments already drop out and ".." pops above.)
+            if (segments.Any(s => s.TrimEnd(' ', '.').Length == 0))
+                throw new InvalidOperationException(
+                    $"Invalid profile ZIP - entry '{entry.FullName}' contains a path segment that is all dots/spaces");
+
             normalizedEntries.Add((entry, segments));
 
             if (segments.Count == 0)
                 continue;
-            var destinationKey = string.Join("/", segments.Select(s => s.TrimEnd(' ', '.')));
+            var trimmedSegments = segments.Select(s => s.TrimEnd(' ', '.')).ToList();
+            var destinationKey = string.Join("/", trimmedSegments);
             if (entry.Name.Length == 0)
             {
                 if (fileDestinations.Contains(destinationKey))
@@ -466,6 +515,25 @@ public class ProfileService : IProfileService
                         $"Invalid profile ZIP - duplicate entry '{entry.FullName}' resolves to the same destination as an earlier entry");
                 fileDestinations.Add(destinationKey);
             }
+
+            // Issue #167: file-vs-directory prefix conflicts ("a" plus
+            // "a/b.txt") never collide as equal destinations, so they
+            // previously died partway through ExtractToDirectory leaving a
+            // partial profile. Refuse both orders up front: an earlier
+            // file as a proper ancestor of this entry, or this file entry
+            // as a proper ancestor of an earlier entry. A directory entry
+            // ancestor of a later file ("data/" + "data/note.txt") and
+            // repeated directory entries remain legitimate.
+            var ancestorKeys = new List<string>();
+            for (var i = 1; i < trimmedSegments.Count; i++)
+                ancestorKeys.Add(string.Join("/", trimmedSegments.Take(i)));
+            if (ancestorKeys.Any(k => fileDestinations.Contains(k)))
+                throw new InvalidOperationException(
+                    $"Invalid profile ZIP - entry '{entry.FullName}' conflicts with an earlier file entry (a file cannot also be a directory)");
+            if (entry.Name.Length > 0 && entryAncestorKeys.Contains(destinationKey))
+                throw new InvalidOperationException(
+                    $"Invalid profile ZIP - entry '{entry.FullName}' conflicts with an earlier entry nested under it (a file cannot also be a directory)");
+            entryAncestorKeys.UnionWith(ancestorKeys);
         }
 
         var rootEntries = normalizedEntries
