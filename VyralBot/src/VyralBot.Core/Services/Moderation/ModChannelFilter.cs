@@ -14,8 +14,9 @@ public enum ModChannelFilterDecisionKind
 
     /// <summary>
     /// Forward fault-flagged (<see cref="ModChannelMessage.ModChannelResolutionFaulted"/>):
-    /// the engine executes nothing and answers an actual command attempt with
-    /// the generic failure reply.
+    /// the engine executes nothing and answers an actual <c>!mod</c> attempt
+    /// with the generic failure reply (plain stream-effect verbs get no
+    /// engine reply — issue #168).
     /// </summary>
     ForwardFaulted
 }
@@ -41,13 +42,17 @@ public sealed record ModChannelFilterDecision(
 /// - Resolution fault: ordinary chatter is dropped at the filter (unchanged
 ///   externally — the engine dropped it anyway — but it no longer reaches the
 ///   engine during an outage); a <c>!mod</c>/streamfx attempt is forwarded
-///   fault-flagged so the engine replies with the generic failure and
-///   executes nothing.
+///   fault-flagged so the engine executes nothing. The engine's fault reply
+///   itself is <c>!mod</c>-only (issue #168): plain stream-effect verbs are
+///   owned by the router subscriber, so the engine stays silent for them
+///   here and a partial-outage success reply from the router can never be
+///   paired with an engine fault reply for the same message.
 /// - <see cref="IConnectedChannelService.AcceptsCommandsAsync"/> fault (or a
 ///   missing service) on a non-mod channel: a command attempt fails closed
-///   the same way (fault-flagged forward, generic reply, no execution);
-///   ordinary messages pass through normally (the engine drops them because
-///   the channel is not the mod channel).
+///   the same way (fault-flagged forward, no execution; generic reply for
+///   <c>!mod</c> attempts only — issue #168); ordinary messages pass through
+///   normally (the engine drops them because the channel is not the mod
+///   channel).
 /// </summary>
 public static class ModChannelFilter
 {

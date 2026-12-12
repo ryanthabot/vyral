@@ -142,9 +142,15 @@ in the ModActions log.
   App filter (`ModChannelFilter.DecideAsync`, issue #144) fails closed
   during an outage — ordinary chatter is dropped at the filter, and only
   `!mod`/streamfx attempts are forwarded fault-flagged down the engine
-  fault reply path, which logs it and answers the attempt with the generic
-  "Something went wrong" reply in the origin channel (ordinary chatter
-  gets no reply). The same wrap covers
+  fault reply path, which logs it and answers `!mod` attempts with the
+  generic "Something went wrong" reply in the origin channel (ordinary
+  chatter gets no reply). Plain stream-effect verbs get no engine fault
+  reply (issue #168): they are owned by the router subscriber
+  (`StreamEffectCommandRouter` via `ChatViewModel`), whose independent
+  gate can succeed during a partial outage — an engine fault reply there
+  would pair a ❌ failure with the router's ✨ "triggered" reply for the
+  same message. The engine still executes nothing for plain verbs on the
+  fault path. The same wrap covers
   `IConnectedChannelService.AcceptsCommandsAsync`: a throwing service
   fails closed for command attempts and passes ordinary messages through
   instead of faulting the subscriber. Because resolution is per origin

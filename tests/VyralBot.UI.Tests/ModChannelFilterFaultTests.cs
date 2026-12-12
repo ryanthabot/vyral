@@ -24,8 +24,11 @@ namespace VyralBot.UI.Tests;
 ///    escapes unhandled.
 /// 2. Wrap AcceptsCommandsAsync faults in the App subscriber filter so a
 ///    throwing connected-channel service cannot fault the filter path:
-///    fail closed for command attempts (fault-flagged forward, generic reply,
-///    no execution), pass-through for ordinary messages.
+///    fail closed for command attempts (fault-flagged forward, generic reply
+///    for !mod attempts, no execution), pass-through for ordinary messages.
+///    (Since issue #168 the engine fault reply is !mod-only — plain
+///    stream-effect verbs are router-owned and pin silence here;
+///    StreamEffectSingleReplyTests covers the composed subscribers.)
 ///
 /// Pre-fix this file fails: ModChannelFilter does not exist, the App filter
 /// calls AcceptsCommandsAsync unwrapped (a throw faults the subscriber), and
@@ -78,8 +81,16 @@ public class ModChannelFilterFaultTests
     }
 
     [Fact]
-    public async Task ProviderThrows_StreamFxAttempt_ForwardedFaulted_EngineRepliesGeneric_NoExecution()
+    public async Task ProviderThrows_StreamFxAttempt_ForwardedFaulted_EngineStaysSilent_NoExecution()
     {
+        // Issue #168: plain stream-effect verbs are owned by the router
+        // subscriber, not the engine. The filter still forwards the attempt
+        // fault-flagged (#144 fail-closed: no execution, no throw), but the
+        // engine must NOT add its generic fault reply — under a partial
+        // outage the router's independent gate can succeed and reply
+        // "triggered", and the two replies must be mutually exclusive.
+        // StreamEffectSingleReplyTests pins the composed both-subscribers
+        // behaviour; here only the engine half is exercised.
         var t = MakeEngine(_ => throw new InvalidOperationException("SQLite busy (test)"));
         t.Roles.Store[AdminSender] = "Admin";
         var handlerCalls = 0;
@@ -87,8 +98,7 @@ public class ModChannelFilterFaultTests
         await RunFilterAsync(t, "hello", "!flashlights #00FFAA 7", c => handlerCalls++);
 
         Assert.Equal(1, handlerCalls);
-        var reply = Assert.Single(t.Bot.SentMessages);
-        Assert.Contains("Something went wrong", reply.Content);
+        Assert.Empty(t.Bot.SentMessages);
         Assert.Empty(t.Data.ModActions);
     }
 
@@ -140,6 +150,9 @@ public class ModChannelFilterFaultTests
     [Fact]
     public async Task ThrowingConnectedChannels_StreamFxAttempt_FailClosed_NoThrow()
     {
+        // Issue #168 (see ProviderThrows_StreamFxAttempt above): forwarded
+        // fault-flagged and executed nothing, but no engine fault reply for
+        // a plain verb — the router subscriber owns that reply surface.
         var t = MakeEngine(_ => Task.FromResult<string?>(ModChannelId));
         var handlerCalls = 0;
 
@@ -147,8 +160,7 @@ public class ModChannelFilterFaultTests
             new ThrowingConnectedChannelService());
 
         Assert.Equal(1, handlerCalls);
-        var reply = Assert.Single(t.Bot.SentMessages);
-        Assert.Contains("Something went wrong", reply.Content);
+        Assert.Empty(t.Bot.SentMessages);
         Assert.Empty(t.Data.ModActions);
     }
 

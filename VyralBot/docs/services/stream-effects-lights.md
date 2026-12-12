@@ -207,7 +207,11 @@ itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
   mod channel only. During a resolution/`AcceptsCommandsAsync` outage the
   filter fails closed (issue #144): ordinary chatter is dropped at the
   filter and `!mod`/streamfx attempts are forwarded fault-flagged so the
-  engine answers with the generic failure reply and executes nothing.)
+  engine executes nothing and answers `!mod` attempts with the generic
+  failure reply. Plain verbs (`!flashlights` …) get no engine fault reply
+  (issue #168) — the router entry point above owns their reply surface, so
+  a partial-outage router success can never be paired with an engine
+  fault reply for the same message.)
 
 ## Not implemented (honest gaps)
 - **No per-viewer cost / per-viewer cooldown (by design)**: light effects
