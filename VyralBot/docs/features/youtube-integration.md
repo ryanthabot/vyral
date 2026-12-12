@@ -27,7 +27,9 @@ info updates, and structured Super Chat / membership events.
 - Chat-message persistence is enqueue-only (#63, mirroring #61 for Twitch/Kick):
   `ProcessChatMessageAsync` `TryWrite`s to a bounded DropOldest channel (capacity
   1024) drained by one consumer task (started only when a store is supplied,
-  cancelled on `Dispose` without waiting), so SQLite I/O never stalls the poll
+  cancelled on `Dispose` without waiting, with the shutdown CTS disposed
+  once the consumer ends — immediately when there is no consumer — #115),
+  so SQLite I/O never stalls the poll
   loop. `YoutubeChatEnabled` gating and the `LogWarning` fault template are
   preserved. The shared `HttpClient` is constructed with an explicit 15s
   `Timeout` (not the 100s default), bounding poll/send/refresh/discovery calls.

@@ -219,9 +219,10 @@ public class WorkflowRuntime
 
             // Register the run for per-workflow cancellation (CancelWorkflowRuns):
             // the linked token carries the caller's ctx token AND this run's own
-            // cancel signal; the interpreter checks it between nodes. Deliberately
-            // NOT disposed in finally — a concurrent CancelWorkflowRuns could hit a
-            // disposed CTS, and a token-less CTS holds no timer resources.
+            // cancel signal; the interpreter checks it between nodes. The CTS is
+            // disposed in the finally below AFTER unregistering (see there) —
+            // #115: undisposed, one linked source (registered on the caller's
+            // token) leaked per run for the process lifetime.
             var runCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.CancellationToken);
             var runKey = Guid.NewGuid();
             var workflowRuns = _activeRuns.GetOrAdd(workflow.Id, _ => new ConcurrentDictionary<Guid, CancellationTokenSource>());
@@ -236,9 +237,18 @@ public class WorkflowRuntime
             }
             finally
             {
+                // Unregister BEFORE disposing (#115): a concurrent
+                // CancelWorkflowRuns that already grabbed this CTS races
+                // with the Dispose below and may get an
+                // ObjectDisposedException from Cancel() — which that method
+                // already catches — while later callers never see the CTS
+                // at all. Runs on every exit: success, fault, cancellation
+                // and RunChain exceptions.
                 workflowRuns.TryRemove(runKey, out _);
                 if (workflowRuns.IsEmpty)
                     _activeRuns.TryRemove(workflow.Id, out _);
+
+                runCts.Dispose();
             }
 
             // A chain that simply walked off the graph completes the run; every
