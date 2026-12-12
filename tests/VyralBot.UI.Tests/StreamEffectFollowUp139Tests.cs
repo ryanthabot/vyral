@@ -420,7 +420,7 @@ public class StreamEffectFollowUp139Tests
             roles, new ModTierResolver(roles, bot), data, new FakeCurrencyService(),
             giveaways, polls, bus, NullLogger<ModCommandEngine>.Instance)
         {
-            ModChannelIdProvider = () => Task.FromResult<string?>(ChannelId),
+            ModChannelIdProvider = _ => Task.FromResult<string?>(ChannelId),
             BotResolver = _ => bot,
             LightsGateCheck = verb => verb switch
             {
