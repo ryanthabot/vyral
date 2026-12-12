@@ -161,44 +161,14 @@ VyralBot uses WebView2 for two critical purposes that **CANNOT be replaced with 
 
 ### 2.2 WebView2 Performance Optimizations
 
-#### 2.2.1 Singleton CoreWebView2Environment
-```csharp
-public sealed class WebView2EnvironmentManager : IDisposable
-{
-    private static readonly Lazy<Task<CoreWebView2Environment>> _environment = 
-        new Lazy<Task<CoreWebView2Environment>>(async () =>
-        {
-            var options = new CoreWebView2EnvironmentOptions(
-                // Disable unnecessary features for performance
-                "--disable-background-networking " +
-                "--disable-extensions " +
-                "--disable-component-update " +
-                "--disable-breakpad " +
-                "--disable-sync " +
-                "--disable-translate " +
-                "--metrics-recording-only " +
-                "--no-first-run " +
-                "--safebrowsing-disable-auto-update"
-            );
-            
-            // Shared user data folder reduces disk I/O
-            var userDataFolder = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "VyralBot", "WebView2Data"
-            );
-            
-            return await CoreWebView2Environment.CreateAsync(
-                browserExecutableFolder: null,
-                userDataFolder: userDataFolder,
-                options: options
-            );
-        });
-    
-    public static Task<CoreWebView2Environment> GetEnvironmentAsync() => _environment.Value;
-}
-```
+#### 2.2.1 Singleton CoreWebView2Environment (Superseded — not adopted)
 
-**Impact:** Eliminates repeated browser process spawning (saves 50-100MB per instance).
+> **Superseded:** the shared-environment singleton proposed here was later
+> implemented, then removed (#46, PR #50): no WebView2 view consumed the
+> prewarmed environment, so startup spun up an unused browser environment
+> on every launch. Current pattern: each WebView2 view creates its own
+> `CoreWebView2Environment` on demand (e.g. the setup-wizard views), with
+> no shared environment manager and no startup prewarm.
 
 #### 2.2.2 Lazy WebView2 Initialization
 ```csharp
@@ -216,8 +186,8 @@ public class KickChatWebView2Service : IAsyncDisposable
         {
             _webView = new WebView2();
             
-            // Use shared environment
-            var env = await WebView2EnvironmentManager.GetEnvironmentAsync();
+            // Create this view's own environment (no shared singleton — see 2.2.1)
+            var env = await CoreWebView2Environment.CreateAsync(userDataFolder: tempFolder);
             await _webView.EnsureCoreWebView2Async(env);
             
             // Track process for monitoring
@@ -684,7 +654,7 @@ public class BatchedChatViewModel : ViewModelBase
 
 | Priority | Optimization | Impact | Effort | Risk |
 |----------|-------------|--------|--------|------|
-| **P0** | Singleton CoreWebView2Environment | High | Low | Low |
+| **P0** | Singleton CoreWebView2Environment (superseded — see §2.2.1) | High | Low | Low |
 | **P0** | ArrayPool for all network I/O | High | Medium | Low |
 | **P0** | WebView2 lazy initialization | High | Low | Low |
 | **P1** | Pipeline-based message parsing | High | High | Medium |
