@@ -67,7 +67,12 @@ LIFX cloud style).
      Discord-mod-channel only: typed on Twitch/Kick/YouTube (anchored
      `!`/`.` prefix, token-boundary match) they get a single honest reply
      that they run only in Discord mod channels — no event, no audit row,
-     no effect
+     no effect. A bare `flashlights` is valid input: the subscriber applies
+     the configured defaults — for a flash, payload colour/times win when
+     present; absent/JSON-null/blank colour (and absent times) fall back to
+     the snapshot `FlashColor`/`FlashTimes`, and the interval always comes
+     from the snapshot. Invalid-JSON payloads are tolerated (warning logged,
+     defaults apply); `LightScene` defaults to on when `state` is absent.
    - Settings → Stream FX → Test Flash
    - Workflow blocks `lights_flash` / `lights_power` (any trigger flow,
      including `rewardredeemed` event flows) → Core `ILightsService` →
@@ -184,3 +189,8 @@ entry points (`StreamEffectCommandRouter`, `ModCommandEngine`): invalid
 arguments (bare `streamdeck`, malformed `flashlights` colour) get a ❌
 usage reply with zero events/audits, audit failure publishes nothing, and
 valid input produces identical event/reply/audit on both paths.
+`tests/VyralBot.UI.Tests/StreamEffectSubscriberTests.cs` — the
+payload-to-call contract: snapshot colour/times/interval fallbacks for
+`LightFlash` (incl. the router's `color:null` payload and invalid JSON),
+payload override, `LightScene` default-on and case-insensitive off,
+`StreamDeckAction` blank-action skip / trimmed trigger, unknown effects.
