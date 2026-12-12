@@ -1,0 +1,28 @@
+=== BEFORE FIX: CurrencyPersistedBalanceTransactionFailureTests ===
+--- filtered run, pre-fix ---
+[xUnit.net 00:00:00.89]       Transfer reported failure after the receiver credit persisted.
+[xUnit.net 00:00:00.90]       AddCurrency reported failure even though the new balance persisted.
+[xUnit.net 00:00:00.90]       Transfer reported failure after the sender debit persisted.
+[xUnit.net 00:00:00.90]       RemoveCurrency reported failure even though the new balance persisted.
+  Failed VyralBot.UI.Tests.CurrencyPersistedBalanceTransactionFailureTests.Transfer_ReceiverCreditTransactionLogFails_PointsAreNotMinted [68 ms]
+   Transfer reported failure after the receiver credit persisted.
+  Failed VyralBot.UI.Tests.CurrencyPersistedBalanceTransactionFailureTests.AddCurrency_TransactionLogFailsAfterBalanceSave_ReportsSuccess [5 ms]
+   AddCurrency reported failure even though the new balance persisted.
+  Passed VyralBot.UI.Tests.CurrencyPersistedBalanceTransactionFailureTests.AddCurrency_BalanceSaveFails_ReportsFailureAndBalanceUnchanged [< 1 ms]
+  Failed VyralBot.UI.Tests.CurrencyPersistedBalanceTransactionFailureTests.Transfer_SenderDebitTransactionLogFails_PointsAreNotDestroyed [3 ms]
+   Transfer reported failure after the sender debit persisted.
+  Failed VyralBot.UI.Tests.CurrencyPersistedBalanceTransactionFailureTests.RemoveCurrency_TransactionLogFailsAfterBalanceSave_ReportsSuccess [< 1 ms]
+   RemoveCurrency reported failure even though the new balance persisted.
+Total tests: 5
+     Passed: 1
+     Failed: 4
+--- filtered run, post-fix ---
+  Passed VyralBot.UI.Tests.CurrencyPersistedBalanceTransactionFailureTests.Transfer_ReceiverCreditTransactionLogFails_PointsAreNotMinted [235 ms]
+  Passed VyralBot.UI.Tests.CurrencyPersistedBalanceTransactionFailureTests.AddCurrency_TransactionLogFailsAfterBalanceSave_ReportsSuccess [< 1 ms]
+  Passed VyralBot.UI.Tests.CurrencyPersistedBalanceTransactionFailureTests.AddCurrency_BalanceSaveFails_ReportsFailureAndBalanceUnchanged [< 1 ms]
+  Passed VyralBot.UI.Tests.CurrencyPersistedBalanceTransactionFailureTests.Transfer_SenderDebitTransactionLogFails_PointsAreNotDestroyed [< 1 ms]
+  Passed VyralBot.UI.Tests.CurrencyPersistedBalanceTransactionFailureTests.RemoveCurrency_TransactionLogFailsAfterBalanceSave_ReportsSuccess [< 1 ms]
+Total tests: 5
+     Passed: 5
+--- full suite, post-fix ---
+Passed!  - Failed:     0, Passed:  1727, Skipped:     3, Total:  1730, Duration: 56 s - VyralBot.UI.Tests.dll (net10.0)
