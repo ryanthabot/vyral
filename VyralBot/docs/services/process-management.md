@@ -16,7 +16,9 @@ The ngrok tunnel agent (`NgrokService`, VyralBot.Api) is started through
 tracked and covered by the shutdown kill-all. The short-lived
 `ngrok version` install probe goes through the same manager (async probe:
 stdout/stderr reads start before a bounded 5 s wait, a hung probe is killed
-via the manager) — no process in `NgrokService` bypasses `IProcessManager`.
+via the manager, and the post-exit drain is bounded by the same deadline so
+a pipe held open by a grandchild cannot hang it) — no process in
+`NgrokService` bypasses `IProcessManager`.
 The tunnel's stdout/stderr are drained by background pumps for the life of
 the process (Debug-level logging only); an undrained pipe fills, ngrok
 blocks on write, and the tunnel silently stalls mid-stream while still
