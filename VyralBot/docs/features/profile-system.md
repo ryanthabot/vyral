@@ -20,7 +20,7 @@ File-based profile management with portable storage. Each profile has its own SQ
   - Navigates up 6 levels from `AppDomain.CurrentDomain.BaseDirectory` to find project root
 - **Public methods:**
   - `GetCurrentProfileName()` — sync, reads `current_profile.txt`
-  - `GetCurrentProfileAsync()` — loads `profile.json`, creates default if missing
+  - `GetCurrentProfileAsync()` — loads `profile.json`, creates default if missing; a contained name that is invalid or differs from the current-profile directory is refused and regenerated from the directory name (issue #167)
   - `GetProfilesAsync()` — enumerates profile directories
   - `CreateProfileAsync(string name, string? displayName, string? pinCode)` — validates alphanumeric name, creates directory + profile.json, auto-sets as current if first profile
   - `SwitchProfileAsync(string name, string? pinCode)` — validates PIN (SHA256 hash), writes to `current_profile.txt`, publishes `ProfileSwitchedEvent` via EventBus
@@ -31,7 +31,7 @@ File-based profile management with portable storage. Each profile has its own SQ
   - `UpdateProfilePinAsync(string name, string? oldPin, string? newPin)`
   - `UpdateProfileAsync(Profile profile)` — saves profile.json
   - `ExportProfileAsync(string name, string exportPath)` — exports profile to ZIP
-  - `ImportProfileAsync(string importPath)` — imports profile from ZIP
+  - `ImportProfileAsync(string importPath)` — imports profile from ZIP; refuses up front (nothing extracted) entries escaping the profile dir, duplicate destinations, file/directory prefix conflicts, all-dot/space segments, and ADS colons (issues #88/#125/#167 — see `docs/services/profile-service.md`)
 
 ### Profile Model
 - **File:** `src/VyralBot.Core/Models/Profile.cs`
