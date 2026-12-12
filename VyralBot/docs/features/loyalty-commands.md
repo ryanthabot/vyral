@@ -166,11 +166,12 @@ active profile switches.
   seeds the stamp — so a restart mid-cooldown still honors the persisted
   cooldown. When due, the award and the persisted stamp write are unchanged.
   A **failed** payout records no stamp at all (persisted or in-memory), so
-  the next message retries and pays exactly once (issue #140). If the payout
-  lands but persisting the cooldown timestamp afterwards fails, the award
-  stands, the failure is logged, and the in-memory stamp still records the
-  award that process-wide — never a double-pay on the next message; the
-  persisted stamp catches up on the next successful award.
+  the next message retries the award (issue #140). If the payout lands but
+  persisting the cooldown timestamp afterwards fails, the award stands, the
+  failure is logged, and the in-memory stamp is still set to the award time
+  for this process — so repeats inside the cooldown are answered from memory
+  and never double-paid; the persisted stamp catches up on the next
+  successful award.
 - **First-chat bonus** (`CurrencyService.AwardFirstChatBonusAsync`): once a
   viewer's decision is known (bonus paid, or a currency row already existed)
   it is remembered and later messages return without a SELECT (re-checked
