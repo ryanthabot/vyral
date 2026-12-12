@@ -149,6 +149,22 @@ refcount/semaphore balance back to idle on the new fault exits, and the
 bank gate's eviction CAS under 32-way concurrent issue (one pinned holder,
 evictable again once all pins drop).
 
+**Follow-ups (issue #196).** `DepositAsync` mirrors the withdrawal fix:
+the wallet debit (the claim) is checked — a `false` result or a throw
+issues no bank credit and reports failure — and if the bank-credit save
+then faults, the in-memory bank credit is restored and the wallet debit
+is refunded through a checked `AddCurrencyAsync`; a refund that returns
+`false` or throws is CRITICAL-logged (debit landed without a bank
+credit, manual adjustment may be needed) and the deposit never reports
+success. A landed refund leaves the deposit immediately retryable. The
+`BankWithdrawalPenalty` percent is validated at both seams:
+`GetBankSettingsAsync` (read — finite values clamp to [0, 100],
+non-finite NaN/±Infinity fall back to the 0 default, so a legacy invalid
+stored row can never mint points through a negative penalty) and
+`CurrencyService.SaveSettingsAsync` (write — the same sanitization
+corrects the value before it is persisted). Pinned by
+`tests/VyralBot.UI.Tests/Issue196DepositMirrorAndPenaltyValidationTests.cs`.
+
 ## Watchtime behavior
 
 - Accrual is per `(username, platform)` row; Discord **never** accrues
