@@ -1,0 +1,35 @@
+=== BEFORE fix: StreamEffectChannelGatingTests ===
+C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\MetricsRegistryTests.cs(100,9): warning xUnit2013: Do not use Assert.Equal() to check for collection size. Use Assert.Single instead. (https://xunit.net/xunit.analyzers/rules/xUnit2013) [C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\ModWorkflowInvokerTests.cs(73,9): warning xUnit2013: Do not use Assert.Equal() to check for collection size. Use Assert.Single instead. (https://xunit.net/xunit.analyzers/rules/xUnit2013) [C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\Wave15FirstTimeChatterServiceTests.cs(92,9): warning xUnit2013: Do not use Assert.Equal() to check for collection size. Use Assert.Single instead. (https://xunit.net/xunit.analyzers/rules/xUnit2013) [C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\ObsProfileTests.cs(20,9): warning xUnit2013: Do not use Assert.Equal() to check for collection size. Use Assert.Single instead. (https://xunit.net/xunit.analyzers/rules/xUnit2013) [C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\RestreamWave4Tests.cs(484,9): warning xUnit2013: Do not use Assert.Equal() to check for collection size. Use Assert.Empty instead. (https://xunit.net/xunit.analyzers/rules/xUnit2013) [C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+Failed VyralBot.UI.Tests.StreamEffectChannelGatingTests.StrictCheck_ConfiguredModOrAdminChannel_Allows_OthersDeny [1 s]
+ConnectedChannelService has no strict AcceptsStreamEffectCommandsAsync ΓÇö streamfx still falls back to the legacy rows==0=>true AcceptsCommandsAsync rule (any guild channel allowed when nothing is configured).
+Failed VyralBot.UI.Tests.StreamEffectChannelGatingTests.StrictCheck_Unconfigured_DeniesStreamfx [1 s]
+ConnectedChannelService has no strict AcceptsStreamEffectCommandsAsync ΓÇö streamfx still falls back to the legacy rows==0=>true AcceptsCommandsAsync rule (any guild channel allowed when nothing is configured).
+Failed VyralBot.UI.Tests.StreamEffectChannelGatingTests.StreamEffectGate_ModChannelFallback_ResolvesPerOriginBot [15 ms]
+Assert.Contains() Failure: Sub-string not found
+Not found: "ResolveModChannelIdAsync(botId"
+Failed VyralBot.UI.Tests.StreamEffectChannelGatingTests.StreamEffectGate_DoesNotUseLegacyAcceptsCommandsOrNullServiceAllow [1 ms]
+Assert.DoesNotContain() Failure: Sub-string found
+Found:  "AcceptsCommandsAsync"
+Failed!  - Failed:     4, Passed:     2, Skipped:     0, Total:     6, Duration: 2 s - VyralBot.UI.Tests.dll (net10.0)
+
+=== AFTER fix: StreamEffectChannelGatingTests ===
+C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\MetricsRegistryTests.cs(100,9): warning xUnit2013: Do not use Assert.Equal() to check for collection size. Use Assert.Single instead. (https://xunit.net/xunit.analyzers/rules/xUnit2013) [C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\ModWorkflowInvokerTests.cs(73,9): warning xUnit2013: Do not use Assert.Equal() to check for collection size. Use Assert.Single instead. (https://xunit.net/xunit.analyzers/rules/xUnit2013) [C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\ObsProfileTests.cs(20,9): warning xUnit2013: Do not use Assert.Equal() to check for collection size. Use Assert.Single instead. (https://xunit.net/xunit.analyzers/rules/xUnit2013) [C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\RestreamWave4Tests.cs(484,9): warning xUnit2013: Do not use Assert.Equal() to check for collection size. Use Assert.Empty instead. (https://xunit.net/xunit.analyzers/rules/xUnit2013) [C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\Wave15FirstTimeChatterServiceTests.cs(92,9): warning xUnit2013: Do not use Assert.Equal() to check for collection size. Use Assert.Single instead. (https://xunit.net/xunit.analyzers/rules/xUnit2013) [C:\Users\ourde\.codeden\wt\vyral\906d9ad7\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+Passed!  - Failed:     0, Passed:     6, Skipped:     0, Total:     6, Duration: 3 s - VyralBot.UI.Tests.dll (net10.0)
+
+=== AFTER fix: related suites (131 tests) ===
+Passed!  - Failed:     0, Passed:   131, Skipped:     0, Total:   131, Duration: 3 s - VyralBot.UI.Tests.dll (net10.0)
+
+=== AFTER fix: full build ===
+Build succeeded.
+0 Error(s)
+
+=== AFTER fix: full test suite ===
+Passed!  - Failed:     0, Passed:  1933, Skipped:     3, Total:  1936, Duration: 1 m 21 s - VyralBot.UI.Tests.dll (net10.0)
