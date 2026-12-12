@@ -77,7 +77,7 @@ public interface IEventBus
 
 ## EventBus Implementation
 
-The concrete `EventBus` class (205 lines) implements `IEventBus` and `IDisposable`.
+The concrete `EventBus` class implements `IEventBus` and `IDisposable`.
 
 ### Internal Architecture
 
@@ -94,6 +94,7 @@ private readonly Channel<(IEvent Event, Type EventType)> _eventChannel;
 private readonly SemaphoreSlim _handlerSemaphore;
 private readonly CancellationTokenSource _cts = new();
 private readonly Task _processingTask;
+private readonly HashSet<Task> _inFlightDispatches = new(); // reader-owned; launched dispatch tasks, pruned as they complete
 ```
 
 ### Channel Configuration
@@ -111,7 +112,7 @@ private readonly Task _processingTask;
 |---------|-------|-------------|
 | `MaxConcurrentHandlers` | `4` | Maximum handlers executing in parallel via `SemaphoreSlim` |
 
-The background `ProcessEventsAsync` loop reads events from the channel, resolves matching subscriptions by event type, and dispatches handlers in parallel using `Task.WhenAll`. Each handler execution is gated by the `SemaphoreSlim` to cap concurrency at 4.
+The background `ProcessEventsAsync` loop reads events from the channel and dispatches each event **without awaiting it** (#13), tracking the dispatch task in `_inFlightDispatches`, so a slow handler for one event cannot head-of-line block later events on any platform. Each dispatch resolves matching subscriptions by event type and launches its handlers in parallel using `Task.WhenAll`. Every handler task acquires the shared `SemaphoreSlim` itself (acquire/release paired in `RunHandlerAsync`, which also contains all handler failures: log + `handler_errors` metric, task never faults), capping executing handlers at 4 across all events. The reader bounds in-flight dispatches to `MaxInFlightEvents` (4 × 4 = 16): beyond that it stops draining the channel until a dispatch completes, leaving burst buffering and `DropOldest` to the channel instead of accumulating waiting tasks.
 
 ### Subscription Storage
 
@@ -132,7 +133,8 @@ ConcurrentDictionary<Type, ConcurrentDictionary<Guid, Delegate>>
 `EventBus` implements `IDisposable`:
 - Cancels the internal `CancellationTokenSource`
 - Completes the channel writer
-- Disposes the `SemaphoreSlim`
+- Waits up to 5 seconds (existing bounded wait) for the processing loop, whose `finally` first drains tracked in-flight dispatches
+- Disposes the `SemaphoreSlim`/`CancellationTokenSource` only if the loop completed; if a handler ignored shutdown (handlers receive no token) and outlived the wait, the primitives are left undisposed rather than disposed underneath the still-running handler, and `Dispose` returns without throwing
 
 ---
 
