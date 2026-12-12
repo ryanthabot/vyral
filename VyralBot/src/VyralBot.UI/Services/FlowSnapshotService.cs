@@ -146,7 +146,10 @@ public static class FlowSnapshotService
     /// inject nodes this build cannot render or execute. The document's
     /// <c>enabled</c> flag is also stripped — every import arrives disabled,
     /// so nothing fires until the streamer reviews it and enables it
-    /// deliberately.
+    /// deliberately. The top-level <c>id</c> is likewise regenerated as a
+    /// fresh GUID-N: an imported document never keeps its claimed identity
+    /// (issue #85 — draft-path traversal, save-overwrite collisions and
+    /// component-prefix tampering all keyed off that id).
     /// </summary>
     public static FlowEditorSnapshotDto? ParseDocument(string json)
     {
@@ -196,12 +199,13 @@ public static class FlowSnapshotService
 
     /// <summary>
     /// Clamps an imported snapshot to the safe shape: forces it disabled,
-    /// drops unknown node types, duplicate/oversized ids and pathological
-    /// config payloads, then clears every routing reference that no longer
-    /// resolves (draft-shaped payloads carry routing on the DTO; file-shaped
-    /// ones are wired later from the <c>connections</c> array, which drops
-    /// orphans on its own). Returns false when the document exceeds the node
-    /// ceiling and must be rejected whole.
+    /// regenerates the top-level id, drops unknown node types,
+    /// duplicate/oversized ids and pathological config payloads, then clears
+    /// every routing reference that no longer resolves (draft-shaped payloads
+    /// carry routing on the DTO; file-shaped ones are wired later from the
+    /// <c>connections</c> array, which drops orphans on its own). Returns
+    /// false when the document exceeds the node ceiling and must be rejected
+    /// whole.
     /// </summary>
     private static bool SanitizeImportedSnapshot(FlowEditorSnapshotDto dto)
     {
@@ -211,6 +215,17 @@ public static class FlowSnapshotService
         // draft restore and undo do NOT go through this sanitizer — they
         // deserialize the DTO directly and keep their stored Enabled flag.)
         dto.Enabled = false;
+
+        // Same for identity (issue #85): the document's top-level id is never
+        // trusted. The editor copies it into _workflowId, which keys the
+        // autosave draft path ("{id}.json" — a "../"/rooted id would escape
+        // the drafts dir), the workflow row written on SAVE (a colliding id
+        // overwrites an existing flow) and the Discord component-child prefix
+        // ("vyralwf:{id}:"). Every import gets a fresh GUID-N instead, so it
+        // cannot collide with any existing row — even a well-formed GUID the
+        // document chose deliberately. Set before the no-nodes early return
+        // below: an empty flow still gets an editor id and autosaves.
+        dto.Id = Guid.NewGuid().ToString("N");
 
         if (dto.Options is { Count: > MaxImportOptions })
         {

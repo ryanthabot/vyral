@@ -5082,7 +5082,38 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     private static string DraftDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Vyral", "FlowDrafts");
 
-    private static string DraftPathFor(string id) => Path.Combine(DraftDirectory, $"{id}.json");
+    /// <summary>
+    /// Draft file path for an id, always directly inside <see cref="DraftDirectory"/>.
+    /// Defense in depth (issue #85): ids reaching here are normally fresh
+    /// GUID-N values (imports regenerate theirs — see
+    /// <c>FlowSnapshotService.SanitizeImportedSnapshot</c>), but a hostile or
+    /// corrupt id (e.g. a legacy row id) must never escape via <c>../</c>,
+    /// separators or a rooted path — autosave writes, draft restore reads and
+    /// <see cref="DeleteDrafts"/> deletes whatever this returns. Plain ids
+    /// (letters/digits/'-'/'_'/'.') keep their historic <c>{id}.json</c> name
+    /// verbatim so existing drafts still restore; anything else is flattened
+    /// to '_'s, and a final full-path containment check falls back to the
+    /// unsaved slot. Internal (not private) so the regression tests can pin
+    /// the containment contract directly.
+    /// </summary>
+    internal static string DraftPathFor(string? id)
+    {
+        string safe = string.IsNullOrWhiteSpace(id)
+            ? "unsaved"
+            : new string(id.Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_').ToArray());
+        if (safe.Length > 128)
+        {
+            safe = safe[..128];
+        }
+
+        string fullDirectory = Path.GetFullPath(DraftDirectory);
+        string candidate = Path.GetFullPath(Path.Combine(fullDirectory, $"{safe}.json"));
+        string directoryPrefix = fullDirectory.TrimEnd(
+            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return candidate.StartsWith(directoryPrefix, StringComparison.OrdinalIgnoreCase)
+            ? candidate
+            : Path.Combine(fullDirectory, "unsaved.json");
+    }
 
     private async Task SaveDraftAsync()
     {
@@ -6218,12 +6249,19 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             _suppressSnapshot = true;
             try
             {
-                // Imports keep their own ids — but never collide with the flow
-                // currently open (the import becomes the working copy).
+                // Imports never keep the document's id (issue #85): it keys
+                // the autosave draft path, the row SAVE overwrites and the
+                // Discord component-child prefix, so a hostile "../" or
+                // colliding GUID id must not survive import. ParseDocument's
+                // sanitizer already regenerates it; force a fresh GUID-N
+                // here too so every caller of the import path is covered
+                // regardless of how the snapshot was produced (same pattern
+                // as FlowEnabled=false below). The import becomes the working
+                // copy, so it also never collides with the flow being replaced.
                 _existingWorkflow = null;
                 _savedOnce = false;
                 _loadedFromImport = true;
-                _workflowId = string.IsNullOrWhiteSpace(dto.Id) ? Guid.NewGuid().ToString("N") : dto.Id;
+                _workflowId = Guid.NewGuid().ToString("N");
                 _existingCategory = null;
                 _existingCreatedAt = DateTime.UtcNow;
                 _sourceCommandId = null; // an import is a fresh working copy
