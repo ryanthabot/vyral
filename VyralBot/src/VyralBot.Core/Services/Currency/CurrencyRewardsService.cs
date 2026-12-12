@@ -188,31 +188,39 @@ public class CurrencyRewardsService : ICurrencyRewardsService
     /// </summary>
     private async Task RefundFailedRedeemAsync(string username, string platform, CurrencyReward reward, CurrencyRedemption? redemption)
     {
-        try
+        // Zero/non-positive cost: nothing was ever deducted, so there is
+        // nothing to refund. Skip the credit entirely — AddCurrencyAsync
+        // rejects amount <= 0 by design (other callers rely on that guard),
+        // and its false here must not become a false CRITICAL for a refund
+        // that was never owed (issue #169).
+        if (reward.Cost > 0)
         {
-            // AddCurrencyAsync reports failure by returning false (it never
-            // throws) — the bool MUST be checked: only claim "Refunded" when
-            // the credit actually landed.
-            var refunded = await _currencyService.AddCurrencyAsync(
-                username, platform, reward.Cost,
-                $"Refund: {reward.Name} (redeem failed)", "Refund");
-            if (refunded)
+            try
             {
-                _logger.LogWarning("Refunded {Cost} to {Username} ({Platform}) after failed redeem of {RewardName}",
-                    reward.Cost, username, platform, reward.Name);
+                // AddCurrencyAsync reports failure by returning false (it never
+                // throws) — the bool MUST be checked: only claim "Refunded" when
+                // the credit actually landed.
+                var refunded = await _currencyService.AddCurrencyAsync(
+                    username, platform, reward.Cost,
+                    $"Refund: {reward.Name} (redeem failed)", "Refund");
+                if (refunded)
+                {
+                    _logger.LogWarning("Refunded {Cost} to {Username} ({Platform}) after failed redeem of {RewardName}",
+                        reward.Cost, username, platform, reward.Name);
+                }
+                else
+                {
+                    _logger.LogCritical(
+                        "CRITICAL: refund of {Cost} to {Username} ({Platform}) failed after a failed redeem of {RewardName} — manual adjustment may be needed",
+                        reward.Cost, username, platform, reward.Name);
+                }
             }
-            else
+            catch (Exception refundEx)
             {
-                _logger.LogCritical(
+                _logger.LogCritical(refundEx,
                     "CRITICAL: refund of {Cost} to {Username} ({Platform}) failed after a failed redeem of {RewardName} — manual adjustment may be needed",
                     reward.Cost, username, platform, reward.Name);
             }
-        }
-        catch (Exception refundEx)
-        {
-            _logger.LogCritical(refundEx,
-                "CRITICAL: refund of {Cost} to {Username} ({Platform}) failed after a failed redeem of {RewardName} — manual adjustment may be needed",
-                reward.Cost, username, platform, reward.Name);
         }
 
         if (redemption != null)
@@ -406,19 +414,32 @@ public class CurrencyRewardsService : ICurrencyRewardsService
 
             // AddCurrencyAsync reports failure by returning false (it never
             // throws) — the bool MUST be checked before claiming the refund.
+            // Exception: a zero/non-positive cost (legacy/imported reward)
+            // was never charged, so its refund is a no-op success. Short-
+            // circuit before calling AddCurrencyAsync, whose <= 0 guard
+            // returns false by design (other callers rely on it); treating
+            // that false as a failed refund would revert this claim to
+            // Pending forever and CRITICAL-log every retry (issue #169).
             bool refunded;
-            try
+            if (redemption.Cost <= 0)
             {
-                refunded = await _currencyService.AddCurrencyAsync(
-                    redemption.Username, redemption.Platform, redemption.Cost,
-                    $"Refund: {redemption.RewardName} (rejected)", "Refund");
+                refunded = true;
             }
-            catch (Exception ex)
+            else
             {
-                _logger.LogCritical(ex,
-                    "CRITICAL: refund of {Cost} to {Username} ({Platform}) threw for rejected redemption {RedemptionId} — reverting claim",
-                    redemption.Cost, redemption.Username, redemption.Platform, redemptionId);
-                refunded = false;
+                try
+                {
+                    refunded = await _currencyService.AddCurrencyAsync(
+                        redemption.Username, redemption.Platform, redemption.Cost,
+                        $"Refund: {redemption.RewardName} (rejected)", "Refund");
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogCritical(ex,
+                        "CRITICAL: refund of {Cost} to {Username} ({Platform}) threw for rejected redemption {RedemptionId} — reverting claim",
+                        redemption.Cost, redemption.Username, redemption.Platform, redemptionId);
+                    refunded = false;
+                }
             }
 
             if (!refunded)
