@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using VyralBot.Core.Services.Security;
 using VyralBot.Workflows.Models;
 using VyralBot.Workflows.Runtime;
 using ExecutionContext = VyralBot.Workflows.Runtime.ExecutionContext;
@@ -41,10 +42,13 @@ namespace VyralBot.Workflows.Nodes;
 /// handler can inspect them. The status code is always surfaced in the error;
 /// the server-supplied reason phrase is scrubbed first (control chars
 /// stripped, embedded URLs' user-info/query/fragment and bare
-/// query/fragment/credential assignments removed, capped at
-/// <see cref="MaxReasonPhraseLength"/> chars — issue #161). The response
-/// body is read with a hard cap of <see cref="MaxResponseBytes"/> bytes — an
-/// oversized response is truncated
+/// query/fragment/credential assignments removed — with any separator, not
+/// just "token=" (issue #189) — capped at
+/// <see cref="MaxReasonPhraseLength"/> chars — issues #161/#189; the logic
+/// lives in the shared <see cref="ReasonPhraseScrubber"/> in Core, also used
+/// by other ReasonPhrase echoes such as Discord token validation). The
+/// response body is read with a hard cap of <see cref="MaxResponseBytes"/>
+/// bytes — an oversized response is truncated
 /// at the cap, stored, and the node fails rather than proceeding on a body
 /// that is known to be incomplete. Transport errors, DNS failures, timeouts
 /// and blocked targets also fail the node (never throw, except run-level
@@ -708,164 +712,20 @@ public class HttpRequestNode : INode
         if (uri.Fragment.Length > 0)
             scrubbed = scrubbed.Replace(uri.Fragment, string.Empty, StringComparison.Ordinal);
 
-        return ScrubUrlTokens(scrubbed);
-    }
-
-    private static string ScrubUrlTokens(string text)
-    {
-        if (!text.Contains("://", StringComparison.Ordinal))
-            return text;
-
-        var builder = new StringBuilder(text.Length);
-        int i = 0;
-        while (i < text.Length)
-        {
-            int scheme = text.IndexOf("://", i, StringComparison.Ordinal);
-            if (scheme < 0)
-            {
-                builder.Append(text, i, text.Length - i);
-                break;
-            }
-
-            int tokenStart = scheme;
-            while (tokenStart > i && !IsTokenBoundary(text[tokenStart - 1]))
-                tokenStart--;
-            builder.Append(text, i, tokenStart - i);
-            int authorityStart = scheme + 3;
-            int tokenEnd = authorityStart;
-            while (tokenEnd < text.Length && !IsTokenBoundary(text[tokenEnd]))
-                tokenEnd++;
-
-            builder.Append(RedactUrlToken(text[tokenStart..tokenEnd]));
-            i = tokenEnd;
-        }
-
-        return builder.ToString();
-    }
-
-    // Note: '[' and ']' are deliberately NOT boundaries — a bracketed IPv6
-    // authority ("https://[::1]/…?token=") must stay inside the token so its
-    // query is scrubbed too.
-    private static bool IsTokenBoundary(char c)
-        => char.IsWhiteSpace(c) || c is '"' or '\'' or '(' or ')' or '<' or '>' or ',' or ';';
-
-    /// <summary>Strips user-info, query and fragment from one "scheme://…" token.</summary>
-    private static string RedactUrlToken(string token)
-    {
-        int cut = token.IndexOfAny(new[] { '?', '#' });
-        int encodedCut = IndexOfEncodedDelimiter(token);
-        if (encodedCut >= 0 && (cut < 0 || encodedCut < cut))
-            cut = encodedCut;
-        var text = cut >= 0 ? token[..cut] : token;
-
-        int start = text.IndexOf("://", StringComparison.Ordinal) + 3;
-        int slash = text.IndexOf('/', start);
-        int authorityEnd = slash >= 0 ? slash : text.Length;
-        int at = text.LastIndexOf('@', authorityEnd - 1);
-        return at >= start ? text[..start] + text[(at + 1)..] : text;
+        return ReasonPhraseScrubber.ScrubUrlTokens(scrubbed);
     }
 
     /// <summary>
     /// Scrubs a server-supplied reason phrase before it is echoed into a
-    /// node error (issue #161): control chars become spaces, any embedded
-    /// "scheme://…" URL loses user-info/query/fragment (the same scrubbing
-    /// as <see cref="ScrubUrlTokens"/>), a bare query/fragment ("?token=…",
-    /// "#…") truncates the rest, bare sensitive assignments ("token=…",
-    /// "Bearer …") and bare user-info ("user:pass@host") are dropped,
-    /// whitespace is collapsed, and the result is trimmed and capped at
-    /// <see cref="MaxReasonPhraseLength"/> chars. Benign phrases pass
-    /// through untouched; empty/whitespace-only input yields empty.
+    /// node error (issues #161/#189). The logic lives in the shared
+    /// <see cref="ReasonPhraseScrubber"/> in Core — control chars, embedded
+    /// URLs, bare query/fragment truncation, credential assignments with
+    /// any separator, whitespace collapsing and the
+    /// <see cref="MaxReasonPhraseLength"/> cap — so Discord token-validation
+    /// logs (and any future ReasonPhrase echo) scrub identically.
     /// </summary>
     private static string ScrubReasonPhrase(string? reasonPhrase)
-    {
-        if (string.IsNullOrWhiteSpace(reasonPhrase))
-            return string.Empty;
-
-        var cleaned = new StringBuilder(reasonPhrase.Length);
-        foreach (var c in reasonPhrase)
-            cleaned.Append(char.IsControl(c) ? ' ' : c);
-
-        var text = ScrubUrlTokens(cleaned.ToString());
-
-        int cut = text.IndexOfAny(new[] { '?', '#' });
-        int encodedCut = IndexOfEncodedDelimiter(text);
-        if (encodedCut >= 0 && (cut < 0 || encodedCut < cut))
-            cut = encodedCut;
-        if (cut >= 0)
-            text = text[..cut];
-
-        text = ScrubBareCredentials(text).Trim();
-        if (text.Length > MaxReasonPhraseLength)
-            text = text[..MaxReasonPhraseLength].TrimEnd();
-        return text;
-    }
-
-    private static string ScrubBareCredentials(string text)
-    {
-        var builder = new StringBuilder(text.Length);
-        var skipNext = false;
-        foreach (var rawToken in text.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-        {
-            if (skipNext)
-            {
-                skipNext = false;
-                continue;
-            }
-
-            var comparable = rawToken.Trim('"', '\'', '(', ')', '<', '>', ',', ';', ':');
-            if (string.Equals(comparable, "Bearer", StringComparison.OrdinalIgnoreCase))
-            {
-                skipNext = true; // drop the credential value that follows
-                continue;
-            }
-
-            if (IsSensitiveAssignment(rawToken))
-                continue;
-
-            if (builder.Length > 0)
-                builder.Append(' ');
-            builder.Append(StripBareUserInfo(rawToken));
-        }
-        return builder.ToString();
-    }
-
-    private static bool IsSensitiveAssignment(string token)
-    {
-        int eq = token.IndexOf('=');
-        if (eq <= 0)
-            return false;
-
-        var key = token[..eq];
-        int start = 0;
-        while (start < key.Length &&
-               !(char.IsLetterOrDigit(key[start]) || key[start] is '_' or '-' or '.'))
-            start++;
-        if (start >= key.Length)
-            return false;
-
-        var normalized = key[start..].ToLowerInvariant()
-            .Replace("_", string.Empty).Replace("-", string.Empty).Replace(".", string.Empty);
-        return normalized.Contains("token") ||
-               normalized.Contains("password") ||
-               normalized.Contains("passwd") ||
-               normalized.Contains("secret") ||
-               normalized.Contains("apikey") ||
-               normalized is "auth" or "authorization" or "cookie" or "session"
-                   or "credentials" or "credential" or "key" or "pass";
-    }
-
-    /// <summary>Strips bare "user:pass@" user-info from a token with no scheme.</summary>
-    private static string StripBareUserInfo(string token)
-    {
-        if (token.Contains("://", StringComparison.Ordinal))
-            return token; // scheme URLs are already scrubbed by ScrubUrlTokens
-
-        int at = token.IndexOf('@');
-        if (at < 0)
-            return token;
-        int colon = token.IndexOf(':');
-        return colon >= 0 && colon < at ? token[(at + 1)..] : token;
-    }
+        => ReasonPhraseScrubber.Scrub(reasonPhrase, MaxReasonPhraseLength);
 
     private static string FlattenMessage(Exception ex)
     {

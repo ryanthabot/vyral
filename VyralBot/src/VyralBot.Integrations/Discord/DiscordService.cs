@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using VyralBot.Core.Models;
 using VyralBot.Core.Services.Chat;
 using VyralBot.Core.Services.EventBus;
+using VyralBot.Core.Services.Security;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
 using VyralBot.Integrations.Discord.Events;
@@ -349,8 +350,11 @@ public class DiscordService : IDiscordService, IDisposable
                 return true;
             }
 
+            // ReasonPhrase is server-supplied free text: scrub it through the
+            // shared helper (issue #189) so a hostile/buggy response cannot
+            // smuggle credential-like material into the log.
             _logger.LogWarning("❌ Discord rejected the bot token: HTTP {Status} {Reason}",
-                (int)response.StatusCode, response.ReasonPhrase);
+                (int)response.StatusCode, ReasonPhraseScrubber.Scrub(response.ReasonPhrase));
             return false;
         }
         catch (Exception ex)
