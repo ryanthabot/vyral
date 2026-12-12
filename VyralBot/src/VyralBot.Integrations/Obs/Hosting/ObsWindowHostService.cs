@@ -775,21 +775,48 @@ public sealed class ObsWindowHostService : IDisposable
                 ownerHwnd.ToInt64(), x, y, width, height);
 
             // Full invalidate — harmless with untouched paint pipelines and cures
-            // a stale backing store from before a window recreation.
-            _ = Win32WindowHost.RedrawWindow(
-                embeddedHwnd, IntPtr.Zero, IntPtr.Zero,
-                Win32WindowHost.RdwInvalid | Win32WindowHost.RdwErase | Win32WindowHost.RdwFrame
-                | Win32WindowHost.RdwAllChildren | Win32WindowHost.RdwUpdateNow);
-            _ = Win32WindowHost.UpdateWindow(embeddedHwnd);
+            // a stale backing store from before a window recreation. Guarded
+            // like the #128 health tail (#182): the generation is revalidated
+            // under stateLock immediately before the redraw, and again after
+            // it before UpdateWindow — a Park landing after the commit
+            // snapshot above (on another thread, or re-entering during the
+            // redraw's synchronous paint) aborts as superseded instead of
+            // painting/clipping the parked window; the revalidation after
+            // EnsureContained below reports the same supersede.
+            lock (stateLock)
+            {
+                ThrowIfEmbedSupersededLocked(generation, cancellationToken);
+                if (state != ObsHostState.Embedded)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
 
-            // Containment last word: if OBS refused the contained size, clip it.
-            EnsureContained(embeddedHwnd);
+                _ = Win32WindowHost.RedrawWindow(
+                    embeddedHwnd, IntPtr.Zero, IntPtr.Zero,
+                    Win32WindowHost.RdwInvalid | Win32WindowHost.RdwErase | Win32WindowHost.RdwFrame
+                    | Win32WindowHost.RdwAllChildren | Win32WindowHost.RdwUpdateNow);
+
+                ThrowIfEmbedSupersededLocked(generation, cancellationToken);
+                if (state != ObsHostState.Embedded)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
+
+                _ = Win32WindowHost.UpdateWindow(embeddedHwnd);
+            }
+
+            // Containment last word: if OBS refused the contained size, clip
+            // it — with this embed's generation, so a Park landing mid-ensure
+            // aborts the clip instead of committing stale clip fields (#182).
+            EnsureContained(embeddedHwnd, generation);
 
             // The Embedded snapshot above was taken under stateLock, but the
-            // redraw/containment between then and now ran outside it — a
-            // concurrent Park in that window must not be followed by this
-            // stale Embedded notification. Revalidate generation and state
-            // immediately before firing; a superseded embed aborts instead.
+            // redraw/containment between then and now could still interleave
+            // a Park (another thread around the lock, or re-entering during
+            // a synchronous paint) — a superseding Park must not be followed
+            // by this stale Embedded notification. Revalidate generation
+            // and state immediately before firing; a superseded embed aborts
+            // instead.
             // RaiseStatusChanged then serializes delivery in snapshot order
             // and closes the remaining gap between this recheck and the
             // handlers: a Park landing there is delivered first (or waits
@@ -861,6 +888,7 @@ public sealed class ObsWindowHostService : IDisposable
         IntPtr hwnd;
         int x;
         int y;
+        long generation;
         lock (stateLock)
         {
             if (state != ObsHostState.Embedded || obsHwnd == IntPtr.Zero)
@@ -871,6 +899,12 @@ public sealed class ObsWindowHostService : IDisposable
             hwnd = obsHwnd;
             x = lastEmbedX;
             y = lastEmbedY;
+            // Captured WITH the snapshot (#182, mirroring the #128 health
+            // tail): the move/redraw/contain below revalidate this
+            // generation immediately before their Win32 calls, so a Park
+            // landing after this lock cannot have the parked window moved,
+            // redrawn or clipped anyway.
+            generation = embedGeneration;
 
             // Containment clamp — the composed rect can overflow an owner
             // (Vyral) window that shrank since the rect was stored. The
@@ -883,12 +917,33 @@ public sealed class ObsWindowHostService : IDisposable
             lastEmbedHeight = height;
         }
 
-        _ = Win32WindowHost.MoveWindow(hwnd, x, y, width, height, repaint: true);
-        _ = Win32WindowHost.RedrawWindow(
-            hwnd, IntPtr.Zero, IntPtr.Zero,
-            Win32WindowHost.RdwInvalid | Win32WindowHost.RdwErase | Win32WindowHost.RdwAllChildren
-            | Win32WindowHost.RdwUpdateNow);
-        EnsureContained(hwnd);
+        // Generation check + MoveWindow stay under stateLock (#128/#182,
+        // mirroring SelfHealRectIfDrifted): a Park on another thread cannot
+        // interleave between the check and the Win32 call. The recheck
+        // after MoveWindow guards a Park re-entering during MoveWindow's
+        // synchronous notification (same thread): never redraw — or clip
+        // via EnsureContained — over a parked window.
+        lock (stateLock)
+        {
+            if (!IsEmbedSnapshotCurrentLocked(generation))
+            {
+                return;
+            }
+
+            _ = Win32WindowHost.MoveWindow(hwnd, x, y, width, height, repaint: true);
+
+            if (!IsEmbedSnapshotCurrentLocked(generation))
+            {
+                return;
+            }
+
+            _ = Win32WindowHost.RedrawWindow(
+                hwnd, IntPtr.Zero, IntPtr.Zero,
+                Win32WindowHost.RdwInvalid | Win32WindowHost.RdwErase | Win32WindowHost.RdwAllChildren
+                | Win32WindowHost.RdwUpdateNow);
+        }
+
+        EnsureContained(hwnd, generation);
     }
 
     /// <summary>
@@ -900,6 +955,7 @@ public sealed class ObsWindowHostService : IDisposable
         IntPtr hwnd;
         int width;
         int height;
+        long generation;
         lock (stateLock)
         {
             if (state != ObsHostState.Embedded || obsHwnd == IntPtr.Zero)
@@ -910,6 +966,10 @@ public sealed class ObsWindowHostService : IDisposable
             hwnd = obsHwnd;
             width = lastEmbedWidth;
             height = lastEmbedHeight;
+            // Captured WITH the snapshot (#182): see ResizeTo — the
+            // move/redraw/contain below revalidate this generation
+            // immediately before their Win32 calls.
+            generation = embedGeneration;
 
             // Containment clamp — same invariant as ResizeTo: the moved rect
             // must stay inside the owner window, and the stored rect must be
@@ -921,12 +981,31 @@ public sealed class ObsWindowHostService : IDisposable
             lastEmbedHeight = height;
         }
 
-        _ = Win32WindowHost.MoveWindow(hwnd, x, y, width, height, repaint: true);
-        _ = Win32WindowHost.RedrawWindow(
-            hwnd, IntPtr.Zero, IntPtr.Zero,
-            Win32WindowHost.RdwInvalid | Win32WindowHost.RdwErase | Win32WindowHost.RdwAllChildren
-            | Win32WindowHost.RdwUpdateNow);
-        EnsureContained(hwnd);
+        // Generation check + MoveWindow under stateLock with a post-move
+        // recheck before RedrawWindow/EnsureContained (#128/#182): a Park
+        // landing after the snapshot above aborts as Parked instead of
+        // moving/redrawing/clipping the minimized window.
+        lock (stateLock)
+        {
+            if (!IsEmbedSnapshotCurrentLocked(generation))
+            {
+                return;
+            }
+
+            _ = Win32WindowHost.MoveWindow(hwnd, x, y, width, height, repaint: true);
+
+            if (!IsEmbedSnapshotCurrentLocked(generation))
+            {
+                return;
+            }
+
+            _ = Win32WindowHost.RedrawWindow(
+                hwnd, IntPtr.Zero, IntPtr.Zero,
+                Win32WindowHost.RdwInvalid | Win32WindowHost.RdwErase | Win32WindowHost.RdwAllChildren
+                | Win32WindowHost.RdwUpdateNow);
+        }
+
+        EnsureContained(hwnd, generation);
     }
 
     /// <summary>
@@ -1816,21 +1895,35 @@ public sealed class ObsWindowHostService : IDisposable
     /// as soon as the window is contained without it, and whenever the window
     /// is detached back to the desktop. Region coordinates are relative to
     /// the window's client origin, which for the chrome-stripped WS_POPUP
-    /// window is its top-left corner. When <paramref name="generation"/> is
-    /// supplied (the health tick's snapshot), the snapshot is revalidated
-    /// immediately before the clip is applied/cleared and the apply is
-    /// atomic under <c>stateLock</c> (#128) — a Park landing mid-tick must
-    /// never leave the minimized window clipped, nor stale clip fields
-    /// committed over the Park's clear. Embed/resize/move callers pass no
-    /// generation and keep the previous behavior.
+    /// window is its top-left corner. The generation snapshot is revalidated
+    /// at entry and immediately before the clip is applied/cleared, and the
+    /// apply is atomic under <c>stateLock</c> (#128) — a Park landing
+    /// mid-ensure must never leave the minimized window clipped, nor stale
+    /// clip fields committed over the Park's clear. Callers holding a
+    /// snapshot (health tick, embed core, resize/move — #182) pass it; a
+    /// caller that passes none captures the generation HERE at entry
+    /// (aborting at once unless still Embedded), so no path ever ensures
+    /// containment without a generation guard.
     /// </summary>
     private void EnsureContained(IntPtr hwnd, long? generation = null)
     {
-        if (generation.HasValue)
+        lock (stateLock)
         {
-            lock (stateLock)
+            if (generation.HasValue)
             {
                 if (!IsEmbedSnapshotCurrentLocked(generation.Value))
+                {
+                    return;
+                }
+            }
+            else
+            {
+                // Capture-at-entry fallback (#182): snapshot the current
+                // generation — a Park that already landed leaves the host
+                // Parked, which IsEmbedSnapshotCurrentLocked then rejects
+                // at every recheck below if it lands mid-ensure.
+                generation = embedGeneration;
+                if (state != ObsHostState.Embedded)
                 {
                     return;
                 }

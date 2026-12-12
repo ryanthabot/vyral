@@ -262,6 +262,186 @@ public class ObsParkMidTickHealthPathTests
     }
 
     // ---------------------------------------------------------------------
+    // #182 (follow-up to #175/#128): the non-health callers of
+    // EnsureContained — ResizeTo/MoveTo (and the embed core tail) — pass NO
+    // generation, leaving the same stale-clip/move window #128 closed on
+    // the healthy tick. Park landing between ResizeTo's stateLock snapshot
+    // and its MoveWindow/RedrawWindow, or between EnsureContained's reads
+    // and its SetWindowRgn commit, must abort as Parked: no redraw paint,
+    // no clip region, no stale clip-tracking fields on the parked window.
+    // ---------------------------------------------------------------------
+
+    [Fact]
+    public void ParkDuringResizeToMove_NoRedrawOrClipAfterPark()
+    {
+        var service = NewService(out string root);
+        FakeWindows? windows = null;
+        try
+        {
+            windows = FakeWindows.Create(obsX: 100, obsY: 100, obsW: 400, obsH: 300, ownerW: 1600, ownerH: 900);
+            Assert.True(IsWindow(windows.ObsHwnd), $"precondition: fake OBS window must be a real window (creation error: {windows.CreationError})");
+            Assert.True(IsWindow(windows.OwnerHwnd), $"precondition: fake owner window must be a real window (creation error: {windows.CreationError})");
+
+            SeedEmbedded(service, windows, x: 100, y: 100, w: 400, h: 300);
+            long generationBefore = (long)GetPrivateField(service, "embedGeneration")!;
+
+            int parkStarted = 0;
+            windows.OnObsWindowPosChanging = () =>
+            {
+                if (Interlocked.Exchange(ref parkStarted, 1) == 0)
+                {
+                    service.Park();
+                }
+            };
+
+            service.ResizeTo(800, 600);
+
+            Assert.True(parkStarted == 1,
+                $"precondition: mid-MoveWindow Park must have fired (parkStarted={parkStarted}, state={service.GetStatus().State})");
+            Assert.True((long)GetPrivateField(service, "embedGeneration")! > generationBefore,
+                "precondition: Park must have bumped the embed generation");
+
+            string dump =
+                $"paintsAfterPark={windows.PaintsAfterPark}, " +
+                $"state={service.GetStatus().State}, iconic={IsIconic(windows.ObsHwnd)}, " +
+                $"clippedToOwner={GetPrivateField(service, "clippedToOwner")}, " +
+                $"windowRegionKind={WindowRegionKind(windows.ObsHwnd)}";
+
+            Assert.Equal(ObsHostState.Parked, service.GetStatus().State);
+            Assert.True(IsIconic(windows.ObsHwnd), "parked window must stay minimized: " + dump);
+            // ResizeTo's RedrawWindow is issued entirely AFTER Park returned
+            // (MoveWindow had already returned); on the unfixed code — no
+            // generation captured, check released before MoveWindow — it
+            // paints the parked window.
+            Assert.True(windows.PaintsAfterPark == 0, "ResizeTo must not redraw the parked window after Park: " + dump);
+            Assert.False((bool)GetPrivateField(service, "clippedToOwner")!, "parked window must not be clip-tracked: " + dump);
+            Assert.True(WindowRegionKind(windows.ObsHwnd) is 0 or 1, $"parked window must carry no clip region: {dump}");
+        }
+        finally
+        {
+            windows?.Dispose();
+            service.Dispose();
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    public void ParkDuringResizeEnsureClip_NoStaleClipFields()
+    {
+        var service = NewService(out string root);
+        FakeWindows? windows = null;
+        try
+        {
+            // Owner 500x450; OBS window 800x600 at (100,100) spills past it
+            // and REFUSES the contained size, so ResizeTo's EnsureContained
+            // clips it — the #128 contain straddle, driven through ResizeTo
+            // (which passes no generation) instead of the health tick.
+            windows = FakeWindows.Create(obsX: 100, obsY: 100, obsW: 800, obsH: 600, ownerW: 500, ownerH: 450);
+            Assert.True(IsWindow(windows.ObsHwnd), $"precondition: fake OBS window must be a real window (creation error: {windows.CreationError})");
+            Assert.True(IsWindow(windows.OwnerHwnd), $"precondition: fake owner window must be a real window (creation error: {windows.CreationError})");
+
+            SeedEmbedded(service, windows, x: 100, y: 100, w: 800, h: 600);
+            windows.RefuseSizeChanges = true;
+            long generationBefore = (long)GetPrivateField(service, "embedGeneration")!;
+
+            // ResizeTo phase paints once (RedrawWindow after the refused
+            // move). EnsureContained's SetWindowRgn runs AFTER that paint;
+            // park on the first window-pos notification following it, which
+            // is EnsureContained's own clip taking effect.
+            int paintCount = 0;
+            windows.OnObsPaint = () => { _ = Interlocked.Increment(ref paintCount); };
+
+            int parkStarted = 0;
+            windows.OnObsWindowPosChanged = () =>
+            {
+                if (Volatile.Read(ref paintCount) >= 1
+                    && Interlocked.Exchange(ref parkStarted, 1) == 0)
+                {
+                    service.Park();
+                }
+            };
+
+            service.ResizeTo(400, 350);
+
+            Assert.True(parkStarted == 1,
+                $"precondition: mid-ensure Park must have fired (parkStarted={parkStarted}, state={service.GetStatus().State})");
+            Assert.True((long)GetPrivateField(service, "embedGeneration")! > generationBefore,
+                "precondition: Park must have bumped the embed generation");
+
+            string dump =
+                $"paintsAfterPark={windows.PaintsAfterPark}, paintCount={paintCount}, " +
+                $"state={service.GetStatus().State}, iconic={IsIconic(windows.ObsHwnd)}, " +
+                $"clippedToOwner={GetPrivateField(service, "clippedToOwner")}, " +
+                $"windowRegionKind={WindowRegionKind(windows.ObsHwnd)}";
+
+            Assert.Equal(ObsHostState.Parked, service.GetStatus().State);
+            Assert.True(IsIconic(windows.ObsHwnd), "parked window must stay minimized: " + dump);
+            // On the unfixed code EnsureContained receives no generation, so
+            // after Park clears the clip fields mid-SetWindowRgn it commits
+            // clippedToOwner=true over the Parked state and leaves the clip
+            // region on the minimized window.
+            Assert.False((bool)GetPrivateField(service, "clippedToOwner")!, "parked window must not be clip-tracked: " + dump);
+            Assert.True(WindowRegionKind(windows.ObsHwnd) is 0 or 1, $"parked window must carry no clip region: {dump}");
+        }
+        finally
+        {
+            windows?.Dispose();
+            service.Dispose();
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    public void ParkDuringMoveToMove_NoRedrawOrClipAfterPark()
+    {
+        var service = NewService(out string root);
+        FakeWindows? windows = null;
+        try
+        {
+            windows = FakeWindows.Create(obsX: 100, obsY: 100, obsW: 400, obsH: 300, ownerW: 1600, ownerH: 900);
+            Assert.True(IsWindow(windows.ObsHwnd), $"precondition: fake OBS window must be a real window (creation error: {windows.CreationError})");
+            Assert.True(IsWindow(windows.OwnerHwnd), $"precondition: fake owner window must be a real window (creation error: {windows.CreationError})");
+
+            SeedEmbedded(service, windows, x: 100, y: 100, w: 400, h: 300);
+            long generationBefore = (long)GetPrivateField(service, "embedGeneration")!;
+
+            int parkStarted = 0;
+            windows.OnObsWindowPosChanging = () =>
+            {
+                if (Interlocked.Exchange(ref parkStarted, 1) == 0)
+                {
+                    service.Park();
+                }
+            };
+
+            service.MoveTo(200, 200);
+
+            Assert.True(parkStarted == 1,
+                $"precondition: mid-MoveWindow Park must have fired (parkStarted={parkStarted}, state={service.GetStatus().State})");
+            Assert.True((long)GetPrivateField(service, "embedGeneration")! > generationBefore,
+                "precondition: Park must have bumped the embed generation");
+
+            string dump =
+                $"paintsAfterPark={windows.PaintsAfterPark}, " +
+                $"state={service.GetStatus().State}, iconic={IsIconic(windows.ObsHwnd)}, " +
+                $"clippedToOwner={GetPrivateField(service, "clippedToOwner")}, " +
+                $"windowRegionKind={WindowRegionKind(windows.ObsHwnd)}";
+
+            Assert.Equal(ObsHostState.Parked, service.GetStatus().State);
+            Assert.True(IsIconic(windows.ObsHwnd), "parked window must stay minimized: " + dump);
+            Assert.True(windows.PaintsAfterPark == 0, "MoveTo must not redraw the parked window after Park: " + dump);
+            Assert.False((bool)GetPrivateField(service, "clippedToOwner")!, "parked window must not be clip-tracked: " + dump);
+            Assert.True(WindowRegionKind(windows.ObsHwnd) is 0 or 1, $"parked window must carry no clip region: {dump}");
+        }
+        finally
+        {
+            windows?.Dispose();
+            service.Dispose();
+            DeleteRoot(root);
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Fake top-level windows on the CALLING thread (same pattern as
     // ObsParkStickyRegressionTests.FakeWindows), extended with:
     //  - WM_WINDOWPOSCHANGING hook (MoveWindow's pre-application notice),
