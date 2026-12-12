@@ -125,30 +125,159 @@ public sealed class HueLightsClient(
         }
     }
 
+    /// <summary>
+    /// Batch power switch with mid-batch partial-state handling
+    /// (issue #191): pre-batch power is snapshotted per light
+    /// (best-effort), an abort/failure between lights restores every
+    /// already-switched light to its pre-batch power, remaining lights
+    /// are never attempted, and the result counts switched / restored /
+    /// not-attempted honestly — it never claims "Lights on/off." for a
+    /// batch that did not complete.
+    /// </summary>
     public async Task<string> SetPowerAsync(bool on, CancellationToken ct = default, bool settingsManualTest = false)
     {
         var (bridgeIp, appKey, lightIds) = await config().ConfigureAwait(false);
         if (!IsConfigured(bridgeIp, appKey)) return UnconfiguredMessage;
+
+        // Partial-state tracking (issue #191): every light actually
+        // switched is recorded with its pre-batch power so a mid-batch
+        // abort/failure can restore exactly those lights and report
+        // honest switched/restored/not-attempted counts. Declared
+        // outside the try so the catch path can restore too.
+        var toggled = new List<(string Id, bool? PriorOn)>();
+        var total = 0;
         try
         {
             var targets = await ResolveTargetsAsync(bridgeIp!, appKey!, lightIds, ct, settingsManualTest).ConfigureAwait(false);
             if (targets.Count == 0) return NoLightsSelectedMessage;
+            total = targets.Count;
 
-            var body = on ? "{\"on\":true}" : "{\"on\":false}";
+            // Snapshot each target's pre-batch power BEFORE any toggle
+            // (best-effort: a failed snapshot read records an unknown
+            // prior instead of failing a batch that previously needed
+            // no reads at all — see TryGetPriorOnAsync).
+            var priors = new List<(string Id, bool? PriorOn)>(targets.Count);
             foreach (var id in targets)
             {
+                priors.Add((id, await TryGetPriorOnAsync(bridgeIp!, appKey!, id, ct).ConfigureAwait(false)));
+            }
+
+            var body = on ? "{\"on\":true}" : "{\"on\":false}";
+            foreach (var (id, priorOn) in priors)
+            {
                 // Same mid-effect kill as the flash loop (issue #139): a
-                // provider flip between lights stops the remaining toggles.
+                // provider flip between lights stops the remaining
+                // toggles. Lights already switched are restored to their
+                // pre-batch power (issue #191) — never silently left
+                // half-applied, and the counts say exactly what happened.
                 if (await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } abortReason)
-                    return $"⚠️ Hue power switch stopped — {abortReason}.";
+                {
+                    var (restored, restoreFailures, unknownPriors) =
+                        await RestoreToggledPowerAsync(bridgeIp!, appKey!, toggled).ConfigureAwait(false);
+                    return PowerStoppedMessage(abortReason, toggled.Count, total, restored, restoreFailures, unknownPriors);
+                }
                 await PutStateAsync(bridgeIp!, appKey!, id, body, ct).ConfigureAwait(false);
+                toggled.Add((id, priorOn));
             }
             return on ? "💡 Lights on." : "💡 Lights off.";
         }
         catch (Exception ex)
         {
-            return $"❌ Hue power switch failed: {ex.Message}";
+            // Failure mid-batch gets the same partial-state honesty:
+            // restore the lights already switched, then report counts
+            // alongside the failure — never a bare failure that hides a
+            // half-applied batch.
+            var message = $"❌ Hue power switch failed: {ex.Message}";
+            if (toggled.Count > 0)
+            {
+                var (restored, restoreFailures, unknownPriors) =
+                    await RestoreToggledPowerAsync(bridgeIp!, appKey!, toggled).ConfigureAwait(false);
+                message += PartialCountsSuffix(toggled.Count, total, restored, restoreFailures, unknownPriors);
+            }
+            return message;
         }
+    }
+
+    /// <summary>
+    /// Best-effort pre-batch power snapshot for one light (issue #191):
+    /// the light's current <c>on</c> state, or null when it cannot be
+    /// read (bridge error, malformed/absent state, cancellation during
+    /// the read). null means "previous state unknown" — such a light,
+    /// if switched before an abort, is left as switched and counted as
+    /// such instead of guessed at.
+    /// </summary>
+    private async Task<bool?> TryGetPriorOnAsync(string bridgeIp, string appKey, string id, CancellationToken ct)
+    {
+        try
+        {
+            var state = await GetStateAsync(bridgeIp, appKey, id, ct).ConfigureAwait(false);
+            if (state.ValueKind == JsonValueKind.Object
+                && state.TryGetProperty("on", out var onEl)
+                && (onEl.ValueKind == JsonValueKind.True || onEl.ValueKind == JsonValueKind.False))
+            {
+                return onEl.ValueKind == JsonValueKind.True;
+            }
+            return null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Restores every already-toggled light to its pre-batch power
+    /// (issue #191), mirroring the flash finally-restore: no caller ct
+    /// (restore runs even while unwinding a cancellation), one light's
+    /// failed restore never blocks the remaining restores. Lights whose
+    /// prior state was unknown are left as switched and counted
+    /// separately. Returns (restored, failures, unknownPriors).
+    /// </summary>
+    private async Task<(int Restored, int Failures, int UnknownPriors)> RestoreToggledPowerAsync(
+        string bridgeIp, string appKey, IReadOnlyList<(string Id, bool? PriorOn)> toggled)
+    {
+        var restored = 0;
+        var failures = 0;
+        var unknown = 0;
+        foreach (var (id, priorOn) in toggled)
+        {
+            if (priorOn is null)
+            {
+                unknown++;
+                continue;
+            }
+            try
+            {
+                var restoreBody = priorOn.Value ? "{\"on\":true}" : "{\"on\":false}";
+                await PutStateAsync(bridgeIp, appKey, id, restoreBody, CancellationToken.None).ConfigureAwait(false);
+                restored++;
+            }
+            catch (Exception)
+            {
+                failures++;
+            }
+        }
+        return (restored, failures, unknown);
+    }
+
+    /// <summary>Honest mid-batch stop report (issue #191): switched/restored/not-attempted counts, never a success claim.</summary>
+    private static string PowerStoppedMessage(
+        string abortReason, int switched, int total, int restored, int restoreFailures, int unknownPriors) =>
+        $"⚠️ Hue power switch stopped — {abortReason}." +
+        PartialCountsSuffix(switched, total, restored, restoreFailures, unknownPriors);
+
+    /// <summary>Shared partial-batch count tail for the stop/failure reports (issue #191).</summary>
+    private static string PartialCountsSuffix(
+        int switched, int total, int restored, int restoreFailures, int unknownPriors)
+    {
+        var suffix =
+            $" {switched} of {total} light(s) switched before the stop; " +
+            $"{restored} restored to their previous state; {total - switched} not attempted.";
+        if (restoreFailures > 0)
+            suffix += $" ({restoreFailures} restore(s) failed)";
+        if (unknownPriors > 0)
+            suffix += $" ({unknownPriors} switched light(s) left as switched — previous state unknown)";
+        return suffix;
     }
 
     public async Task<List<LightInfo>> GetLightsAsync(CancellationToken ct = default)

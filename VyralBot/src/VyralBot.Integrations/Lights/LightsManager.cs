@@ -36,6 +36,9 @@ public sealed record LightsConfig(
 /// also reaches a Hue flash already running: the Hue client is handed a
 /// live provider check it polls between toggles (issue #139), so saving
 /// None mid-flash stops further toggles and restores the pre-flash state.
+/// The poll is provider-only on the hot path when a
+/// <c>providerProbe</c> is wired (issue #191) — a single-key read, never
+/// the full snapshot re-read per ≤50ms delay slice.
 /// <see cref="CheckGateAsync"/> is the non-consuming peek the Discord
 /// command path runs before audit/publish so its reply can honestly say
 /// "blocked" (with the reason) instead of claiming a gated-off effect
@@ -56,7 +59,8 @@ public sealed record LightsConfig(
 public sealed class LightsManager(
     Func<Task<LightsConfig>> config,
     HttpMessageHandler? handler = null,
-    IStreamLiveRegistry? liveRegistry = null) : ILightsClient
+    IStreamLiveRegistry? liveRegistry = null,
+    Func<Task<string>>? providerProbe = null) : ILightsClient
 {
     public const string NotConfiguredMessage =
         "⚠️ Lights are not configured (pick a provider in Settings → Stream FX).";
@@ -245,7 +249,29 @@ public sealed class LightsManager(
          liveRegistry.IsLive("YouTube"));
 
     private static bool IsProvider(LightsConfig snapshot, string provider) =>
-        string.Equals((snapshot.Provider ?? string.Empty).Trim(), provider, StringComparison.OrdinalIgnoreCase);
+        IsProviderName(snapshot.Provider, provider);
+
+    private static bool IsProviderName(string? provider, string name) =>
+        string.Equals((provider ?? string.Empty).Trim(), name, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Mid-effect abort check (issue #191): the Hue client's shouldAbort
+    /// polls this between toggles and in ≤50ms slices of long flash
+    /// delays. When a lightweight provider-only probe is wired (the
+    /// production composition root passes a single-key config read) the
+    /// hot path reads only the provider — never the full lights snapshot
+    /// (12 KV reads incl. DPAPI secret unwraps). Without a probe it
+    /// falls back to the full config read, preserving the original
+    /// semantics: abort unless the provider is still Hue (Provider=None
+    /// above all). A faulting probe faults the caller fail-closed (the
+    /// Hue client aborts + restores on any abort-check exception).
+    /// </summary>
+    private async Task<bool> ShouldAbortMidEffectAsync() =>
+        !IsProviderName(
+            providerProbe is not null
+                ? await providerProbe().ConfigureAwait(false)
+                : (await config().ConfigureAwait(false)).Provider,
+            "HUE");
 
     private ILightsClient? CreateClient(LightsConfig snapshot)
     {
@@ -255,14 +281,11 @@ public sealed class LightsManager(
                 return new HueLightsClient(
                     () => Task.FromResult((snapshot.HueBridgeIp, snapshot.HueAppKey, snapshot.HueLightIds ?? [])),
                     handler,
-                    // Mid-flash kill (issue #139): re-read the live provider
-                    // between toggles; saving anything other than Hue
-                    // (Provider=None above all) aborts the running flash.
-                    shouldAbort: async () =>
-                    {
-                        var live = await config().ConfigureAwait(false);
-                        return !IsProvider(live, "HUE");
-                    });
+                    // Mid-flash kill (issue #139), cheapened (issue #191):
+                    // probe the live provider between toggles — provider-
+                    // only on the hot path when wired; saving anything
+                    // other than Hue (Provider=None above all) aborts.
+                    shouldAbort: ShouldAbortMidEffectAsync);
             case "WEBHOOK":
                 return new WebhookLightsClient(
                     () => Task.FromResult((snapshot.WebhookUrl ?? string.Empty, snapshot.WebhookToken)),

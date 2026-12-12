@@ -32,6 +32,18 @@ public static class StreamEffectPayloads
     public const string AuditPrefix = "streamfx:";
 
     /// <summary>
+    /// Generic blocked reason when the lights gate check itself faults
+    /// (issue #191): the raw exception message is NEVER echoed into the
+    /// chat reply. Exception text routinely embeds credential/path/URL
+    /// material (connection URLs with user-info or tokens, local file
+    /// paths, a Hue app key sitting in a URL path segment — none of
+    /// which ScrubUrlTokens-style redaction can reliably strip), so the
+    /// only safe chat-bound reason is this generic one. The effect still
+    /// fails closed: blocked, nothing published, nothing audited.
+    /// </summary>
+    public const string GateCheckFailedMessage = "⚠️ Lights gate check failed.";
+
+    /// <summary>
     /// Anchored stream-effect detection for non-Discord platforms: the message
     /// must start (after leading whitespace) with a ! or . prefix followed by
     /// a token-boundary verb from <see cref="Verbs"/> (case-insensitive).
@@ -198,11 +210,13 @@ public static class StreamEffectPayloads
             {
                 blocked = await lightsGateCheck(verb).ConfigureAwait(false);
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 // Fail closed: an unchecked effect must not be reported as
-                // triggered, and publishes/audits nothing.
-                blocked = $"⚠️ Lights gate check failed: {ex.Message}";
+                // triggered, and publishes/audits nothing. The exception
+                // text is not echoed (issue #191) — it may embed secrets,
+                // paths or URLs; chat gets the generic reason only.
+                blocked = GateCheckFailedMessage;
             }
 
             if (!string.IsNullOrWhiteSpace(blocked))

@@ -10,9 +10,9 @@ LIFX cloud style).
 
 ## Source Files
 - `src/VyralBot.Integrations/Lights/ILightsClient.cs` — provider contract; every method returns a user-facing result string and never throws; also carries the default `CheckGateAsync` guardrail preflight (null = no block) that `LightsManager` overrides for the Discord command path
-- `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power); polls an injected live abort check between flash toggles (and in ≤50ms slices of the inter-cycle delay) so a mid-flash provider kill stops the loop and restores
+- `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power); polls an injected live abort check between flash toggles (and in ≤50ms slices of the inter-cycle delay) so a mid-flash provider kill stops the loop and restores; a mid-SetPower abort/failure likewise restores every already-switched light to its pre-batch power and reports switched/restored/not-attempted counts (issue #191)
 - `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token
-- `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the flash debounce lock (one flash loop at a time — concurrent triggers are dropped, not queued); **enforces the device guardrails** (Provider=None kill — including aborting a Hue flash already running, via a live provider check handed to the Hue client — offline gate, per-action flash cooldown, SetPower debounce, Settings-test exemption — see **Device guardrails** below) for every gated entry point, since they all funnel through this singleton; its `CheckGateAsync` peek is the non-consuming preflight the Discord dispatch runs before audit/publish
+- `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the flash debounce lock (one flash loop at a time — concurrent triggers are dropped, not queued); **enforces the device guardrails** (Provider=None kill — including aborting a Hue flash already running, via a live provider check handed to the Hue client that probes the provider only (single-key read) on the hot path, never the full snapshot per ≤50ms delay slice (issue #191) — offline gate, per-action flash cooldown, SetPower debounce, Settings-test exemption — see **Device guardrails** below) for every gated entry point, since they all funnel through this singleton; its `CheckGateAsync` peek is the non-consuming preflight the Discord dispatch runs before audit/publish
 - `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`
 - `src/VyralBot.UI/Services/StreamEffectSubscriber.cs` — EventBus subscriber: `StreamEffectEvent` → `ILightsClient` / `IStreamDeckService`; started once at app startup, never throws
 - `src/VyralBot.Core/Services/StreamEffects/` — `StreamEffectEvent`, `StreamEffectPayloads` (verb list, anchored `TryMatchVerb` detection, the pinned Discord-only reply, and the pinned ⛔ blocked reply for gate-refused lights verbs), `StreamEffectCommandRouter` (`!flashlights` requires Mod, `!lightson`/`!lightsoff` require SeniorMod, `!streamdeck` requires Admin — see Discord gating below; audited to ModActions; Discord mod channels only; both entry points expose a `LightsGateCheck` seam the composition root wires to the lights gate). On Twitch/Kick/YouTube the same verbs never fire: the unified chat handler replies once (`'!<verb>' runs only in Discord mod channels.`) and publishes/audits nothing
@@ -95,6 +95,15 @@ LIFX cloud style).
    reports `⚠️ Hue flash stopped — provider changed mid-effect; previous
    light state restored.` and issues no further flash toggles (the webhook
    provider is a single POST, so there is no loop to abort there).
+   **Mid-SetPower partial state (issue #191)**: the batch snapshots each
+   light's pre-batch power (best-effort) before toggling; if the kill
+   lands mid-batch (or a PUT fails mid-batch), already-switched lights
+   are restored to their pre-batch power, remaining lights are never
+   attempted, and the result counts honestly — e.g. `⚠️ Hue power switch
+   stopped — provider changed mid-effect. 1 of 3 light(s) switched before
+   the stop; 1 restored to their previous state; 2 not attempted.` Restore
+   failures and unknown-prior lights (left as switched) are counted in
+   the same message; a partial batch never claims "Lights on/off."
    The Hue bridge answers HTTP 200 with an error array
    (`[{"error":{"type":1,"description":"unauthorized user"}}]`) for a wrong app
    key or a rejected state, so `HueLightsClient` parses Hue error arrays on
@@ -124,6 +133,13 @@ Defaults are the PM-decided #89 values (2026-12-12).
   inter-cycle delay), so saving None mid-flash stops further toggles
   promptly, restores the pre-flash state, and reports the stop instead
   of "Flashed". A failed abort check fails closed (aborts + restores).
+  Since issue #191 the poll itself is a **provider-only probe** (the
+  composition root wires `StreamEffectsConfigService.GetProviderAsync`,
+  one KV key): the full snapshot — 12 reads including DPAPI secret
+  unwraps — is read only when an effect starts, never per delay slice.
+  The same probe gates each SetPower toggle, and a mid-batch kill
+  restores the already-switched lights per their pre-batch snapshot
+  (see **Error handling**).
 - **Offline gate**: chat/workflow/deck effects fire only when at least
   one of Twitch/Kick/YouTube is live per `IStreamLiveRegistry`
   (`LightsConfig.RequireLive`, default true; fail-closed when no registry
@@ -199,7 +215,10 @@ TrialMod may run none of these four verbs):
   not configured (kill switch None/unrecognised), offline, flash cooldown
   (`wait Ns`), power debounced, effect already running, `No lights
   selected…` (empty Hue allow-list), Hue/webhook not configured, or
-  `Lights gate check failed: …` when the check itself faults (fail-closed).
+  `Lights gate check failed.` when the check itself faults (fail-closed;
+  since issue #191 the raw exception text is never echoed into chat — it
+  may embed credential/path/URL material, including a Hue app key in a
+  URL path segment — so only this generic reason reaches Discord).
   Blocked runs publish **no event and write no audit row** — never an
   audit-as-executed. `streamdeck` is exempt (the gate covers lights only).
   Execution still re-gates in `LightsManager`, so workflow/deck triggers
@@ -318,3 +337,13 @@ with zero events, zero audit rows and zero provider requests; live +
 configured positive control still triggers and audits; `streamdeck`
 never gate-blocked; a throwing gate fails closed), and the
 `CheckGateAsync` peek consuming no cooldown window.
+`tests/VyralBot.UI.Tests/StreamEffectFollowUp191Tests.cs` — the issue #191
+follow-ups from the PR #183 review: the delay hot path polls the
+provider-only probe and performs zero full-snapshot reads while still
+aborting promptly on the kill; a provider flip gated mid-SetPower batch
+restores the toggled light to its pre-batch power, never attempts the
+remaining lights, and reports switched/restored/not-attempted counts;
+and a gate check throwing an exception laden with credential/path/URL
+material produces only the generic `Lights gate check failed.` blocked
+reason in chat (no secrets, paths or URLs), with nothing published or
+audited.

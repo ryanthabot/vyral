@@ -522,7 +522,11 @@ public partial class App : Application
                             FlashCooldownSeconds: s.FlashCooldownSeconds,
                             PowerDebounceMs: s.PowerDebounceMs);
                     },
-                    liveRegistry: sp.GetService<VyralBot.Core.Services.StreamStatus.IStreamLiveRegistry>()));
+                    liveRegistry: sp.GetService<VyralBot.Core.Services.StreamStatus.IStreamLiveRegistry>(),
+                    // Provider-only hot-path probe (issue #191): single-key
+                    // read for the mid-effect abort check, never the full
+                    // snapshot (with its DPAPI unwraps) per ≤50ms slice.
+                    providerProbe: () => sp.GetRequiredService<StreamEffectsConfigService>().GetProviderAsync()));
                 // Core-side lights seam for the workflow lights_flash /
                 // lights_power nodes: adapts the SAME ILightsClient singleton
                 // above, so workflow triggers share its provider config and
