@@ -37,6 +37,11 @@ namespace VyralBot.UI.Tests;
 /// 7. UnembedToDesktop on a dead non-zero handle must still do the
 ///    detached bookkeeping Park does (IsDetachedByUser, ReadyToEmbed,
 ///    generation bump, StatusChanged); a zero handle stays a no-op.
+/// Issue #67 probe:
+/// 8. A Park raised from ANOTHER thread during Embedded delivery
+///    (snapshotting Parked with a newer sequence, then blocking on the
+///    delivery lock) must supersede the embed — EmbedIntoAsync must not
+///    report success after the Park snapshot exists.
 /// </summary>
 public class ObsEmbedLifecycleLeakTests
 {
@@ -492,6 +497,136 @@ public class ObsEmbedLifecycleLeakTests
                 "an Embedded StatusChanged reached a subscriber after Parked — StatusChanged delivery " +
                 "is not serialized in state/generation order across the revalidation gap");
             Assert.Equal(ObsHostState.Parked, service.GetStatus().State);
+        }
+        finally
+        {
+            windows?.Dispose();
+            service.Dispose();
+            DeleteRoot(root);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Issue #67: cross-thread Park during Embedded delivery
+    // ---------------------------------------------------------------------
+
+    [Fact]
+    public async Task ParkFromAnotherThreadDuringEmbeddedDelivery_SupersedesEmbed()
+    {
+        var service = NewService(out string root);
+        FakeWindows? windows = null;
+        Task? parkTask = null;
+        try
+        {
+            windows = FakeWindows.Create();
+            Assert.True(IsWindow(windows.ObsHwnd), $"precondition: fake OBS window must be a real window (creation error: {windows.CreationError})");
+            Assert.True(IsWindow(windows.OwnerHwnd), $"precondition: fake owner window must be a real window (creation error: {windows.CreationError})");
+
+            SetPrivateField(service, "obsHwnd", windows.ObsHwnd);
+            SetPrivateField(service, "processId", Environment.ProcessId);
+            SetPrivateField(service, "state", ObsHostState.ReadyToEmbed);
+
+            var statuses = new List<ObsHostStatus>();
+            var statusesGate = new object();
+
+            // FIRST subscriber: on the Embedded delivery (which runs on the
+            // EMBED thread, under statusChangedLock), raise Park from a
+            // DIFFERENT thread — as tab-leave on the UI thread does — and
+            // hold this delivery open until that Park has snapshotted its
+            // Parked state (newer sequence, generation bumped) and is
+            // blocked trying to deliver it. The #62 re-entrant suppression
+            // cannot fire here: lastDeliveredNotificationSequence was set
+            // to the Embedded snapshot's own sequence before handlers ran,
+            // and the Park delivery cannot update it while blocked.
+            int parkStarted = 0;
+            using var parkThreadStarted = new ManualResetEventSlim();
+            service.StatusChanged += status =>
+            {
+                if (status.State == ObsHostState.Embedded
+                    && Interlocked.Exchange(ref parkStarted, 1) == 0)
+                {
+                    // The fake OBS window lives on THIS (the embed) thread,
+                    // so a cross-thread Park would SendMessage into a
+                    // thread blocked right here in this handler — in
+                    // production the real obs64 window is pumped by obs64's
+                    // own process thread and cannot deadlock this way.
+                    // Destroying the fake window first (same thread) routes
+                    // Park through its dead-handle bookkeeping branch,
+                    // which still snapshots Parked with a newer sequence
+                    // and bumps the generation before blocking on the
+                    // delivery lock — exactly the interleaving under test.
+                    windows!.Dispose();
+                    parkTask = Task.Run(() =>
+                    {
+                        parkThreadStarted.Set();
+                        service.Park();
+                    });
+                    Assert.True(
+                        parkThreadStarted.Wait(TimeSpan.FromSeconds(10)),
+                        "precondition: the Park thread must start while Embedded delivery is held open");
+
+                    // Wait only until the Park SNAPSHOT exists — observing
+                    // Parked via GetStatus (which takes stateLock, free
+                    // during delivery) proves Park's stateLock block has
+                    // exited, i.e. the Parked snapshot was taken and its
+                    // delivery is now contending for statusChangedLock.
+                    // Never wait for parkTask to COMPLETE: its delivery
+                    // blocks on the lock this very delivery holds, so
+                    // waiting for completion would deadlock. This gate is
+                    // condition-driven (no sleeps): the interleaving is
+                    // exact, not timing-based.
+                    Assert.True(
+                        SpinWait.SpinUntil(
+                            () => service.GetStatus().State == ObsHostState.Parked,
+                            TimeSpan.FromSeconds(10)),
+                        "precondition: the cross-thread Park must snapshot Parked " +
+                        "while Embedded delivery is held open");
+                }
+            };
+
+            // SECOND subscriber: records what a real consumer observes.
+            service.StatusChanged += status =>
+            {
+                lock (statusesGate)
+                {
+                    statuses.Add(status);
+                }
+            };
+
+            Task embed = service.EmbedIntoAsync(windows.OwnerHwnd, 200, 200, 700, 500);
+
+            // The Park snapshot (newer sequence + bumped generation) already
+            // existed before Embedded delivery finished, so the embed is
+            // superseded: reporting success here is the bug — the caller
+            // (ObsWindowEmbedHost.OnEmbedSucceeded) activates the host and
+            // unsubscribes, so the subsequently delivered Parked never
+            // deactivates it and it stays syncing over the parked window.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => embed.WaitAsync(TimeSpan.FromSeconds(15)));
+
+            Assert.NotNull(parkTask);
+            await parkTask!.WaitAsync(TimeSpan.FromSeconds(15));
+
+            Assert.Equal(1, parkStarted);
+            Assert.Equal(ObsHostState.Parked, service.GetStatus().State);
+
+            List<ObsHostStatus> observed;
+            lock (statusesGate)
+            {
+                observed = new List<ObsHostStatus>(statuses);
+            }
+
+            int parkedIndex = observed.FindIndex(s => s.State == ObsHostState.Parked);
+            Assert.True(
+                parkedIndex >= 0,
+                $"precondition: the cross-thread Park must have been delivered (statuses: {string.Join(", ", observed.Select(s => s.State))})");
+
+            int staleEmbeddedIndex = observed.FindIndex(
+                parkedIndex + 1, s => s.State == ObsHostState.Embedded);
+            Assert.True(
+                staleEmbeddedIndex < 0,
+                "an Embedded StatusChanged reached a subscriber after Parked — StatusChanged delivery " +
+                "is not serialized in state/generation order across the revalidation gap");
         }
         finally
         {

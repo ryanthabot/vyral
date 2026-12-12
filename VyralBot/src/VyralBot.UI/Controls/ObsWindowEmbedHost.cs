@@ -444,6 +444,18 @@ public sealed class ObsWindowEmbedHost : HwndHost
 
     private void OnEmbedSucceeded(ObsWindowHostService current, int x, int y, int width, int height)
     {
+        // A Park from another thread may have landed after EmbedIntoAsync's
+        // own post-delivery revalidation (#67): its Parked delivery would
+        // then reach this host only to find it already active and
+        // unsubscribed. Re-check the live state at activation — when the
+        // service is no longer Embedded (Parked/detached/exited), stay
+        // inactive and unhooked instead of syncing over the parked window.
+        if (current.GetStatus().State != ObsHostState.Embedded)
+        {
+            SetIsActive(false);
+            return;
+        }
+
         // EmbedIntoAsync already placed the window at this rect — seed the throttle
         // cache so the first layout pass does not redundantly MoveWindow.
         lastSyncX = x;
