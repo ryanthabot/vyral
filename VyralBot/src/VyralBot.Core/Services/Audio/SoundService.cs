@@ -20,6 +20,11 @@ public class SoundService : ISoundService
     private readonly string _globalDirectory = Path.Combine(AppContext.BaseDirectory, "wwwroot", "sounds");
     private string _soundsDirectory;
 
+    // Upper bound on dedupe suffixes tried by UploadSoundAsync, so a library
+    // planted with many unusable (e.g. escaping-link) candidates terminates
+    // with ArgumentException instead of spinning.
+    private const int MaxDedupeAttempts = 100;
+
     public SoundService(
         ILogger<SoundService> logger,
         IDataService dataService,
@@ -177,17 +182,38 @@ public class SoundService : ISoundService
         // If file exists, append number to avoid overwrite
         if (File.Exists(destPath))
         {
+            var requestedFileName = fileName;
             var nameWithoutExt = Path.GetFileNameWithoutExtension(fileName);
             var extension = Path.GetExtension(fileName);
-            var counter = 1;
+            var foundCandidate = false;
 
-            do
+            for (var counter = 1; counter <= MaxDedupeAttempts; counter++)
             {
-                fileName = $"{nameWithoutExt}_{counter}{extension}";
-                // Deduped name is built from the validated plain name above, so it always resolves.
-                destPath = ResolveSoundPath(fileName)!;
-                counter++;
-            } while (File.Exists(destPath));
+                var candidateFileName = $"{nameWithoutExt}_{counter}{extension}";
+                // A deduped name built from the validated plain name does not
+                // always resolve: an existing candidate entry can be a
+                // symlink/junction escaping the library, which the resolver
+                // rejects with null (#106). Treat that as "candidate
+                // unusable" and advance to the next suffix instead of
+                // dereferencing/copying through a null path.
+                var candidatePath = ResolveSoundPath(candidateFileName);
+                if (candidatePath is null || File.Exists(candidatePath))
+                {
+                    continue;
+                }
+
+                fileName = candidateFileName;
+                destPath = candidatePath;
+                foundCandidate = true;
+                break;
+            }
+
+            if (!foundCandidate)
+            {
+                throw new ArgumentException(
+                    $"Invalid sound file name: '{requestedFileName}'. Sound names must be plain file names inside the sounds library.",
+                    nameof(fileName));
+            }
         }
 
         await Task.Run(() => File.Copy(sourceFilePath, destPath));
