@@ -165,6 +165,18 @@ stored row can never mint points through a negative penalty) and
 corrects the value before it is persisted). Pinned by
 `tests/VyralBot.UI.Tests/Issue196DepositMirrorAndPenaltyValidationTests.cs`.
 
+**Follow-ups (issue #213).** Each `DepositAsync`/`WithdrawAsync` now uses
+exactly one settings snapshot per operation: `GetBankSettingsAsync` carries
+`CurrencyName` from the same pre-transfer read that feeds the cap/penalty/
+cooldown math, and the success replies use it instead of a trailing
+`GetSettingsAsync` re-read after the transfer lands (which could swap
+values mid-operation; the #196 both-legs checked semantics are unchanged).
+The write-seam penalty correction also now notifies the bound UI:
+`CurrencySetting.BankWithdrawalPenalty` raises `PropertyChanged` when
+sanitized in place, so the Bank & Decay tab cannot keep showing the stale
+out-of-range entry. Pinned by
+`tests/VyralBot.UI.Tests/Issue213TrailingSettingsAndPenaltyNotifyTests.cs`.
+
 ## Watchtime behavior
 
 - Accrual is per `(username, platform)` row; Discord **never** accrues

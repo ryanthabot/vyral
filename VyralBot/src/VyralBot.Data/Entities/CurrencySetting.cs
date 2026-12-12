@@ -1,9 +1,11 @@
+using System.ComponentModel;
+
 namespace VyralBot.Data.Entities;
 
 /// <summary>
 /// Currency system configuration settings.
 /// </summary>
-public class CurrencySetting
+public class CurrencySetting : INotifyPropertyChanged
 {
     public string Id { get; set; } = Guid.NewGuid().ToString();
     public string CurrencyName { get; set; } = "Points";
@@ -76,7 +78,36 @@ public class CurrencySetting
     public bool BankEnabled { get; set; }
     public double BankInterestRate { get; set; } = 1.0; // % daily
     public int BankMaxBalance { get; set; } = 1000000;
-    public double BankWithdrawalPenalty { get; set; } // % penalty
+
+    private double _bankWithdrawalPenalty;
+
+    /// <summary>
+    /// % penalty. The one <see cref="CurrencySetting"/> property mutated
+    /// outside the UI: <c>CurrencyService.SaveSettingsAsync</c> sanitizes
+    /// an out-of-range value in place on the caller's (bound) settings
+    /// object before persisting (issue #196 write seam). Raising
+    /// <see cref="PropertyChanged"/> here (issue #213) is what lets the
+    /// nested WPF binding <c>Settings.BankWithdrawalPenalty</c> in
+    /// CurrencyView.xaml refresh to the clamped value instead of showing
+    /// the stale out-of-range entry. No notification when the value is
+    /// unchanged, so an in-range save stays silent.
+    /// </summary>
+    public double BankWithdrawalPenalty // % penalty
+    {
+        get => _bankWithdrawalPenalty;
+        set
+        {
+            // Equals (not ==) so NaN-over-NaN counts as unchanged, matching
+            // the standard SetProperty no-change semantics.
+            if (Equals(_bankWithdrawalPenalty, value))
+                return;
+            _bankWithdrawalPenalty = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(BankWithdrawalPenalty)));
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
     public int BankWithdrawalCooldownMinutes { get; set; }
 
     // Phase 7: Transfer Tax
