@@ -143,7 +143,14 @@ the public internet:
   CGNAT `100.64/10`, `0/8`, documentation/benchmark/multicast/reserved
   ranges, IPv6 ULA/link-local/site-local, and v4-mapped/NAT64/6to4 forms
   embedding a non-public IPv4 are refused. A mixed public+private DNS answer
-  is refused outright. Literal-IP hosts skip DNS.
+  is refused outright. Literal-IP hosts skip DNS. Exotic IPv4 spellings
+  (decimal/octal/hex/short forms — `2130706433`, `0177.0.0.1`, `0x7f.0.0.1`,
+  `127.1`) are normalised by `System.Uri` and classified by the resulting
+  canonical address; the trailing-dot form of a literal (`127.0.0.1.`,
+  `0x7f.0.0.1.`) is classified by parsing the dot-trimmed host, so it can
+  never slip past the literal check into resolver-dependent handling.
+  Public addresses in exotic spellings stay allowed (normalised safely);
+  a trailing-dot *hostname* (`example.com.`) resolves as before.
 - **Redirects are manual** (max `MaxRedirects` = 5 hops, `307/308` preserve
   method+body, `303`/`301`+`302`-POST downgrade to GET) and each hop —
   including every redirect target — is re-validated before it is sent.
@@ -163,7 +170,13 @@ the public internet:
 - **Status semantics.** Only 2xx succeeds. Non-2xx (incl. a redirect with no
   `Location`) fails the node to its error branch — but `{http_status}` and
   the capped body are stored first, so an error handler can inspect them.
-  Error messages use a user-info-stripped URL.
+  Error messages use a redacted URL — user-info, query string and fragment
+  stripped (a `?token=...` in a substituted URL must never reach the error
+  branch, logs or chat) — and transport/resolver exception text embedded in
+  a message is scrubbed the same way, since it can contain the full URL.
+  The invalid-URL message echoes only the redacted form as well. CRLF or
+  whitespace substituted into the *host* makes the URL invalid (blocked);
+  in the *path* it is percent-encoded by `Uri`, never sent raw.
 
 Breaking change, by design: flows that used this block to call LAN-only
 endpoints (Hue bridge, Home Assistant, router admin, `localhost` APIs) now

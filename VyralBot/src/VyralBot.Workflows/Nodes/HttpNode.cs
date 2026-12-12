@@ -184,7 +184,7 @@ public class HttpRequestNode : INode
 
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
             (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-            return NodeResult.Fail($"'{url}' is not a valid absolute http(s) URL");
+            return NodeResult.Fail($"'{RedactUrlText(url)}' is not a valid absolute http(s) URL");
 
         // Headers: split the configured lines first, then substitute each half
         // separately (and strip CR/LF from the result) so a variable value
@@ -326,7 +326,10 @@ public class HttpRequestNode : INode
         catch (Exception ex)
         {
             // Transport errors (incl. a blocked connect from the backstop) land here.
-            return NodeResult.Fail($"HTTP request to '{SafeUrl(uri)}' failed: {FlattenMessage(ex)}");
+            // Exception text can embed the full request URL (query included), so
+            // scrub it the same way SafeUrl scrubs the echoed URL.
+            return NodeResult.Fail(
+                $"HTTP request to '{SafeUrl(uri)}' failed: {ScrubMessage(FlattenMessage(ex), uri)}");
         }
         finally
         {
@@ -380,9 +383,9 @@ public class HttpRequestNode : INode
         if (string.IsNullOrWhiteSpace(host))
             return $"Blocked URL '{SafeUrl(uri)}': the URL has no host.";
 
-        if (IPAddress.TryParse(host, out var literal))
+        if (TryParseLiteralAddress(host, out var literal))
         {
-            return IsPublicAddress(literal)
+            return IsPublicAddress(literal!)
                 ? null
                 : $"Blocked URL for host '{host}': '{literal}' is a non-public IP address. " +
                   "HTTP Request only allows public (internet) addresses.";
@@ -399,7 +402,7 @@ public class HttpRequestNode : INode
         }
         catch (Exception ex)
         {
-            return $"Could not resolve host '{host}': {ex.Message}";
+            return $"Could not resolve host '{host}': {ScrubMessage(ex.Message, uri)}";
         }
 
         if (addresses is null || addresses.Length == 0)
@@ -577,9 +580,174 @@ public class HttpRequestNode : INode
     private static string StripCrLf(string value)
         => value.Replace('\r', ' ').Replace('\n', ' ');
 
-    /// <summary>URI for messages/logs with any user-info (potential credentials) removed.</summary>
+    /// <summary>
+    /// Parses a host as a literal IP address, including exotic spellings
+    /// (decimal/octal/hex/short IPv4 forms, which <see cref="Uri"/> and
+    /// <see cref="IPAddress"/> already normalise) and the trailing-dot FQDN
+    /// form of a literal ("127.0.0.1.", "0x7f.0.0.1."), which Uri keeps
+    /// verbatim: without the trim those hosts would skip the literal check
+    /// and be classified by whatever the resolver makes of them. A
+    /// trailing-dot *hostname* ("example.com.") does not parse either way
+    /// and still goes through normal resolution untouched.
+    /// </summary>
+    private static bool TryParseLiteralAddress(string host, out IPAddress? address)
+    {
+        if (IPAddress.TryParse(host, out var parsed))
+        {
+            address = parsed;
+            return true;
+        }
+
+        var trimmed = host.TrimEnd('.');
+        if (trimmed.Length != host.Length && IPAddress.TryParse(trimmed, out parsed))
+        {
+            address = parsed;
+            return true;
+        }
+
+        address = null;
+        return false;
+    }
+
+    /// <summary>
+    /// URI for messages/logs with user-info (potential credentials), the
+    /// query string and the fragment removed — a "?token=..." must never
+    /// reach a node's error branch, a workflow log, or chat output.
+    /// </summary>
     private static string SafeUrl(Uri uri)
-        => new UriBuilder(uri) { UserName = string.Empty, Password = string.Empty }.Uri.ToString();
+    {
+        var safe = new UriBuilder(uri)
+        {
+            UserName = string.Empty,
+            Password = string.Empty,
+            Query = string.Empty,
+            Fragment = string.Empty
+        }.Uri.ToString();
+
+        // Non-http(s) URIs (only ever echoed here, e.g. a blocked ftp redirect)
+        // treat '?'/'#' as literal path characters, so Uri.Query/Fragment stay
+        // empty and the delimiters survive percent-encoded. Cut there too —
+        // this is a display string, so truncating a legitimately encoded '?'
+        // in a path segment is harmless.
+        int cut = IndexOfEncodedDelimiter(safe);
+        return cut >= 0 ? safe[..cut] : safe;
+    }
+
+    private static int IndexOfEncodedDelimiter(string text)
+    {
+        int query = text.IndexOf("%3F", StringComparison.OrdinalIgnoreCase);
+        int fragment = text.IndexOf("%23", StringComparison.OrdinalIgnoreCase);
+        return query < 0 ? fragment : fragment < 0 ? query : Math.Min(query, fragment);
+    }
+
+    /// <summary>
+    /// Redacted echo of a URL string that failed to parse (so no Uri is
+    /// available): cut at the first '?'/'#', strip any user-info and CR/LF.
+    /// </summary>
+    private static string RedactUrlText(string value)
+    {
+        int cut = value.IndexOfAny(new[] { '?', '#' });
+        int encodedCut = IndexOfEncodedDelimiter(value);
+        if (encodedCut >= 0 && (cut < 0 || encodedCut < cut))
+            cut = encodedCut;
+        var text = cut >= 0 ? value[..cut] : value;
+
+        int schemeEnd = text.IndexOf("://", StringComparison.Ordinal);
+        if (schemeEnd >= 0)
+        {
+            int start = schemeEnd + 3;
+            int slash = text.IndexOf('/', start);
+            int authorityEnd = slash >= 0 ? slash : text.Length;
+            int at = text.LastIndexOf('@', authorityEnd - 1);
+            if (at >= start)
+                text = text[..start] + text[(at + 1)..];
+        }
+
+        return StripCrLf(text);
+    }
+
+    /// <summary>
+    /// Removes secrets from free text (typically an exception message) that
+    /// may embed a URL: first the known request URI's exact forms, query and
+    /// fragment, then — generically, so redirect targets are covered too —
+    /// user-info/query/fragment inside any remaining "scheme://" token.
+    /// Non-URL text is left untouched.
+    /// </summary>
+    private static string ScrubMessage(string message, Uri uri)
+    {
+        if (string.IsNullOrEmpty(message))
+            return message;
+
+        var scrubbed = message;
+        var safe = SafeUrl(uri);
+        if (scrubbed.Contains(uri.AbsoluteUri, StringComparison.Ordinal) &&
+            !string.Equals(uri.AbsoluteUri, safe, StringComparison.Ordinal))
+            scrubbed = scrubbed.Replace(uri.AbsoluteUri, safe, StringComparison.Ordinal);
+        var display = uri.ToString();
+        if (scrubbed.Contains(display, StringComparison.Ordinal) &&
+            !string.Equals(display, safe, StringComparison.Ordinal))
+            scrubbed = scrubbed.Replace(display, safe, StringComparison.Ordinal);
+        if (uri.Query.Length > 0)
+            scrubbed = scrubbed.Replace(uri.Query, string.Empty, StringComparison.Ordinal);
+        if (uri.Fragment.Length > 0)
+            scrubbed = scrubbed.Replace(uri.Fragment, string.Empty, StringComparison.Ordinal);
+
+        return ScrubUrlTokens(scrubbed);
+    }
+
+    private static string ScrubUrlTokens(string text)
+    {
+        if (!text.Contains("://", StringComparison.Ordinal))
+            return text;
+
+        var builder = new StringBuilder(text.Length);
+        int i = 0;
+        while (i < text.Length)
+        {
+            int scheme = text.IndexOf("://", i, StringComparison.Ordinal);
+            if (scheme < 0)
+            {
+                builder.Append(text, i, text.Length - i);
+                break;
+            }
+
+            int tokenStart = scheme;
+            while (tokenStart > i && !IsTokenBoundary(text[tokenStart - 1]))
+                tokenStart--;
+            builder.Append(text, i, tokenStart - i);
+            int authorityStart = scheme + 3;
+            int tokenEnd = authorityStart;
+            while (tokenEnd < text.Length && !IsTokenBoundary(text[tokenEnd]))
+                tokenEnd++;
+
+            builder.Append(RedactUrlToken(text[tokenStart..tokenEnd]));
+            i = tokenEnd;
+        }
+
+        return builder.ToString();
+    }
+
+    // Note: '[' and ']' are deliberately NOT boundaries — a bracketed IPv6
+    // authority ("https://[::1]/…?token=") must stay inside the token so its
+    // query is scrubbed too.
+    private static bool IsTokenBoundary(char c)
+        => char.IsWhiteSpace(c) || c is '"' or '\'' or '(' or ')' or '<' or '>' or ',' or ';';
+
+    /// <summary>Strips user-info, query and fragment from one "scheme://…" token.</summary>
+    private static string RedactUrlToken(string token)
+    {
+        int cut = token.IndexOfAny(new[] { '?', '#' });
+        int encodedCut = IndexOfEncodedDelimiter(token);
+        if (encodedCut >= 0 && (cut < 0 || encodedCut < cut))
+            cut = encodedCut;
+        var text = cut >= 0 ? token[..cut] : token;
+
+        int start = text.IndexOf("://", StringComparison.Ordinal) + 3;
+        int slash = text.IndexOf('/', start);
+        int authorityEnd = slash >= 0 ? slash : text.Length;
+        int at = text.LastIndexOf('@', authorityEnd - 1);
+        return at >= start ? text[..start] + text[(at + 1)..] : text;
+    }
 
     private static string FlattenMessage(Exception ex)
     {
