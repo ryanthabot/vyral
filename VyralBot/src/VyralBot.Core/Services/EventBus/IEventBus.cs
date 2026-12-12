@@ -48,10 +48,16 @@ public interface IEventBus
     /// <see cref="SubscribeAsync{TEvent}"/> eventually completes successfully,
     /// its subscription is unsubscribed automatically, so a fake that
     /// registers after an await cannot leave an orphaned subscription the
-    /// caller holds no ID for (issue #113). The registration can still be
-    /// live briefly between the fake registering and that roll-back running;
-    /// implementors that must never register speculatively should override
-    /// <c>Subscribe</c> with a synchronous core instead of relying on this.
+    /// caller holds no ID for (issue #113). The handler is also gated
+    /// (issue #147): <see cref="SubscribeAsync{TEvent}"/> receives a wrapper
+    /// that forwards to <paramref name="handler"/> only once the call has
+    /// completed synchronously and successfully, just before this method
+    /// returns its ID — so a speculative registration cannot fire between
+    /// the fake registering and the roll-back running, nor ever on the
+    /// faulted/cancelled/null-task paths where no ID exists to roll back
+    /// with. Implementors that must never register speculatively should
+    /// still override <c>Subscribe</c> with a synchronous core instead of
+    /// relying on this.
     /// </remarks>
     /// <typeparam name="TEvent">The event type to subscribe to.</typeparam>
     /// <param name="handler">Handler function to process events.</param>
@@ -60,13 +66,33 @@ public interface IEventBus
     {
         ArgumentNullException.ThrowIfNull(handler);
 
-        var task = SubscribeAsync(handler);
+        // Gate the speculative registration (issue #147): SubscribeAsync is
+        // handed a wrapper that stays muted until the flag below is set,
+        // which happens only after a synchronously-completed success, just
+        // before the ID is returned. Every other path — still in flight
+        // (rolled back below), faulted/cancelled (synchronously or after an
+        // await), a null task, or a synchronous throw out of SubscribeAsync
+        // itself — leaves the flag clear, so a handler the implementor
+        // registered speculatively can never fire for a subscription the
+        // caller was never given. A one-element array boxes the flag so the
+        // wrapper lambda can take its address for Volatile.Read.
+        var handlerEnabled = new int[1];
+        Func<TEvent, Task> gatedHandler = e =>
+            Volatile.Read(ref handlerEnabled[0]) != 0
+                ? handler(e)
+                : Task.CompletedTask;
+
+        var task = SubscribeAsync(gatedHandler);
         if (task?.IsCompleted == true)
         {
             // Already completed (successfully, faulted, or cancelled):
             // GetResult cannot block here, and it rethrows the original
-            // exception rather than wrapping it.
-            return task.GetAwaiter().GetResult();
+            // exception rather than wrapping it. Only success reaches the
+            // enable below; a fault/cancel rethrow leaves the gate muted,
+            // so a handler registered before the fault never fires.
+            var subscriptionId = task.GetAwaiter().GetResult();
+            Volatile.Write(ref handlerEnabled[0], 1);
+            return subscriptionId;
         }
 
         // Fail fast — but do not orphan. The SubscribeAsync call above is
@@ -77,9 +103,11 @@ public interface IEventBus
         // BEFORE throwing: when the in-flight task completes successfully,
         // unsubscribe its ID. ExecuteSynchronously runs the roll-back inline
         // on the completing thread, minimising the window in which the
-        // speculative registration is live. A faulted/cancelled task
-        // registered nothing we own an ID for; observe its exception so it
-        // cannot surface as unobserved. The caller has already been told
+        // speculative registration is present in the implementor's registry
+        // (the gate above already keeps it from firing during that window).
+        // A faulted/cancelled task owns no ID to roll back with; observe its
+        // exception so it cannot surface as unobserved — the gate keeps any
+        // handler it registered muted forever. The caller has already been told
         // (by the throw below) that this subscription does not exist, so a
         // failing roll-back Unsubscribe is swallowed here rather than
         // escaping on some unrelated thread.
@@ -98,7 +126,7 @@ public interface IEventBus
                         // Best-effort roll-back; see above.
                     }
                 }
-                else if (completed.IsFaulted)
+                else if (completed.IsFaulted || completed.IsCanceled)
                 {
                     _ = completed.Exception;
                 }

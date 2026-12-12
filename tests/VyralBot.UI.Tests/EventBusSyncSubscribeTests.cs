@@ -355,6 +355,277 @@ public class EventBusSyncSubscribeTests
         Assert.Equal(0, fake.SubscriptionCount);
     }
 
+    // ------------------------------------------------------------------
+    // Issue #147 (Part A): gating the speculative registration.
+    //
+    // The default Subscribe wraps the caller's handler so a registration
+    // made by an in-flight SubscribeAsync that Subscribe has already
+    // rejected (NotSupportedException) can never fire: not during the
+    // roll-back window before the in-flight task settles, and not ever
+    // after it faults/cancels/returns null (those paths own no ID, so no
+    // roll-back Unsubscribe is possible there). Only a synchronously
+    // completed SubscribeAsync enables the wrapped handler, just before
+    // Subscribe returns its ID.
+    // ------------------------------------------------------------------
+
+    private enum SpeculativeOutcome
+    {
+        SucceedAfterGate,
+        FaultAfterGate,
+        CancelAfterGate,
+        SyncCancelled,
+        SyncFaulted,
+        NullTask,
+    }
+
+    /// <summary>
+    /// Legacy fake that registers the handler it was given immediately and
+    /// then settles however <paramref name="outcome"/> says, controlled by
+    /// <see cref="Gate"/> so "during the window" assertions are deterministic
+    /// (no depends-on-timing sleeps in the arrange/act phase).
+    /// </summary>
+    private sealed class SpeculativeFakeBus(SpeculativeOutcome outcome) : IEventBus
+    {
+        private readonly Dictionary<Type, List<(Guid Id, Delegate Handler)>> _subscriptions = new();
+        private int _settled;
+
+        public TaskCompletionSource Gate { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool RegistrationCompleted { get; private set; }
+
+        public bool Settled => Volatile.Read(ref _settled) != 0;
+
+        public int SubscriptionCount => _subscriptions.Values.Sum(list => list.Count);
+
+        private Guid Register<TEvent>(Func<TEvent, Task> handler)
+            where TEvent : IEvent
+        {
+            var id = Guid.NewGuid();
+            if (!_subscriptions.TryGetValue(typeof(TEvent), out var handlers))
+            {
+                handlers = new List<(Guid, Delegate)>();
+                _subscriptions[typeof(TEvent)] = handlers;
+            }
+
+            handlers.Add((id, handler));
+            RegistrationCompleted = true;
+            return id;
+        }
+
+        public async Task PublishAsync<TEvent>(TEvent @event, CancellationToken cancellationToken = default)
+            where TEvent : IEvent
+        {
+            if (!_subscriptions.TryGetValue(typeof(TEvent), out var handlers))
+            {
+                return;
+            }
+
+            foreach (var (_, handler) in handlers.ToList())
+            {
+                await (Task)handler.DynamicInvoke(@event)!;
+            }
+        }
+
+        public Task<Guid> SubscribeAsync<TEvent>(Func<TEvent, Task> handler, CancellationToken cancellationToken = default)
+            where TEvent : IEvent
+        {
+            ArgumentNullException.ThrowIfNull(handler);
+            switch (outcome)
+            {
+                case SpeculativeOutcome.SyncCancelled:
+                    Register(handler);
+                    return Task.FromCanceled<Guid>(new CancellationToken(true));
+                case SpeculativeOutcome.SyncFaulted:
+                    Register(handler);
+                    return Task.FromException<Guid>(
+                        new InvalidOperationException("sync registration fault"));
+                case SpeculativeOutcome.NullTask:
+                    Register(handler);
+                    return null!;
+                default:
+                    return CompleteAfterGateAsync(handler);
+            }
+        }
+
+        private async Task<Guid> CompleteAfterGateAsync<TEvent>(Func<TEvent, Task> handler)
+            where TEvent : IEvent
+        {
+            var id = Register(handler);
+            try
+            {
+                await Gate.Task.ConfigureAwait(false);
+                switch (outcome)
+                {
+                    case SpeculativeOutcome.FaultAfterGate:
+                        throw new InvalidOperationException("registration faulted after the gate");
+                    case SpeculativeOutcome.CancelAfterGate:
+                        throw new TaskCanceledException("registration cancelled after the gate");
+                    default:
+                        return id;
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref _settled, 1);
+            }
+        }
+
+        public void Unsubscribe(Guid subscriptionId)
+        {
+            foreach (var handlers in _subscriptions.Values)
+            {
+                handlers.RemoveAll(entry => entry.Id == subscriptionId);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Subscribe_SpeculativeRegistrationSucceedingLater_HandlerMutedDuringRollBackWindow()
+    {
+        var fakeImpl = new SpeculativeFakeBus(SpeculativeOutcome.SucceedAfterGate);
+        IEventBus fake = fakeImpl;
+        var received = 0;
+
+        Assert.Throws<NotSupportedException>(
+            () => fake.Subscribe<TestEvent>(e =>
+            {
+                received++;
+                return Task.CompletedTask;
+            }));
+        Assert.True(fakeImpl.RegistrationCompleted);
+
+        // The registration is live in the fake right now, but the in-flight
+        // SubscribeAsync has not settled and Subscribe already rejected it:
+        // the speculative handler must not fire during the roll-back window.
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 1 });
+        Assert.Equal(0, received);
+
+        fakeImpl.Gate.SetResult();
+        await WaitUntilAsync(() => fakeImpl.SubscriptionCount == 0);
+        Assert.Equal(0, fakeImpl.SubscriptionCount);
+
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 2 });
+        Assert.Equal(0, received);
+    }
+
+    [Fact]
+    public async Task Subscribe_SpeculativeRegistrationFaultingLater_HandlerNeverFires()
+    {
+        var fakeImpl = new SpeculativeFakeBus(SpeculativeOutcome.FaultAfterGate);
+        IEventBus fake = fakeImpl;
+        var received = 0;
+
+        Assert.Throws<NotSupportedException>(
+            () => fake.Subscribe<TestEvent>(e =>
+            {
+                received++;
+                return Task.CompletedTask;
+            }));
+
+        // During the window, before the fault lands.
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 1 });
+        Assert.Equal(0, received);
+
+        fakeImpl.Gate.SetResult();
+        await WaitUntilAsync(() => fakeImpl.Settled);
+        Assert.True(fakeImpl.Settled);
+        await Task.Delay(200);
+
+        // After the fault there is no ID to roll back with, so only the gate
+        // can keep this handler silent — forever.
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 2 });
+        Assert.Equal(0, received);
+    }
+
+    [Fact]
+    public async Task Subscribe_SpeculativeRegistrationCancellingLater_HandlerNeverFires()
+    {
+        var fakeImpl = new SpeculativeFakeBus(SpeculativeOutcome.CancelAfterGate);
+        IEventBus fake = fakeImpl;
+        var received = 0;
+
+        Assert.Throws<NotSupportedException>(
+            () => fake.Subscribe<TestEvent>(e =>
+            {
+                received++;
+                return Task.CompletedTask;
+            }));
+
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 1 });
+        Assert.Equal(0, received);
+
+        fakeImpl.Gate.SetResult();
+        await WaitUntilAsync(() => fakeImpl.Settled);
+        Assert.True(fakeImpl.Settled);
+        await Task.Delay(200);
+
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 2 });
+        Assert.Equal(0, received);
+    }
+
+    [Fact]
+    public async Task Subscribe_SynchronouslyCancelledTask_ThrowsCancellationAndHandlerNeverFires()
+    {
+        var fakeImpl = new SpeculativeFakeBus(SpeculativeOutcome.SyncCancelled);
+        IEventBus fake = fakeImpl;
+        var received = 0;
+
+        // A synchronously-completed (cancelled) SubscribeAsync surfaces its
+        // original cancellation from Subscribe, not NotSupportedException.
+        Assert.ThrowsAny<OperationCanceledException>(
+            () => fake.Subscribe<TestEvent>(e =>
+            {
+                received++;
+                return Task.CompletedTask;
+            }));
+
+        // The fake registered before returning the cancelled task, but no ID
+        // was ever handed out, so the handler must stay gated off.
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 1 });
+        Assert.Equal(0, received);
+    }
+
+    [Fact]
+    public async Task Subscribe_SynchronouslyFaultedTask_ThrowsOriginalFaultAndHandlerNeverFires()
+    {
+        var fakeImpl = new SpeculativeFakeBus(SpeculativeOutcome.SyncFaulted);
+        IEventBus fake = fakeImpl;
+        var received = 0;
+
+        var ex = Assert.Throws<InvalidOperationException>(
+            () => fake.Subscribe<TestEvent>(e =>
+            {
+                received++;
+                return Task.CompletedTask;
+            }));
+        Assert.Contains("sync registration fault", ex.Message);
+
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 1 });
+        Assert.Equal(0, received);
+    }
+
+    [Fact]
+    public async Task Subscribe_NullTaskFromSubscribeAsync_HandlerNeverFires()
+    {
+        var fakeImpl = new SpeculativeFakeBus(SpeculativeOutcome.NullTask);
+        IEventBus fake = fakeImpl;
+        var received = 0;
+
+        // A broken fake returning a null task: Subscribe still fails fast
+        // with NotSupportedException (it cannot return an ID), and the
+        // handler the fake registered before returning null must not fire.
+        Assert.Throws<NotSupportedException>(
+            () => fake.Subscribe<TestEvent>(e =>
+            {
+                received++;
+                return Task.CompletedTask;
+            }));
+
+        await fake.PublishAsync(new TestEvent { Source = "test", Value = 1 });
+        Assert.Equal(0, received);
+    }
+
     [Fact]
     public void MainViewModel_Constructor_UsesSyncSubscribeWithoutBlocking()
     {
