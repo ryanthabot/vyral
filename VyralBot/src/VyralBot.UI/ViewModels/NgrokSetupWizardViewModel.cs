@@ -423,7 +423,6 @@ public partial class NgrokSetupWizardViewModel : BaseOAuthSetupViewModel
             StatusMessage = $"⏳ Testing webhook endpoint: {publicUrl}";
             TestMessageStatus = StatusMessage;
 
-            // Test health endpoint
             await Task.Delay(1000);
 
             using var httpClient = new System.Net.Http.HttpClient
@@ -431,9 +430,17 @@ public partial class NgrokSetupWizardViewModel : BaseOAuthSetupViewModel
                 Timeout = TimeSpan.FromSeconds(10)
             };
 
-            var response = await httpClient.GetAsync($"{publicUrl}/webhooks/health");
+            // Reachability probe through the tunnel: /webhooks/health is a
+            // loopback-only surface now (the tunnel host gate answers 403 for
+            // it), so probe the signature branch instead — a POST carrying no
+            // Kick signature headers is answered 401 by the signature
+            // middleware, which proves the tunnel forwards to Kestrel without
+            // publishing any event. A dead tunnel answers anything but 401.
+            var response = await httpClient.PostAsync(
+                $"{publicUrl}/webhooks/kick",
+                new System.Net.Http.StringContent("{}", System.Text.Encoding.UTF8, "application/json"));
 
-            if (response.IsSuccessStatusCode)
+            if ((int)response.StatusCode == 401)
             {
                 StatusMessage = $"✓ All tests passed! Tunnel: {publicUrl}";
                 TestMessageStatus = StatusMessage;

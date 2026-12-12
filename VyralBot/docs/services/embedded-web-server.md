@@ -12,7 +12,7 @@ off by default, PIN-paired device tokens).
 | Route | Method | Auth | Notes |
 |---|---|---|---|
 | `/webhooks/kick` | POST | RSA-SHA256 signature (`KickWebhookValidationMiddleware`) | Publishes Kick platform events to `IEventBus` (bot actions, currency). |
-| `/webhooks/health` | GET | none | Static health JSON. |
+| `/webhooks/health` | GET | loopback Host only (403 via tunnel, see below) | Static health JSON. |
 | `/api/status` | GET | Bearer token (`ControlApiAuthMiddleware`) | Uptime, platform connections/live flags, OBS state, restream state+stats, viewer counts. |
 | `/api/stats/today` | GET | Bearer token | Event counts by type+platform since local midnight (from `IStatisticsService`). |
 | `/api/events/test` | POST | Bearer token | Fires a canned test event via `TestEventPublisher` — the exact payloads of the Event Testing page. Body: `{"type":"twitch.follow","username":"...","message":"..."}` (≤16 KB). |
@@ -63,6 +63,33 @@ gate applies identically (the middleware is host-agnostic), and CORS remains
 `Access-Control-Allow-Origin` is ever emitted, so browsers cannot read
 responses cross-origin even with a valid token.
 
+## Tunnel host gate (`/webhooks/kick` + `/api` only)
+
+The socket binds loopback only, but ngrok forwards the **whole port** under
+its public hostname — so loopback bind alone never kept tunnel visitors away
+from the loopback-only surfaces above (`/chatfeed/data`,
+`/leaderboard/data`, `/songs/*`, `/audio-ws`, `/sounds/*`, static pages).
+`TunnelHostGateMiddleware` is the first middleware in the embedded pipeline
+(also in the standalone `Program.cs` host) and decides on the request's
+`Host` authority alone (forwarding headers are ignored, so
+`X-Forwarded-Host: localhost` spoofing gains nothing):
+
+- **Loopback Host** (`localhost` any casing/port/trailing dot, 127.0.0.0/8,
+  `::1`, or no authority at all from an HTTP/1.0 client) — untouched; local
+  OBS behaviour is unchanged.
+- **Any other Host** (the tunnel's public hostname) — only
+  `/webhooks/kick` (segment match, then the RSA signature check) and `/api`
+  (segment match, then the Bearer check) pass; **everything else is 403**
+  `{"error":"forbidden_host"}` before static files, routing or `/audio-ws`
+  can run. Dot segments (`/api/../chatfeed/data`, %-encoded included) and
+  backslashes are refused even on the allowed branches so an allowed prefix
+  cannot traverse into a loopback-only surface.
+
+Consequence for the app's own probes: `GET /webhooks/health` is loopback-only
+now — the settings page's TEST HEALTH button opens the loopback URL, and the
+ngrok setup wizard verifies the tunnel by POSTing an unsigned `{}` to
+`/webhooks/kick` and expecting the signature middleware's 401.
+
 ## Webhook pipeline (order matters)
 
 For `POST /webhooks/kick`, `KickWebhookValidationMiddleware` enforces, in order:
@@ -83,9 +110,9 @@ warning (KI-19).
 The controller maps malformed JSON to **400** (not 500) and all other failures
 to a generic 500 string — no stack traces or paths in responses.
 
-Middleware order in the embedded host: metrics → websockets → static files →
-routing → **ControlApiAuthMiddleware** → KickWebhookValidationMiddleware →
-controllers → `/audio-ws` map.
+Middleware order in the embedded host: metrics → **TunnelHostGateMiddleware**
+→ websockets → static files → routing → **ControlApiAuthMiddleware** →
+KickWebhookValidationMiddleware → controllers → `/audio-ws` map.
 
 ## audio-ws
 

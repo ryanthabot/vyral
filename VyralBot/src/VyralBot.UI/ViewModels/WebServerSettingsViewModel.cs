@@ -426,9 +426,15 @@ public partial class WebServerSettingsViewModel : ViewModelBase
         {
             try
             {
+                // TEST HEALTH targets the loopback health endpoint directly:
+                // /webhooks/health is loopback-only since the tunnel host gate
+                // (issue #86) — the public tunnel hostname may only reach
+                // /webhooks/kick and /api, so opening it via the tunnel would
+                // just show the gate's 403.
+                var healthPort = Port > 0 ? Port : 5000;
                 var psi = new System.Diagnostics.ProcessStartInfo
                 {
-                    FileName = $"{PublicUrl}/webhooks/health",
+                    FileName = $"http://localhost:{healthPort}/webhooks/health",
                     UseShellExecute = true
                 };
                 await _processManager.StartProcessAsync(psi);

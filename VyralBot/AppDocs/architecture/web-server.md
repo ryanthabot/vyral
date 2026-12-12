@@ -38,6 +38,7 @@ Twitch and YouTube do **not** use this stack — Twitch receives events over an 
 4. **Middleware order** (order matters):
 
 ```csharp
+_app.UseMiddleware<TunnelHostGateMiddleware>();              // tunnel-host gate (below)
 _app.UseWebSockets();                                        // /audio-ws upgrade
 _app.UseStaticFiles();                                       // wwwroot: audio.html, /sounds/*
 _app.UseRouting();
@@ -45,6 +46,8 @@ _app.UseMiddleware<KickWebhookValidationMiddleware>();       // signature gate f
 _app.UseMiddleware<ControlApiAuthMiddleware>();              // Bearer gate for every /api path
 _app.MapControllers();                                       // WebhooksController + ApiController
 ```
+
+The `TunnelHostGateMiddleware` entry is the ngrok containment gate (issue #86): the socket binds loopback only, but the tunnel forwards the **whole port** under its public hostname, so tunnel visitors could otherwise reach every loopback-only surface (`/chatfeed/data`, `/leaderboard/data`, `/songs/*`, `/audio-ws`, `/sounds/*`, static pages) that controllers trust because of the loopback bind. The gate reads the request `Host` authority (forwarding headers ignored): a loopback Host (`localhost`, 127.0.0.0/8, `::1`, or no authority) passes untouched, while any other Host may only reach `/webhooks/kick` (then signature-checked) and `/api` (then Bearer-checked) — everything else is 403 `forbidden_host` before static files or `/audio-ws` run, and dot-segment/backslash traversal off an allowed prefix (`/api/../chatfeed/data`) is refused too. It authenticates nothing itself; it is routing only.
 
 The `ControlApiAuthMiddleware` entry gates the **Control API** (`ApiController`: `GET /api/status`, `GET /api/stats/today`, `GET /api/version`, `POST /api/events/test`) — every `/api` request must carry `Authorization: Bearer <webhook token>` (the ngrok auth token via `NgrokService`; fixed-time SHA-256 compare, 16 KB body cap, `503 api_disabled` when no token is configured). Because it is a path-prefix middleware, any future `/api` route is gated by construction. User-facing documentation: [API, Web Server & ngrok → The Control API](../settings/web-server-ngrok.md#the-control-api).
 
@@ -80,7 +83,7 @@ VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.BroadcastAsync = async (s
 | `channel.subscription.gifts` | `KickGiftSubEvent` |
 | `livestream.status.updated`, `moderation.banned`, `kicks.gifted` | Synthesized `KickChatMessageEvent`s authored by "Vyral.Bot" with badge `vyral=1` |
 
-`GET /webhooks/health` returns `{ status: "healthy", timestamp, service: "webhooks" }` — used by the settings page's TEST HEALTH button and the ngrok wizard's end-to-end test.
+`GET /webhooks/health` returns `{ status: "healthy", timestamp, service: "webhooks" }` — a **loopback-only** surface since the tunnel host gate (403 via the tunnel hostname). The settings page's TEST HEALTH button opens the loopback URL; the ngrok wizard's end-to-end tunnel test instead POSTs an unsigned `{}` to `{public-url}/webhooks/kick` and expects the signature middleware's 401.
 
 Payload parsing is defensive: handlers try several JSON shapes (`follower` / `user` / `sender` / `actor`) because Kick's payloads vary; known gaps (no follower count, months, gifter id, or recipients in some payloads) are logged at the parse sites.
 
@@ -136,6 +139,7 @@ A thin wrapper over KickLib's `IKickApi.EventSubscriptions` (resolved from a sco
 | [WebhooksController.cs](../../src/VyralBot.Api/Controllers/WebhooksController.cs) | Header dispatch, event mapping, health endpoint |
 | [ApiController.cs](../../src/VyralBot.Api/Controllers/ApiController.cs) | Control API: `/api/status`, `/api/stats/today`, `/api/version`, `POST /api/events/test` (fires the shared `TestEventPublisher`) |
 | [ControlApiAuthMiddleware.cs](../../src/VyralBot.Api/Middleware/ControlApiAuthMiddleware.cs) | Fail-closed Bearer gate for `/api` (webhook token, fixed-time compare, 16 KB cap, 503 when unconfigured) |
+| [TunnelHostGateMiddleware.cs](../../src/VyralBot.Api/Middleware/TunnelHostGateMiddleware.cs) | Host-header gate: non-loopback (tunnel) Host may only reach `/webhooks/kick` + `/api`, 403 everything else; loopback Host untouched (issue #86) |
 | [KickWebhookValidationMiddleware.cs](../../src/VyralBot.Api/Middleware/KickWebhookValidationMiddleware.cs) | RSA-SHA256 signature validation with 1h key cache and test bypass |
 | [AudioWebSocketBroadcaster.cs](../../src/VyralBot.Core/Services/Audio/AudioWebSocketBroadcaster.cs) | One-field static bridge (`Func<string, Task>?`) from Core to the Kestrel client set |
 | [WebServerEntities.cs](../../src/VyralBot.Data/Entities/WebServerEntities.cs) | `WebServerSettings` (Id=1 single row) and `WebhookSubscription` entities |
@@ -172,7 +176,7 @@ return rsa.VerifyData(
 
 - **Test-payload signature bypass is opt-in** — `test-` message ids or `"test":true` bodies skip validation only with `Kick.AllowTestWebhooks` set; the default is fail-closed (fixed 2026-08-15) ([known issues ledger](../reference/known-issues.md)).
 - **ngrok URL rotation heals automatically** — the coordinator refreshes the Kick token if needed and resubscribes; only a failed recovery leaves the manual off/on toggle as the fallback (fixed 2026-08-15).
-- **localhost-only bind** — the Kestrel server is unreachable from the LAN by design; only ngrok exposes it. The audio page derives its URLs from `window.location`, so OBS must load it from the same machine (and the server port must stay 5000 for the Audio page's pinned URL).
+- **localhost-only bind** — the Kestrel server is unreachable from the LAN by design; only ngrok exposes it, and the tunnel host gate (above) limits tunnel visitors to `/webhooks/kick` + `/api` — the tunnel forwards the whole port, so the bind alone was never the containment. The audio page derives its URLs from `window.location`, so OBS must load it from the same machine (and the server port must stay 5000 for the Audio page's pinned URL).
 - **The controller's `TODO: Validate signature` comment is stale** — validation really happens in the middleware; both layers log full payload previews (including usernames) at Information level.
 - **`WebServerSettings.IsEnabled` is a legacy column** — the settings ViewModel no longer reads or writes it (removed 2026-08-15); running state is `webServer.IsRunning && ngrok.IsConnected`.
 - **The middleware's public-key cache is `static`** — shared across instances and never proactively refreshed; a key rotation inside the 1-hour window relies on signature failures to surface.
