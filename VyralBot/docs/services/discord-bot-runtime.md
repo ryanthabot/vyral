@@ -171,7 +171,14 @@ per-profile SQLite table `DiscordDmMessages` (`DapperDataService`).
   `userRolesSeeded`, `isModerator`, `isBot`) cannot be overridden by
   extra-supplied variables (slash option values), and the Moderator
   permission check evaluates seeded/fail-closed state before consulting
-  any `isModerator` variable (#146). The generic
+  any `isModerator` variable (#146). The seeded base variables
+  (`username`, `platform`, `channel`, `message`) and a seeded `userId`
+  get the same protection (#174) — slash option values colliding with
+  them are ignored, while an unseeded `userId` may still be supplied by
+  the trusted platform-event dispatch. `BuiltinCommandNode` derives its
+  moderator flag with the same ordering (#174): seeded roles only,
+  unseeded Discord fail-closed, `isModerator` variable honored only on
+  the legacy unseeded non-Discord path. The generic
   `ChatMessageReceivedEvent.RoleNames` carries the same list for Discord text
   commands, merged with the badge names in `ChatViewModel` (which also now
   passes `evt.UserId` and `evt.ChannelId` into `TryHandleCommand`).

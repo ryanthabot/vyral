@@ -2511,6 +2511,21 @@ public class WorkflowTriggerService
             || string.Equals(key, "isBot", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
+    /// True for the base variables <see cref="BuildContext"/> seeds from its
+    /// authoritative parameters on every call (issue #174): a caller-supplied
+    /// <c>extra</c> entry under these names (e.g. a slash option named
+    /// "username") must never overwrite the seeded value. "userId" is handled
+    /// separately in the loop: it is protected only when the caller seeded it
+    /// (non-null parameter), because the trusted platform-event dispatch
+    /// legitimately supplies it through <c>extra</c> when it did not.
+    /// </summary>
+    private static bool IsSeededBaseVariable(string? key)
+        => string.Equals(key, "username", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(key, "platform", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(key, "channel", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(key, "message", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Builds the engine ExecutionContext (ExecutionId/Variables/Services are
     /// assigned by its constructor; its CancellationToken comes from the
     /// service's run-cancellation source, cancelled on <see cref="StopAsync"/>).
@@ -2530,7 +2545,15 @@ public class WorkflowTriggerService
     /// "isModerator", "isBot") are authoritative: <paramref name="extra"/>
     /// entries under those names are ignored, so supplied variables (e.g.
     /// slash option values) can never manufacture seeding or override the
-    /// fail-closed permission evaluation (issue #146).
+    /// fail-closed permission evaluation (issue #146). The same seeded-wins
+    /// rule covers the base variables seeded above ("username", "platform",
+    /// "channel", "message") and a SEEDED "userId" (non-null parameter,
+    /// including "" — the slash/component paths always seed it, coalesced),
+    /// so a slash option colliding with any of them cannot spoof the
+    /// invoker's identity (issue #174). An UNSEEDED userId (null parameter)
+    /// may still be supplied through <paramref name="extra"/> by the trusted
+    /// platform-event dispatch (follow/redeem/member events), which is the
+    /// only internal caller that fills it that way.
     /// </summary>
     private ExecutionContext BuildContext(
         Workflow workflow,
@@ -2586,8 +2609,16 @@ public class WorkflowTriggerService
                 // slash OptionValues flow in through this bag, and a hostile
                 // "isModerator"="true" (or forged "userRoles" /
                 // "userRolesSeeded") must never bypass the permission
-                // option's seeded/fail-closed evaluation.
-                if (IsPipelineIdentityVariable(kvp.Key))
+                // option's seeded/fail-closed evaluation. The seeded base
+                // variables ("username"/"platform"/"channel"/"message") and
+                // a seeded "userId" get the same protection (#174): a slash
+                // option named e.g. "userId" must not spoof the invoker.
+                // userId is protected only when seeded above (non-null
+                // parameter); when the caller did not seed it, the trusted
+                // event dispatch may still supply it through extra.
+                if (IsPipelineIdentityVariable(kvp.Key)
+                    || IsSeededBaseVariable(kvp.Key)
+                    || (userId != null && string.Equals(kvp.Key, "userId", StringComparison.OrdinalIgnoreCase)))
                 {
                     continue;
                 }

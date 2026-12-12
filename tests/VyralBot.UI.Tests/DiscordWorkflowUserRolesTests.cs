@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using VyralBot.Core.Services.EventBus;
 using VyralBot.Data;
 using VyralBot.Integrations.Discord;
+using VyralBot.Integrations.Twitch.Events;
 using VyralBot.UI.Services;
 using VyralBot.Workflows.Abstractions;
 using VyralBot.Workflows.Models;
@@ -685,6 +686,101 @@ public class DiscordWorkflowUserRolesTests
         await reply.WaitForSubstringAsync("You are not allowed", TimeSpan.FromSeconds(3));
         Assert.DoesNotContain(reply.Messages, m => m.Contains("ran"));
         Assert.Empty(h.Data.WorkflowExecutions);
+    }
+
+    // ------------------------------------------------------------------
+    // Issue #174 item 1: slash OptionValues colliding with the OTHER
+    // BuildContext-seeded base/identity variables (userId, username,
+    // platform, channel, message — #146 only protected userRoles /
+    // userRolesSeeded / isModerator / isBot) must not override the seeded
+    // values. Non-colliding options still flow through.
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task Slash_HostileOptionNames_DoNotOverrideSeededBaseVariables()
+    {
+        await using var h = new Harness();
+        h.Data.WorkflowRows.Add(SlashWorkflowRow("seedcmd", permission: null,
+            "ran userId=[{userId}] username=[{username}] userRoles=[{userRoles}] " +
+            "isModerator=[{isModerator}] platform=[{platform}] channel=[{channel}] " +
+            "message=[{message}] mood=[{mood}]"));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        var claimed = h.Triggers.TryHandleSlashCommand(new WorkflowSlashInvocation
+        {
+            BotId = "bot1",
+            CommandName = "seedcmd",
+            Username = "alice",
+            UserId = "111",
+            RoleNames = new[] { RequiredRole },
+            ChannelName = "general",
+            ChannelId = "222",
+            GuildName = "Guild",
+            OptionValues = new Dictionary<string, string>
+            {
+                // Hostile collisions with BuildContext-seeded keys (mixed
+                // case included — variables are case-insensitive).
+                ["USERID"] = "999",
+                ["UserName"] = "mallory",
+                ["platform"] = "Fake",
+                ["channel"] = "fakechan",
+                ["message"] = "fake message",
+                ["isModerator"] = "true",
+                // Innocent option: must still reach the flow untouched.
+                ["mood"] = "happy"
+            },
+            Reply = reply.Handler
+        });
+
+        Assert.True(claimed);
+        var ran = await reply.WaitForSubstringAsync("ran userId=[", TimeSpan.FromSeconds(3));
+        Assert.Contains(
+            "ran userId=[111] username=[alice] userRoles=[StreamTeam] " +
+            "isModerator=[false] platform=[Discord] channel=[general] " +
+            "message=[/seedcmd] mood=[happy]",
+            ran);
+        Assert.DoesNotContain(reply.Messages, m => m.Contains("mallory"));
+        Assert.DoesNotContain(reply.Messages, m => m.Contains("999"));
+    }
+
+    [Fact]
+    public async Task EventDispatch_StillSuppliesUserId_ViaExtra()
+    {
+        // Preservation pin for the #174 fix: BuildContext protects a
+        // SEEDED userId, but the trusted platform-event dispatch does not
+        // seed one (null parameter) and legitimately supplies it through
+        // the extra bag (follow events carry ("userId", e.UserId)). That
+        // supply must keep flowing — a blanket userId ban would blank
+        // {userId} on every event-triggered workflow.
+        await using var h = new Harness();
+        var send = SendNode("followed userId=[{userId}] username=[{username}]");
+        var workflow = new Workflow
+        {
+            Name = "Issue174 event follow",
+            Trigger = new WorkflowTrigger
+            {
+                Type = WorkflowTriggerTypes.Event,
+                EventType = "follow",
+                Platform = "Twitch"
+            },
+            Nodes = { send },
+            EntryNodeId = send.Id
+        };
+        h.Data.WorkflowRows.Add(WorkflowJson.ToRow(workflow));
+        await h.Triggers.StartAsync();
+
+        await h.Bus.PublishAsync(new TwitchFollowEvent
+        {
+            Source = "Twitch",
+            Username = "alice",
+            UserId = "777",
+            DisplayName = "Alice",
+            Timestamp = DateTime.UtcNow
+        });
+
+        var sent = await h.Twitch.NextSend.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("followed userId=[777] username=[alice]", sent);
     }
 
     [Fact]
