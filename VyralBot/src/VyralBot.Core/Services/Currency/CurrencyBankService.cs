@@ -28,32 +28,80 @@ public class CurrencyBankService : ICurrencyBankService
     // proceed in parallel. Lock order is always bank gate -> currency gate
     // (Deposit/Withdraw call into CurrencyService while holding it), so it can
     // never deadlock against CurrencyService's own account gates.
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> _bankAccountGates = new();
+    // Bounded eviction (mirrors CurrencyService._accountGates, issue #130):
+    // this static map would otherwise grow forever — one semaphore per viewer
+    // ever seen — in a 24/7 process. Each entry is a holder whose RefCount
+    // pins it while any caller has issued it and not yet finished (the whole
+    // issue -> WaitAsync -> work -> release span); the sweep may only evict
+    // by CAS-claiming RefCount 0 -> -1, so a just-issued gate can never be
+    // orphaned and split one account across two semaphores (double-withdraw).
+    // An evicted idle viewer simply gets a fresh gate on its next operation.
+    private sealed class BankGateHolder
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
 
-    // Bounded eviction (mirrors CurrencyService._accountGates): this static map
-    // would otherwise grow forever — one semaphore per viewer ever seen — in a
-    // 24/7 process. Past the threshold, a rate-limited sweep on gate access
-    // removes gates nobody holds (CurrentCount == 1); held gates are never
-    // evicted, so in-flight bank mutations stay serialized. An evicted idle
-    // viewer simply gets a fresh gate on its next deposit/withdraw.
+        /// <summary>0 = mapped and unpinned (evictable), &gt; 0 = pinned by that
+        /// many callers between issue and release, -1 = claimed by the evictor.</summary>
+        public int RefCount;
+    }
+
+    private static readonly ConcurrentDictionary<string, BankGateHolder> _bankAccountGates = new();
     private const int BankGateEvictionThreshold = 10_000;
     private static readonly long BankGateSweepIntervalTicks = TimeSpan.FromMinutes(1).Ticks;
     private static long _nextBankGateSweepTicksUtc;
 
-    private static SemaphoreSlim GetBankAccountGate(string username, string platform)
+    /// <summary>Issues and pins the viewer's gate holder; balance every pin
+    /// with <see cref="ReleaseBankAccountGate"/> (normally via
+    /// <see cref="AcquireBankAccountGateAsync"/>).</summary>
+    private static BankGateHolder GetBankAccountGate(string username, string platform)
     {
-        var gate = _bankAccountGates.GetOrAdd(
-            $"{username.ToLowerInvariant()}:{platform.ToLowerInvariant()}",
-            _ => new SemaphoreSlim(1, 1));
-        EvictIdleBankGatesIfNeeded();
-        return gate;
+        var key = $"{username.ToLowerInvariant()}:{platform.ToLowerInvariant()}";
+        while (true)
+        {
+            var holder = _bankAccountGates.GetOrAdd(key, static _ => new BankGateHolder());
+            if (Interlocked.Increment(ref holder.RefCount) > 0)
+            {
+                EvictIdleBankGatesIfNeeded();
+                return holder;
+            }
+
+            // Evictor claimed this holder (-1) between GetOrAdd and the pin:
+            // undo and retry on a fresh holder.
+            Interlocked.Decrement(ref holder.RefCount);
+            Thread.Yield();
+        }
+    }
+
+    /// <summary>Waits on the pinned gate; drops the pin if the wait fails.</summary>
+    private static async Task<BankGateHolder> AcquireBankAccountGateAsync(string username, string platform)
+    {
+        var holder = GetBankAccountGate(username, platform);
+        try
+        {
+            await holder.Semaphore.WaitAsync();
+            return holder;
+        }
+        catch
+        {
+            Interlocked.Decrement(ref holder.RefCount);
+            throw;
+        }
+    }
+
+    /// <summary>Releases the semaphore, then drops the pin (semaphore first,
+    /// so the sweep cannot claim the holder while it is still held).</summary>
+    private static void ReleaseBankAccountGate(BankGateHolder holder)
+    {
+        holder.Semaphore.Release();
+        Interlocked.Decrement(ref holder.RefCount);
     }
 
     /// <summary>
     /// Trims <see cref="_bankAccountGates"/> when it grows past
     /// <see cref="BankGateEvictionThreshold"/>: at most one sweep per minute
-    /// (Interlocked claim on the next-sweep timestamp), removing only
-    /// semaphores nobody holds. Best-effort and allocation-free when idle.
+    /// (Interlocked claim on the next-sweep timestamp), removing only holders
+    /// nobody has pinned — claimed atomically via CAS RefCount 0 -&gt; -1
+    /// (issue #130). Best-effort and allocation-free when idle.
     /// </summary>
     private static void EvictIdleBankGatesIfNeeded()
     {
@@ -78,10 +126,9 @@ public class CurrencyBankService : ICurrencyBankService
 
         foreach (var pair in _bankAccountGates)
         {
-            if (pair.Value.CurrentCount == 1)
+            if (Interlocked.CompareExchange(ref pair.Value.RefCount, -1, 0) == 0)
             {
-                // Nothing to dispose: an unheld SemaphoreSlim owns no handles.
-                _bankAccountGates.TryRemove(pair.Key, out _);
+                ((System.Collections.Generic.ICollection<KeyValuePair<string, BankGateHolder>>)_bankAccountGates).Remove(pair);
             }
         }
     }
@@ -117,8 +164,7 @@ public class CurrencyBankService : ICurrencyBankService
         if (!bankSettings.Enabled)
             return (false, "Banking is currently disabled.");
 
-        var gate = GetBankAccountGate(username, platform);
-        await gate.WaitAsync();
+        var gate = await AcquireBankAccountGateAsync(username, platform);
         try
         {
             // Check wallet balance
@@ -151,7 +197,7 @@ public class CurrencyBankService : ICurrencyBankService
         }
         finally
         {
-            gate.Release();
+            ReleaseBankAccountGate(gate);
         }
     }
 
@@ -164,8 +210,7 @@ public class CurrencyBankService : ICurrencyBankService
         if (!bankSettings.Enabled)
             return (false, "Banking is currently disabled.");
 
-        var gate = GetBankAccountGate(username, platform);
-        await gate.WaitAsync();
+        var gate = await AcquireBankAccountGateAsync(username, platform);
         try
         {
             var account = await _dataService.GetUserBankAccountAsync(username, platform);
@@ -219,7 +264,7 @@ public class CurrencyBankService : ICurrencyBankService
         }
         finally
         {
-            gate.Release();
+            ReleaseBankAccountGate(gate);
         }
     }
 

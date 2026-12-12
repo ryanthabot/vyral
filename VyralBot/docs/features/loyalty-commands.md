@@ -96,6 +96,24 @@ publishes onto the event bus:
   same day. A failed revert leaves the claim consumed with no payout
   (CRITICAL-logged) — never a second payment on retry.
 
+## Auction refunds and account-gate eviction (issue #130)
+
+`CurrencyAuctionService` follows the same checked-refund rules: an outbid
+refund or a cancel refund that returns `false` is CRITICAL-logged and never
+reported as refunded. A failed outbid refund compensates the new bidder's
+deduction and leaves the stored auction unchanged (previous bidder still
+current), so the bid stays retryable; a failed cancel refund reverts the
+`Cancelled` claim back to `Active`. Cancel claims the status save before
+refunding, mirroring redemption Reject.
+
+The per-account currency gates (`CurrencyService._accountGates`, mirrored in
+`CurrencyBankService`) are refcount-pinned holders: the bounded-eviction
+sweep (past 10,000 entries) may only evict a holder by CAS-claiming its
+refcount from 0, so a gate between issue and `WaitAsync` — or held by an
+in-flight mutation — can never be evicted and orphaned onto a second
+semaphore for the same account. Pinned by
+`tests/VyralBot.UI.Tests/Issue130GateAndAuctionRefundTests.cs`.
+
 ## Watchtime behavior
 
 - Accrual is per `(username, platform)` row; Discord **never** accrues
