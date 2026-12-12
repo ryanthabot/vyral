@@ -91,6 +91,39 @@ publishes onto the event bus:
 - Leaderboard replies truncate display names at 20 chars so a max-size board
   fits platform message limits (YouTube clips ~200 chars).
 
+## Chat hot-path throttling (issue #91)
+
+Every non-command chat message used to do inline SQLite read-modify-write in
+the generic handler (~3 SELECTs + 1 UPDATE per message). The three hot paths
+now answer repeat messages from bounded in-memory stamps (4096-entry prune,
+same pattern as `FirstTimeChatterService`'s burst dedup; pruning only ever
+costs one DB re-check, never a wrong award). All stamps are cleared when the
+active profile switches.
+
+- **Watchtime** (`WatchtimeService.RecordUserActivityAsync`): persists at most
+  once per minute per viewer. A viewer's **first** message always persists
+  immediately (row creation is never delayed), and a changed non-empty
+  `streamId` bypasses the throttle so stream restarts still reset the session.
+  DB `LastSeenAt` can lag the real last message by under a minute — the
+  5-minute inactive threshold absorbs that. A failed persist drops its stamp
+  so the next message retries.
+- **Chat activity** (`CurrencyService.AwardChatActivityAsync`): the cooldown
+  is checked against an in-memory stamp under the existing per-account gate
+  **before** any SELECT, so cooled-down repeats touch no SQLite. On a stamp
+  miss the persisted `LastChatActivityUpdate` decides exactly as before and
+  seeds the stamp — so a restart mid-cooldown still honors the persisted
+  cooldown. When due, the award and the persisted stamp write are unchanged.
+- **First-chat bonus** (`CurrencyService.AwardFirstChatBonusAsync`): once a
+  viewer's decision is known (bonus paid, or a currency row already existed)
+  it is remembered and later messages return without a SELECT (re-checked
+  under the account gate, so concurrent first messages still pay exactly
+  once). A **failed** payout is deliberately not remembered — the next
+  message retries, as before.
+
+Pinned by `tests/VyralBot.UI.Tests/ChatHotPathDbThrottlingTests.cs` (counting
+fake `IDataService`: DB-call counts per repeated message, window-expiry
+credits, stream-id bypass, concurrent-exactly-once).
+
 ## Known gaps (W10 audit, not fixed here — outside file ownership)
 
 - `!top` currency leaderboard is combined per platform-account row, not a
