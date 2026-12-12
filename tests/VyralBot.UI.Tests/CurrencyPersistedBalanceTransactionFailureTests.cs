@@ -52,6 +52,23 @@ public class CurrencyPersistedBalanceTransactionFailureTests
 
         public List<CurrencyTransaction> Transactions { get; } = new();
 
+        // Daily-bonus support (issue #92 tests): settings + streak store.
+        public CurrencySetting? Settings { get; set; }
+        private readonly Dictionary<string, ViewerStreak> _streaks = new(StringComparer.OrdinalIgnoreCase);
+        public int StreakSaveCalls { get; private set; }
+
+        private static ViewerStreak CloneStreak(ViewerStreak s) => new()
+        {
+            Id = s.Id, Username = s.Username, Platform = s.Platform,
+            CurrentStreak = s.CurrentStreak, LongestStreak = s.LongestStreak,
+            LastStreamDate = s.LastStreamDate, LastDailyClaimDate = s.LastDailyClaimDate,
+            HasChattedThisStream = s.HasChattedThisStream,
+            CreatedAt = s.CreatedAt, UpdatedAt = s.UpdatedAt
+        };
+
+        public ViewerStreak? StreakOf(string username, string platform)
+            => _streaks.TryGetValue(Key(username, platform), out var s) ? CloneStreak(s) : null;
+
         private static string Key(string username, string platform) => username + "|" + platform;
 
         private static UserCurrency Clone(UserCurrency row) => new()
@@ -130,6 +147,23 @@ public class CurrencyPersistedBalanceTransactionFailureTests
 
                 case nameof(IDataService.AddPlatformEarningsAsync):
                     return Task.CompletedTask;
+
+                case nameof(IDataService.GetCurrencySettingsAsync):
+                    return Task.FromResult<CurrencySetting?>(Settings);
+
+                case nameof(IDataService.GetViewerStreakAsync):
+                {
+                    var key = Key((string)args![0]!, (string)args[1]!);
+                    return Task.FromResult(_streaks.TryGetValue(key, out var s) ? CloneStreak(s) : null);
+                }
+
+                case nameof(IDataService.SaveViewerStreakAsync):
+                {
+                    StreakSaveCalls++;
+                    var s = (ViewerStreak)args![0]!;
+                    _streaks[Key(s.Username, s.Platform)] = CloneStreak(s);
+                    return Task.CompletedTask;
+                }
 
                 default:
                     throw new NotImplementedException(

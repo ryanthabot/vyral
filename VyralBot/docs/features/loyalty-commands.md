@@ -74,6 +74,20 @@ publishes onto the event bus:
   time (the row stays `Pending`); `ApproveRedemptionAsync` publishes exactly
   one event once the approval is saved. Rejection refunds and publishes
   nothing; completion never re-publishes.
+- **Approve/Reject/Complete are fault-checked and serialized per redemption.**
+  `AddCurrencyAsync` reports failure by returning `false` (it never throws),
+  so every refund/payout result is checked: a failed-redeem compensating
+  refund or a reject refund that returns `false` is CRITICAL-logged and never
+  reported as refunded. Reject claims the `Rejected` save BEFORE refunding
+  (if that save throws, nothing was refunded and the retry is safe); a failed
+  refund reverts the claim to its previous status so the rejection stays
+  retryable. Only `Pending` rows can be approved or rejected — an approved
+  redemption has already published its effects, so refunding it would reward
+  the viewer twice. A per-redemption gate serializes the three moderator
+  actions, guaranteeing exactly one outcome (and at most one refund/publish)
+  when two moderators race. `!daily` follows the same pattern: the payout
+  must land before the streak claim is consumed, otherwise the claim stays
+  retryable the same day.
 
 ## Watchtime behavior
 

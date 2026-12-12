@@ -1063,13 +1063,37 @@ public class CurrencyService : ICurrencyService
                     bonus += settings.StreakBonusDay1;
             }
 
-            streak.LastDailyClaimDate = DateTime.UtcNow;
-            await _dataService.SaveViewerStreakAsync(streak);
-
             var currencyName = settings.CurrencyName;
-            // Ungated add: this method already holds the account gate.
-            await AddCurrencyUngatedAsync(username, platform, bonus,
+            // Ungated add: this method already holds the account gate. Pay
+            // BEFORE consuming the daily claim and check the bool (the add
+            // reports failure by false, never throws): previously the streak
+            // was saved first and success returned regardless, so a failed
+            // payout silently consumed today's claim with no bonus and no
+            // retry. On failure the streak is not saved — the claim stays
+            // retryable today.
+            var paid = await AddCurrencyUngatedAsync(username, platform, bonus,
                 $"Daily bonus (streak: {streak.CurrentStreak})", "DailyBonus", platform, username);
+            if (!paid)
+            {
+                _logger.LogError("Daily bonus payout of {Bonus} to {Username} ({Platform}) failed — claim not consumed",
+                    bonus, username, platform);
+                return (false, 0, streak.CurrentStreak,
+                    "Daily bonus payout failed — please try again in a moment.");
+            }
+
+            streak.LastDailyClaimDate = DateTime.UtcNow;
+            try
+            {
+                await _dataService.SaveViewerStreakAsync(streak);
+            }
+            catch (Exception ex)
+            {
+                // The bonus DID land; only the streak record failed to persist.
+                // Report the payment truthfully (the viewer was paid) and log
+                // for manual follow-up rather than claiming a failed payout.
+                _logger.LogError(ex, "Daily bonus paid to {Username} ({Platform}) but the streak save failed",
+                    username, platform);
+            }
 
             var streakText = streak.CurrentStreak > 1 ? $" 🔥 {streak.CurrentStreak}-day streak!" : "";
             return (true, bonus, streak.CurrentStreak,
