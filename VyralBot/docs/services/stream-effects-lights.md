@@ -256,7 +256,10 @@ parsing, missing-service and failure routing, and the
 entry points (`StreamEffectCommandRouter`, `ModCommandEngine`): invalid
 arguments (bare `streamdeck`, malformed `flashlights` colour) get a ❌
 usage reply with zero events/audits, audit failure publishes nothing, and
-valid input produces identical event/reply/audit on both paths.
+valid input produces identical event/reply/audit on both paths (all four
+verbs). Issue #114 pins added there: an insufficient tier combined with
+invalid arguments gets the tier denial, never the usage reply, on both
+entry points (tier checks run before the shared validation).
 `tests/VyralBot.UI.Tests/LightsDeviceGuardrailTests.cs` — the issue #89
 guardrail contract (PM defaults): Hue empty-selection refusal on gated
 paths (flash + power, no PUTs, incl. through the manager while live),

@@ -135,6 +135,7 @@ ConcurrentDictionary<Type, ConcurrentDictionary<Guid, Delegate>>
 - Completes the channel writer
 - Waits up to 5 seconds (existing bounded wait) for the processing loop, whose `finally` first drains tracked in-flight dispatches
 - Disposes the `SemaphoreSlim`/`CancellationTokenSource` only if the loop completed; if a handler ignored shutdown (handlers receive no token) and outlived the wait, the primitives are left undisposed rather than disposed underneath the still-running handler, and `Dispose` returns without throwing
+- Post-dispose contract (pinned by `EventBusFloodAndDisposeTests`, issue #114): `PublishAsync` after `Dispose` throws `ChannelClosedException` from the completed writer. Production hot-path publishers already wrap publishes in log-and-swallow helpers (`SafePublishAsync` on Twitch/Kick/Discord, per-publish try/catch on YouTube), so the throw is contained where it matters and surfaces misuse elsewhere instead of silently dropping events
 
 ---
 
