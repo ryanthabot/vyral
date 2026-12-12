@@ -19,9 +19,9 @@ The data layer lives in the `VyralBot.Data` project and provides all database ac
 
 All entities are defined in `src/VyralBot.Data/Entities/`. The five core entities are documented in full below, followed by a summary of all remaining entities.
 
-### Platform (`Platform.cs`, ~128 lines)
+### Platform (`Platform.cs`, 147 lines)
 
-Represents a connected streaming platform (Kick, Twitch, YouTube, TikTok, Discord).
+Represents a connected streaming platform (Kick, Twitch, YouTube, Discord). TikTok, Facebook and Rumble rows/flags also exist, but those three platforms are Coming Soon — no chat pipeline reads their flags today.
 
 | Property | Type | Notes |
 |----------|------|-------|
@@ -46,10 +46,14 @@ Represents a connected streaming platform (Kick, Twitch, YouTube, TikTok, Discor
 | `TwitchChatAutoStart` | `bool` | Auto-start Twitch chat on launch |
 | `YoutubeChatEnabled` | `bool` | YouTube chat feature toggle |
 | `YoutubeChatAutoStart` | `bool` | Auto-start YouTube chat on launch |
-| `TiktokChatEnabled` | `bool` | TikTok chat feature toggle |
-| `TiktokChatAutoStart` | `bool` | Auto-start TikTok chat on launch |
+| `TiktokChatEnabled` | `bool` | TikTok chat flag — **Coming Soon**: stored for later, no chat pipeline exists to read it (UI gated off by `ChatPipelineAvailable = false`) |
+| `TiktokChatAutoStart` | `bool` | TikTok auto-start flag — **Coming Soon**: inert; startup settings never persist/read it (no TikTok arm in `PlatformStartupSettingsViewModel`) |
 | `DiscordChatEnabled` | `bool` | Discord chat feature toggle |
 | `DiscordChatAutoStart` | `bool` | Auto-start Discord chat on launch |
+| `FacebookChatEnabled` | `bool` | Facebook chat flag — **Coming Soon**: stored, no chat pipeline reads it |
+| `FacebookChatAutoStart` | `bool` | Auto-start Facebook chat on launch — **Coming Soon** (inert) |
+| `RumbleChatEnabled` | `bool` | Rumble chat flag — **Coming Soon**: stored, no chat pipeline reads it |
+| `RumbleChatAutoStart` | `bool` | Auto-start Rumble chat on launch — **Coming Soon** (inert) |
 | `CreatedAt` | `DateTime` | Row creation timestamp |
 | `UpdatedAt` | `DateTime` | Last modification timestamp |
 
