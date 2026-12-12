@@ -459,6 +459,139 @@ public class SoundServicePathTraversalTests : IDisposable
         await Assert.ThrowsAsync<ArgumentException>(() => svc.UploadSoundAsync(source, "loop-a.wav"));
     }
 
+    // ===== #66 review residual: link target passing THROUGH a directory link =====
+
+    [Fact]
+    public void SoundFileExists_ViaDirectoryLinkToOutside_ReturnsFalse()
+    {
+        // sounds/via-dirlink.wav -> sounds/dirlink/outside.wav, where dirlink
+        // itself links outside the library. The final component
+        // (outside.wav) is a plain file, so only component-wise resolution
+        // sees that the OS-resolved target is outside.
+        var svc = CreateService();
+        var outsideDir = Path.Combine(_profileDir, "outside-dir");
+        Directory.CreateDirectory(outsideDir);
+        File.WriteAllText(Path.Combine(outsideDir, "outside.wav"), "outside");
+        if (CreateSoundDirectorySymlink("dirlink", outsideDir) is null) return;
+        if (CreateSoundSymlink(
+                "via-dirlink.wav",
+                Path.Combine(_soundsDir, "dirlink", "outside.wav")) is null) return;
+
+        Assert.False(svc.SoundFileExists("via-dirlink.wav"));
+    }
+
+    [Fact]
+    public async Task PlaySoundFileAsync_ViaDirectoryLinkToOutside_DoesNotPlayOutsideFile()
+    {
+        var svc = CreateService();
+        var outsideDir = Path.Combine(_profileDir, "outside-dir");
+        Directory.CreateDirectory(outsideDir);
+        File.WriteAllText(Path.Combine(outsideDir, "outside.wav"), "outside");
+        if (CreateSoundDirectorySymlink("dirlink", outsideDir) is null) return;
+        if (CreateSoundSymlink(
+                "via-dirlink.wav",
+                Path.Combine(_soundsDir, "dirlink", "outside.wav")) is null) return;
+
+        await svc.PlaySoundFileAsync("via-dirlink.wav");
+
+        Assert.Empty(_broadcasts);
+    }
+
+    [Fact]
+    public async Task UploadSoundAsync_ViaDanglingDirectoryLinkToOutside_ThrowsAndDoesNotCreateOutsideFile()
+    {
+        // Dangling variant: the file through dirlink does not exist yet, so
+        // File.Copy through the lexical path would create it outside.
+        var svc = CreateService();
+        var outsideDir = Path.Combine(_profileDir, "outside-dir");
+        Directory.CreateDirectory(outsideDir);
+        if (CreateSoundDirectorySymlink("dirlink", outsideDir) is null) return;
+        if (CreateSoundSymlink(
+                "via-dirlink.wav",
+                Path.Combine(_soundsDir, "dirlink", "created.wav")) is null) return;
+        var source = NewSourceFile();
+
+        await Assert.ThrowsAsync<ArgumentException>(() => svc.UploadSoundAsync(source, "via-dirlink.wav"));
+
+        Assert.False(
+            File.Exists(Path.Combine(outsideDir, "created.wav")),
+            "Upload must not create a file outside the sounds library through a directory link");
+    }
+
+    [Fact]
+    public async Task UploadSoundAsync_ViaMissingDirectoryLinkToOutside_ThrowsAndDoesNotCreateOutsideFile()
+    {
+        // Even further dangling: the directory link's own target directory
+        // does not exist yet. The prefix probe must still read dirlink's
+        // LinkTarget and splice to the outside location.
+        var svc = CreateService();
+        var missingDir = Path.Combine(_profileDir, "missing-dir");
+        Assert.False(Directory.Exists(missingDir));
+        if (CreateSoundDirectorySymlink("dirlink", missingDir) is null) return;
+        if (CreateSoundSymlink(
+                "via-dirlink.wav",
+                Path.Combine(_soundsDir, "dirlink", "created.wav")) is null) return;
+        var source = NewSourceFile();
+
+        await Assert.ThrowsAsync<ArgumentException>(() => svc.UploadSoundAsync(source, "via-dirlink.wav"));
+
+        Assert.False(File.Exists(Path.Combine(missingDir, "created.wav")));
+    }
+
+    [Fact]
+    public void SoundFileExists_PlainFileUnderLinkedAncestor_ReturnsTrue()
+    {
+        // Canonical-root control: when an *ancestor* of the sounds directory
+        // is a directory link, component-wise resolution splices it for both
+        // the candidate and the library root, so a plain inside file must
+        // not be falsely rejected against the lexical root.
+        var realProfile = Path.Combine(_root, "realroot", "profile");
+        var realSounds = Path.Combine(realProfile, "sounds");
+        Directory.CreateDirectory(realSounds);
+        File.WriteAllText(Path.Combine(realSounds, "seed-linkroot.wav"), "seed");
+
+        var linkRoot = Path.Combine(_root, "linkroot");
+        try
+        {
+            Directory.CreateSymbolicLink(linkRoot, Path.Combine(_root, "realroot"));
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            _ = ex.Message;
+            return;
+        }
+
+        var data = new IntegrationWave8DataService();
+        var svc = new SoundService(
+            NullLogger<SoundService>.Instance,
+            data,
+            new FakeProfileService(Path.Combine(linkRoot, "profile")));
+
+        Assert.True(svc.SoundFileExists("seed-linkroot.wav"));
+    }
+
+    [Fact]
+    public async Task ViaDirectoryLinkToInside_KeepsWorking()
+    {
+        // Control: a file link whose target passes through a directory link
+        // that stays inside the library must keep resolving (no false reject).
+        var svc = CreateService();
+        var realDir = Path.Combine(_soundsDir, "realdir");
+        Directory.CreateDirectory(realDir);
+        File.WriteAllText(Path.Combine(realDir, "inside.wav"), "inside");
+        if (CreateSoundDirectorySymlink("dirlink-inside", realDir) is null) return;
+        if (CreateSoundSymlink(
+                "via-inside-link.wav",
+                Path.Combine(_soundsDir, "dirlink-inside", "inside.wav")) is null) return;
+
+        Assert.True(svc.SoundFileExists("via-inside-link.wav"));
+
+        await svc.PlaySoundFileAsync("via-inside-link.wav");
+        var json = Assert.Single(_broadcasts);
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal("via-inside-link.wav", doc.RootElement.GetProperty("sound").GetString());
+    }
+
     [Fact]
     public async Task UploadSoundAsync_DirectorySymlinkToOutside_ThrowsArgumentException()
     {

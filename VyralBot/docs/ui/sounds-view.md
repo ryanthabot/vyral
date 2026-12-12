@@ -49,8 +49,9 @@ Sound-file assignment uses the selected library item (Assign/Clear/Test).
   dot/space names (`...`, `.. `, `. `) that `Path.GetFullPath` trims onto
   the sounds directory itself are rejected (no file-name stem remains), and
   an existing symlink/junction entry in the sounds dir whose final link
-  target (chains and relative targets resolved, dangling links included)
-  lies outside the library is rejected for every caller — a link planted by
+  target (chains, relative targets, dangling links and intermediate
+  directory-link components all resolved component-wise) lies outside the
+  library is rejected for every caller — a link planted by
   a sync tool or sound pack cannot make play/exists/delete/upload-copy
   follow it out. Links ending inside still resolve, and plain non-existent
   names still resolve lexically so new uploads work.

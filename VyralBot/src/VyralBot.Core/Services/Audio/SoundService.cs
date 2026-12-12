@@ -389,8 +389,9 @@ public class SoundService : ISoundService
     /// dot/space aliases ("...", ".. ", ". ") are trimmed by
     /// <see cref="Path.GetFullPath"/> onto the sounds directory itself and are
     /// rejected because no real file-name stem remains, and an existing
-    /// symlink/junction entry whose final link target lies outside the sounds
-    /// directory is rejected (a link planted by a sync tool or an extracted
+    /// symlink/junction entry whose fully resolved final target (every path
+    /// component resolved, including intermediate directory links) lies
+    /// outside the sounds directory is rejected (a link planted by a sync tool or an extracted
     /// sound pack must not let play/exists/delete/upload-copy follow it out
     /// of the library). Links whose final target stays inside keep resolving
     /// to their lexical path, and non-existent plain names keep the lexical
@@ -475,13 +476,14 @@ public class SoundService : ISoundService
 
     /// <summary>
     /// True when <paramref name="fullPath"/> exists as a symlink/junction (or a
-    /// dangling link to a not-yet-existing target) whose final link target is
-    /// outside the sounds directory. The final target is found by walking the
-    /// <see cref="FileSystemInfo.LinkTarget"/> chain (relative targets are
-    /// resolved against the link's own directory), so chains of links ending
-    /// outside are caught, not just a single hop. Plain existing files and
-    /// plain non-existent names have no link target and never escape here.
-    /// A link loop fails closed (treated as escaping).
+    /// dangling link to a not-yet-existing target) whose OS-resolved final
+    /// target is outside the sounds directory. Resolution is component-wise
+    /// (see <see cref="TryResolveFinalLinkTarget"/>): chains of links, links
+    /// in intermediate path components, and relative targets are all
+    /// resolved, so a target that merely looks inside because it passes
+    /// through a directory link in the library is still caught. Plain
+    /// existing files and plain non-existent names have no link component
+    /// and never escape here. A link loop fails closed (treated as escaping).
     /// </summary>
     private static bool LinkTargetEscapesSoundsDirectory(
         string fullPath,
@@ -500,9 +502,9 @@ public class SoundService : ISoundService
         }
 
         // The sounds directory itself may be reached through a junction (e.g.
-        // a relocated profile folder): a final target under the resolved
-        // library root is inside even if its spelling differs from the
-        // lexical directory.
+        // a relocated profile folder), in any component: a final target under
+        // the canonically resolved library root (every component resolved)
+        // is inside even if its spelling differs from the lexical directory.
         var libraryRootWithSeparator = directoryWithSeparator;
         if (TryResolveFinalLinkTarget(fullDirectory, comparison, out var finalDirectoryPath, out var directoryIsLinkLoop)
             && !directoryIsLinkLoop)
@@ -518,11 +520,24 @@ public class SoundService : ISoundService
     }
 
     /// <summary>
-    /// Walks the link chain starting at <paramref name="path"/>. Returns false
-    /// when the entry is not a link at all. When it returns true,
-    /// <paramref name="finalTargetPath"/> is the fully normalised end of the
+    /// Resolves <paramref name="path"/> the way the OS would, component by
+    /// component: every cumulative prefix is checked for a
+    /// <see cref="FileSystemInfo.LinkTarget"/> and the leftmost link found is
+    /// spliced in (relative targets resolved against that prefix's parent,
+    /// the remaining suffix re-attached), then the walk restarts on the
+    /// spliced path. Restarting matters: a spliced target can itself pass
+    /// through further links, in its final or any intermediate component
+    /// (e.g. sounds/via.wav -> sounds/dirlink/out.wav with dirlink -> outside
+    /// resolves to the true outside location, where reading only the final
+    /// component's LinkTarget would stop at a lexical inside path). Dangling
+    /// targets are handled because the target is read from the link entry
+    /// itself and need not exist. Returns false when no component of the
+    /// path is a link at all. When it returns true,
+    /// <paramref name="finalTargetPath"/> is the fully resolved end of the
     /// chain (which may not exist, for a dangling link), or
-    /// <paramref name="isLinkLoop"/> is set when the chain cycles.
+    /// <paramref name="isLinkLoop"/> is set when the chain cycles, exceeds
+    /// the depth guard, or hits an entry that cannot be inspected — callers
+    /// fail closed on those.
     /// </summary>
     private static bool TryResolveFinalLinkTarget(
         string path,
@@ -534,73 +549,95 @@ public class SoundService : ISoundService
         isLinkLoop = false;
 
         var currentPath = path;
+        var splicedAny = false;
         var visited = new HashSet<string>(comparison == StringComparison.OrdinalIgnoreCase
             ? StringComparer.OrdinalIgnoreCase
             : StringComparer.Ordinal);
 
-        for (var depth = 0; depth < 40; depth++)
+        for (var splice = 0; splice < 40; splice++)
         {
-            // Directory.Exists follows links, so a link to a directory is a
-            // DirectoryInfo (junctions included); everything else, including
-            // a dangling file link, is probed as a FileInfo.
-            FileSystemInfo entry = Directory.Exists(currentPath)
-                ? new DirectoryInfo(currentPath)
-                : new FileInfo(currentPath);
+            string? linkPrefix = null;
+            string? linkTarget = null;
 
-            string? linkTarget;
-            try
+            foreach (var prefix in GetPathPrefixes(currentPath))
             {
-                linkTarget = entry.LinkTarget;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // An entry we cannot even inspect for a link target must not
-                // be followed out of the library by callers.
-                if (depth == 0)
+                string? prefixTarget;
+                try
                 {
-                    // Probe failed on the very entry asked about: treat an
-                    // entry that the directory listing shows but the file API
-                    // cannot stat as a dangling (escaping) link candidate,
-                    // unless nothing is there at all.
-                    if (DirectoryEntryExists(currentPath))
+                    // Directory.Exists follows links, so a link to a directory
+                    // is a DirectoryInfo (junctions included); everything else,
+                    // including a dangling link, probes as a FileInfo.
+                    FileSystemInfo entry = Directory.Exists(prefix)
+                        ? new DirectoryInfo(prefix)
+                        : new FileInfo(prefix);
+                    prefixTarget = entry.LinkTarget;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _ = ex;
+                    // An entry we cannot inspect for a link target must not be
+                    // followed by callers — unless nothing is there at all (a
+                    // plain non-existent name probes as null rather than
+                    // throwing, but stay safe on runtimes where it throws).
+                    if (splicedAny || DirectoryEntryExists(prefix))
                     {
                         isLinkLoop = true; // fail closed, same as a loop
                         return true;
                     }
 
-                    return false;
+                    continue;
                 }
 
-                isLinkLoop = true;
-                return true;
-            }
-
-            if (linkTarget is null)
-            {
-                if (depth == 0)
+                if (prefixTarget is not null)
                 {
-                    return false; // Plain file, directory or non-existent name.
+                    linkPrefix = prefix;
+                    linkTarget = prefixTarget;
+                    break;
                 }
-
-                finalTargetPath = currentPath;
-                return true;
             }
 
-            if (!visited.Add(currentPath))
+            if (linkPrefix is null)
+            {
+                finalTargetPath = currentPath;
+                return splicedAny;
+            }
+
+            if (!visited.Add(linkPrefix))
             {
                 isLinkLoop = true;
                 return true;
             }
 
-            var targetPath = Path.IsPathRooted(linkTarget)
-                ? linkTarget
-                : Path.Combine(Path.GetDirectoryName(currentPath) ?? string.Empty, linkTarget);
-            currentPath = Path.GetFullPath(targetPath);
+            var suffix = currentPath[linkPrefix.Length..]
+                .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var absoluteTarget = Path.IsPathRooted(linkTarget!)
+                ? linkTarget!
+                : Path.Combine(Path.GetDirectoryName(linkPrefix) ?? string.Empty, linkTarget!);
+            currentPath = Path.GetFullPath(
+                suffix.Length == 0 ? absoluteTarget : Path.Combine(absoluteTarget, suffix));
+            splicedAny = true;
         }
 
         // Chain longer than any sane link depth: fail closed.
         isLinkLoop = true;
         return true;
+    }
+
+    /// <summary>
+    /// Every cumulative prefix of <paramref name="path"/>, shortest first
+    /// (the root itself excluded — a drive/UNC root is never a link).
+    /// </summary>
+    private static IEnumerable<string> GetPathPrefixes(string path)
+    {
+        var root = Path.GetPathRoot(path) ?? string.Empty;
+        var prefix = root;
+        foreach (var segment in path[root.Length..].Split(
+                     new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            prefix = Path.Combine(prefix, segment);
+            yield return prefix;
+        }
     }
 
     /// <summary>
