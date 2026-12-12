@@ -13,6 +13,11 @@ This service area may contain utilities for managing external processes (e.g., n
 
 The ngrok tunnel agent (`NgrokService`, VyralBot.Api) is started through
 `IProcessManager.StartProcessAsync` and killed via `KillProcessAsync`, so it is
-tracked and covered by the shutdown kill-all. Only the short-lived
-`ngrok version` install probe still uses a raw, self-terminating
-`Process.Start` (exits in milliseconds, never orphaned).
+tracked and covered by the shutdown kill-all. The short-lived
+`ngrok version` install probe goes through the same manager (async probe:
+stdout/stderr reads start before a bounded 5 s wait, a hung probe is killed
+via the manager) — no process in `NgrokService` bypasses `IProcessManager`.
+The tunnel's stdout/stderr are drained by background pumps for the life of
+the process (Debug-level logging only); an undrained pipe fills, ngrok
+blocks on write, and the tunnel silently stalls mid-stream while still
+reporting connected.
