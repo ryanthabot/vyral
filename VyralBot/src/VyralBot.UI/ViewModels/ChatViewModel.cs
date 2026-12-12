@@ -3360,6 +3360,39 @@ public class ChatViewModel : ViewModelBase
 				await SendDiscordDmAsync(discordDmChannelId, discordDmBotId ?? discordBotId, "\ud83e\udd16 I connect your accounts across platforms! DM me 'link' to get a code, then type '!link <code>' in the stream chat. 'delink <platform>' removes a link, '!linked' shows your status.", evt.Username);
 			}
 		}
+		// Stream-effect verbs (!flashlights/!lightson/!lightsoff/!streamdeck) are
+		// Discord-mod-channel commands (see TryHandleStreamEffectCommandAsync).
+		// On Twitch/Kick/YouTube they must not fall through silently: reply once
+		// in that platform's chat that the command runs only in Discord mod
+		// channels. Nothing is published, audited or fired here.
+		if ((string.Equals(evt.Platform, "Twitch", StringComparison.OrdinalIgnoreCase)
+				|| string.Equals(evt.Platform, "Kick", StringComparison.OrdinalIgnoreCase)
+				|| string.Equals(evt.Platform, "YouTube", StringComparison.OrdinalIgnoreCase))
+			&& StreamEffectPayloads.TryMatchVerb(evt.Message, out var streamFxVerb))
+		{
+			try
+			{
+				var streamFxReply = StreamEffectPayloads.BuildDiscordOnlyReply(streamFxVerb);
+				if (string.Equals(evt.Platform, "Twitch", StringComparison.OrdinalIgnoreCase))
+				{
+					await _twitchService.SendMessageAsync(streamFxReply);
+				}
+				else if (string.Equals(evt.Platform, "Kick", StringComparison.OrdinalIgnoreCase))
+				{
+					await _kickService.SendMessageAsync(streamFxReply);
+				}
+				else if (string.Equals(evt.Platform, "YouTube", StringComparison.OrdinalIgnoreCase))
+				{
+					await _youtubeService.SendMessageAsync(streamFxReply);
+				}
+				_logger.LogDebug("Stream-effect verb on {Platform} from {Username} replied Discord-only: {Command}", evt.Platform, evt.Username, evt.Message);
+			}
+			catch (Exception ex)
+			{
+				_logger.LogError(ex, "Error replying to stream-effect command on {Platform}: {Command}", evt.Platform, evt.Message);
+			}
+			return;
+		}
 		if (_workflowTriggerService != null && _workflowTriggerService.TryHandleCommand(evt.Platform, evt.Username, evt.Message ?? string.Empty, channel ?? string.Empty, discordBotId, async delegate(string text)
 		{
 			if (string.Equals(evt.Platform, "Twitch", StringComparison.OrdinalIgnoreCase))

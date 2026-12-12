@@ -15,7 +15,7 @@ LIFX cloud style).
 - `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the flash debounce lock (one flash loop at a time — concurrent triggers are dropped, not queued)
 - `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`
 - `src/VyralBot.UI/Services/StreamEffectSubscriber.cs` — EventBus subscriber: `StreamEffectEvent` → `ILightsClient` / `IStreamDeckService`; started once at app startup, never throws
-- `src/VyralBot.Core/Services/StreamEffects/` — `StreamEffectEvent`, `StreamEffectPayloads`, `StreamEffectCommandRouter` (`!flashlights` requires Mod, `!lightson`/`!lightsoff` require SeniorMod, `!streamdeck` requires Admin — see Discord gating below; audited to ModActions)
+- `src/VyralBot.Core/Services/StreamEffects/` — `StreamEffectEvent`, `StreamEffectPayloads` (verb list, anchored `TryMatchVerb` detection and the pinned Discord-only reply), `StreamEffectCommandRouter` (`!flashlights` requires Mod, `!lightson`/`!lightsoff` require SeniorMod, `!streamdeck` requires Admin — see Discord gating below; audited to ModActions; Discord mod channels only). On Twitch/Kick/YouTube the same verbs never fire: the unified chat handler replies once (`'!<verb>' runs only in Discord mod channels.`) and publishes/audits nothing
 - `src/VyralBot.Core/Services/StreamEffects/ILightsService.cs` — Core-side lights seam (`FlashAsync` / `SetPowerAsync` → `LightsResult`) resolved by the workflow lights nodes; mirrors the `ISoundService` pattern so VyralBot.Workflows needs no Integrations reference
 - `src/VyralBot.Integrations/Lights/LightsServiceAdapter.cs` — adapts the `ILightsClient` singleton onto `ILightsService` (❌/⚠️ messages → failed result, throws → failed result, run cancellation propagates); registered in `App.xaml.cs` against the same LightsManager instance as deck/chat
 - `src/VyralBot.Workflows/Nodes/BuiltIn/LightsNodes.cs` — `lights_flash` (Color/Times 1–20/IntervalMs 50–5000, variable-substituted, defaults #FF00AA/5/250) and `lights_power` (Action On/Off) nodes; unconfigured/offline/debounced fails the node so the error branch routes
@@ -63,7 +63,11 @@ LIFX cloud style).
      as triggered), replies `❌ Usage: …` with no event and no audit row on
      invalid input, and on valid input writes the canonical
      `streamfx:<verb>` ModActions audit row **before** publishing, so no
-     fired effect lacks an audit row on either path.
+     fired effect lacks an audit row on either path. The verbs are
+     Discord-mod-channel only: typed on Twitch/Kick/YouTube (anchored
+     `!`/`.` prefix, token-boundary match) they get a single honest reply
+     that they run only in Discord mod channels — no event, no audit row,
+     no effect
    - Settings → Stream FX → Test Flash
    - Workflow blocks `lights_flash` / `lights_power` (any trigger flow,
      including `rewardredeemed` event flows) → Core `ILightsService` →

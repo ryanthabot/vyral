@@ -29,6 +29,55 @@ public static class StreamEffectPayloads
     public const string AuditPrefix = "streamfx:";
 
     /// <summary>
+    /// Anchored stream-effect detection for non-Discord platforms: the message
+    /// must start (after leading whitespace) with a ! or . prefix followed by
+    /// a token-boundary verb from <see cref="Verbs"/> (case-insensitive).
+    /// Mid-sentence verb mentions and prefix-less text do not match. On a
+    /// match, <paramref name="verb"/> receives the canonical lowercase verb.
+    /// </summary>
+    public static bool TryMatchVerb(string? message, out string verb)
+    {
+        verb = "";
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return false;
+        }
+
+        var trimmed = message.TrimStart();
+        if (trimmed.Length < 2 || (trimmed[0] != '!' && trimmed[0] != '.'))
+        {
+            return false;
+        }
+
+        var rest = trimmed.Substring(1);
+        var end = rest.IndexOfAny(new[] { ' ', '\t', '\r', '\n' });
+        var token = end < 0 ? rest : rest.Substring(0, end);
+        if (token.Length == 0)
+        {
+            return false;
+        }
+
+        foreach (var candidate in Verbs)
+        {
+            if (string.Equals(token, candidate, StringComparison.OrdinalIgnoreCase))
+            {
+                verb = candidate;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The honest reply sent in Twitch/Kick/YouTube chat when a stream-effect
+    /// verb is typed there: these commands run only in Discord mod channels.
+    /// Nothing is published, audited or fired on that path.
+    /// </summary>
+    public static string BuildDiscordOnlyReply(string verb)
+        => $"'!{(verb ?? "").Trim().ToLowerInvariant()}' runs only in Discord mod channels.";
+
+    /// <summary>
     /// Builds the effect for <paramref name="verb"/>; tokens[0] is the verb and
     /// tokens[1..] are its arguments (the router's message tokenization shape).
     /// Assumes the arguments are valid — see <see cref="IsValid"/>.

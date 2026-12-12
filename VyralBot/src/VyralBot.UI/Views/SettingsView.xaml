@@ -2281,7 +2281,7 @@
                                                    Foreground="{DynamicResource TextSecondaryBrush}"
                                                    TextWrapping="Wrap"/>
                                     </Grid>
-                                    <TextBlock Text="These commands run in channels tagged Mod/Admin (Chat → Channels), or in the mod channel."
+                                    <TextBlock Text="Discord mod channels only: these commands run in Discord channels tagged Mod/Admin (Chat → Channels), or in the Discord mod channel — not in Twitch, Kick or YouTube chat (those platforms reply that the command runs only in Discord mod channels)."
                                                FontSize="11"
                                                Foreground="{DynamicResource TextMutedBrush}"
                                                TextWrapping="Wrap"/>
