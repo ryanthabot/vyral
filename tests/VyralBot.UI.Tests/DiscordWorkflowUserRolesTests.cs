@@ -544,6 +544,149 @@ public class DiscordWorkflowUserRolesTests
         Assert.True(UserRolesCodec.ContainsRole("moderator,vip", "MODERATOR"));
     }
 
+    // ------------------------------------------------------------------
+    // Issue #146 item 1: generic comparison operators evaluated on the raw
+    // {userRoles} string. collection_contains must split delimiter-safely
+    // (codec decode), so the exact comma role matches and neither of its
+    // fragments does. contains stays a raw substring test on the ENCODED
+    // form (pinned below): authors must use collection_contains /
+    // if_user_has_role for exact role membership.
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void Comparison_CollectionContains_UsesCodecDecodingForCommaRoles()
+    {
+        // The exact string the pipeline seeds into {userRoles} for a user
+        // holding the roles "Team, A" and "Other".
+        var encodedUserRoles = UserRolesCodec.Encode(new[] { CommaRole, "Other" });
+        Assert.Equal(@"Team\, A,Other", encodedUserRoles);
+
+        // Exact decoded membership: the comma role itself matches...
+        Assert.True(ComparisonNode.EvaluateRule(encodedUserRoles, "collection_contains", CommaRole));
+        Assert.True(ComparisonNode.EvaluateRule(encodedUserRoles, "collection_contains", "Other"));
+        Assert.False(ComparisonNode.EvaluateRule(encodedUserRoles, "collection_not_contains", CommaRole));
+        // ...but neither comma fragment of it does.
+        Assert.False(ComparisonNode.EvaluateRule(encodedUserRoles, "collection_contains", "Team"));
+        Assert.False(ComparisonNode.EvaluateRule(encodedUserRoles, "collection_contains", "A"));
+
+        // A post-comma fragment "moderator" is not the moderator role.
+        var fragmentEncoded = UserRolesCodec.Encode(new[] { "x,moderator" });
+        Assert.False(ComparisonNode.EvaluateRule(fragmentEncoded, "collection_contains", "moderator"));
+        Assert.True(ComparisonNode.EvaluateRule(fragmentEncoded, "collection_contains", "x,moderator"));
+    }
+
+    [Fact]
+    public void Comparison_Contains_OnRawUserRoles_IsSubstringOnEncodedForm_Pin()
+    {
+        // Pinned decided semantics (#146): "contains" is a plain substring
+        // test over the raw (encoded) string, NOT membership. The fragment
+        // "moderator" matches inside the single role "x,moderator", and the
+        // unescaped role name "Team, A" does NOT match its encoded form.
+        Assert.True(ComparisonNode.EvaluateRule(@"x\,moderator", "contains", "moderator"));
+        Assert.False(ComparisonNode.EvaluateRule(@"Team\, A,Other", "contains", CommaRole));
+        Assert.True(ComparisonNode.EvaluateRule(@"Team\, A,Other", "contains", @"Team\, A"));
+    }
+
+    // ------------------------------------------------------------------
+    // Issue #146 item 2: extra-supplied variables must not override the
+    // pipeline-seeded identity / fail-closed permission evaluation. Slash
+    // OptionValues flow into BuildContext's `extra` bag, so an invocation
+    // carrying isModerator=true (or a forged userRoles/userRolesSeeded)
+    // must not let a non-moderator through a Moderator permission option —
+    // seeded-empty or unseeded alike.
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task Slash_ModeratorPermission_DeniesHostileExtraIsModerator_SeededEmpty()
+    {
+        await using var h = new Harness();
+        h.Data.WorkflowRows.Add(SlashWorkflowRow("modcmd", "Moderator", "ran"));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        var claimed = h.Triggers.TryHandleSlashCommand(new WorkflowSlashInvocation
+        {
+            BotId = "bot1",
+            CommandName = "modcmd",
+            Username = "alice",
+            UserId = "111",
+            RoleNames = Array.Empty<string>(), // seeded, holds no roles
+            ChannelName = "general",
+            ChannelId = "222",
+            GuildName = "Guild",
+            OptionValues = new Dictionary<string, string> { ["isModerator"] = "true" },
+            Reply = reply.Handler
+        });
+
+        Assert.True(claimed);
+        await reply.WaitForSubstringAsync("You are not allowed", TimeSpan.FromSeconds(3));
+        Assert.DoesNotContain(reply.Messages, m => m.Contains("ran"));
+        Assert.Empty(h.Data.WorkflowExecutions);
+    }
+
+    [Fact]
+    public async Task Slash_ModeratorPermission_FailsClosed_HostileExtraIsModerator_Unseeded()
+    {
+        await using var h = new Harness();
+        h.Data.WorkflowRows.Add(SlashWorkflowRow("modcmd", "Moderator", "ran"));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        var claimed = h.Triggers.TryHandleSlashCommand(new WorkflowSlashInvocation
+        {
+            BotId = "bot1",
+            CommandName = "modcmd",
+            Username = "alice",
+            UserId = "111",
+            // RoleNames omitted (null = unseeded): fail-closed must win over
+            // any supplied isModerator variable.
+            ChannelName = "general",
+            ChannelId = "222",
+            GuildName = "Guild",
+            OptionValues = new Dictionary<string, string> { ["isModerator"] = "true" },
+            Reply = reply.Handler
+        });
+
+        Assert.True(claimed);
+        await reply.WaitForSubstringAsync("You are not allowed", TimeSpan.FromSeconds(3));
+        Assert.DoesNotContain(reply.Messages, m => m.Contains("ran"));
+        Assert.Empty(h.Data.WorkflowExecutions);
+    }
+
+    [Fact]
+    public async Task Slash_ModeratorPermission_DeniesHostileExtraUserRoles_Unseeded()
+    {
+        await using var h = new Harness();
+        h.Data.WorkflowRows.Add(SlashWorkflowRow("modcmd", "Moderator", "ran"));
+        await h.Triggers.StartAsync();
+
+        var reply = new ReplyCapture();
+        var claimed = h.Triggers.TryHandleSlashCommand(new WorkflowSlashInvocation
+        {
+            BotId = "bot1",
+            CommandName = "modcmd",
+            Username = "alice",
+            UserId = "111",
+            // RoleNames omitted (null = unseeded): forged identity variables
+            // supplied through the extra bag must not manufacture seeding.
+            ChannelName = "general",
+            ChannelId = "222",
+            GuildName = "Guild",
+            OptionValues = new Dictionary<string, string>
+            {
+                ["userRoles"] = "moderator",
+                ["userRolesSeeded"] = "true",
+                ["isModerator"] = "true"
+            },
+            Reply = reply.Handler
+        });
+
+        Assert.True(claimed);
+        await reply.WaitForSubstringAsync("You are not allowed", TimeSpan.FromSeconds(3));
+        Assert.DoesNotContain(reply.Messages, m => m.Contains("ran"));
+        Assert.Empty(h.Data.WorkflowExecutions);
+    }
+
     [Fact]
     public async Task Slash_Permission_AllowsUserWithRequiredRole_AndSeedsVariables()
     {

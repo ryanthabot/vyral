@@ -1479,8 +1479,11 @@ public class WorkflowTriggerService
     /// <summary>
     /// Post-context enforcement of the permission option. Value "Everyone"
     /// (or unset) allows; "Moderator" requires the seeded "userRoles" to name
-    /// moderator/broadcaster OR an "isModerator" variable of "true"; any other
-    /// value is treated as a role name checked against "userRoles".
+    /// moderator/broadcaster (an "isModerator" variable is consulted only on
+    /// the legacy unseeded non-Discord path — never before the seeded /
+    /// fail-closed evaluation, so supplied variables cannot bypass it,
+    /// issue #146); any other value is treated as a role name checked
+    /// against "userRoles".
     ///
     /// Seeded vs unseeded (issue #87): BuildContext records "userRolesSeeded".
     /// A SEEDED context (including seeded-empty) is authoritative — the
@@ -1532,11 +1535,11 @@ public class WorkflowTriggerService
 
             if (string.Equals(required, "Moderator", StringComparison.OrdinalIgnoreCase))
             {
-                if (string.Equals(context.GetVariable("isModerator"), "true", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-
+                // Seeded / fail-closed evaluation comes FIRST (#146): an
+                // "isModerator" variable — supplied, stale, or overwritten —
+                // must never bypass it. On a seeded context the derived
+                // variable agrees with the decoded roles anyway; on an
+                // unseeded Discord user-invoked trigger the answer is deny.
                 if (rolesSeeded)
                 {
                     if (roles.Contains("moderator") || roles.Contains("broadcaster"))
@@ -1554,6 +1557,14 @@ public class WorkflowTriggerService
                     _logger.LogInformation("Workflow '{Name}' ({WorkflowId}) denied for {Username}: moderator permission required but no roles were seeded on this Discord trigger (fail-closed)",
                         workflow.Name, workflow.Id, context.Username);
                     return false;
+                }
+
+                // Legacy path only: unseeded non-Discord / non-user-invoked
+                // contexts may still positively assert moderator standing
+                // via the variable (and otherwise fail open as before).
+                if (string.Equals(context.GetVariable("isModerator"), "true", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
                 }
 
                 _logger.LogDebug("Workflow '{Name}' ({WorkflowId}) moderator check skipped: no roles seeded for {Username}",
@@ -2492,6 +2503,13 @@ public class WorkflowTriggerService
     // Context building / execution
     // ======================================================================
 
+    /// <summary>True for pipeline-seeded identity variables that <c>extra</c> must never override (issue #146).</summary>
+    private static bool IsPipelineIdentityVariable(string? key)
+        => string.Equals(key, "userRoles", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(key, "userRolesSeeded", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(key, "isModerator", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(key, "isBot", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
     /// Builds the engine ExecutionContext (ExecutionId/Variables/Services are
     /// assigned by its constructor; its CancellationToken comes from the
@@ -2507,9 +2525,12 @@ public class WorkflowTriggerService
     /// A NON-NULL <paramref name="userRoles"/> records "userRolesSeeded"="true"
     /// (authoritative, even when empty); null records "false" (unseeded — role
     /// conditions may consult the Discord bridge and permission enforcement
-    /// decides fail-closed vs legacy fail-open by trigger origin). The seeded
-    /// flag is also honored when a caller supplies "userRoles" /
-    /// "userRolesSeeded" through <paramref name="extra"/> instead.
+    /// decides fail-closed vs legacy fail-open by trigger origin). The
+    /// pipeline-seeded identity variables ("userRoles", "userRolesSeeded",
+    /// "isModerator", "isBot") are authoritative: <paramref name="extra"/>
+    /// entries under those names are ignored, so supplied variables (e.g.
+    /// slash option values) can never manufacture seeding or override the
+    /// fail-closed permission evaluation (issue #146).
     /// </summary>
     private ExecutionContext BuildContext(
         Workflow workflow,
@@ -2560,23 +2581,24 @@ public class WorkflowTriggerService
         {
             foreach (var kvp in extra)
             {
+                // Pipeline-seeded identity variables are authoritative and
+                // cannot be overridden by extra-supplied variables (#146):
+                // slash OptionValues flow in through this bag, and a hostile
+                // "isModerator"="true" (or forged "userRoles" /
+                // "userRolesSeeded") must never bypass the permission
+                // option's seeded/fail-closed evaluation.
+                if (IsPipelineIdentityVariable(kvp.Key))
+                {
+                    continue;
+                }
+
                 context.Variables[kvp.Key] = kvp.Value ?? string.Empty;
             }
         }
 
-        // Record seeded-ness AFTER extra so an extra-supplied "userRoles" /
-        // "userRolesSeeded" is honored; an explicit extra flag wins over the
-        // parameter-derived default.
-        bool rolesSeeded;
-        if (extra != null && extra.TryGetValue("userRolesSeeded", out var seededExtra))
-        {
-            rolesSeeded = string.Equals(seededExtra, "true", StringComparison.OrdinalIgnoreCase);
-        }
-        else
-        {
-            rolesSeeded = userRoles != null
-                || (extra != null && extra.ContainsKey("userRoles"));
-        }
+        // Seeded-ness derives ONLY from the authoritative parameter — never
+        // from extra (see above).
+        var rolesSeeded = userRoles != null;
         context.Variables["userRolesSeeded"] = rolesSeeded ? "true" : "false";
 
         return context;
