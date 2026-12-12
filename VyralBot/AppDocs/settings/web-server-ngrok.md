@@ -1,6 +1,6 @@
 # API, Web Server & ngrok
 
-> The API & Webhooks category controls Vyral's embedded Kestrel web server and its ngrok tunnel — the shared infrastructure behind Kick webhooks, the OBS audio browser source, the public health endpoint, and the token-gated **Control API** (`/api/status`, `/api/stats/today`, `/api/version`, `POST /api/events/test`).
+> The API & Webhooks category controls Vyral's embedded Kestrel web server and its ngrok tunnel — the shared infrastructure behind Kick webhooks, the OBS audio browser source, the loopback health endpoint, and the token-gated **Control API** (`/api/status`, `/api/stats/today`, `/api/version`, `POST /api/events/test`).
 
 ## Overview
 
@@ -8,7 +8,7 @@ Vyral runs a small ASP.NET Core (Kestrel) web server inside the desktop process,
 
 - **Kick webhooks** — channel events (follows, subscriptions, moderation, stream metadata) delivered from Kick's servers to `{public-url}/webhooks/kick`. This is the only platform that needs inbound webhooks: Twitch uses an outbound EventSub WebSocket and YouTube polls the API.
 - **Browser-source audio** — the server hosts `audio.html` and the `/sounds/*` files plus a `/audio-ws` WebSocket, so OBS (or any browser) can play event sounds on the stream. See [Browser Sources](../stream-tools/browser-sources.md).
-- **Health endpoint** — `GET /webhooks/health` returns a simple JSON status payload, used by the TEST HEALTH button and the setup wizard.
+- **Health endpoint** — `GET /webhooks/health` returns a simple JSON status payload; it is loopback-only (the TEST HEALTH button opens the loopback URL, and the public tunnel hostname intentionally cannot reach it — see the tunnel host gate under [What you get once it runs](#what-you-get-once-it-runs)).
 - **Control API** — a minimal, read-mostly JSON API under `/api` for community tools and streamer dashboards: live status, today's event counts, the app version, and a way to fire a test event over HTTP. Token-gated (see [The Control API](#the-control-api)).
 
 The whole stack is managed from **Settings → API & Webhooks** and one prerequisite: the 4-step **Ngrok Setup Wizard**.
@@ -22,7 +22,7 @@ Click **RUN SETUP** on the Ngrok Tunnel card. The wizard has four steps:
 1. **Install ngrok** — opens the Microsoft Store page for ngrok and verifies installation by running `ngrok version`. ngrok must be on your PATH.
 2. **Sign in** — opens https://dashboard.ngrok.com/login so you can create/log into an ngrok account.
 3. **Copy your authtoken** — opens https://dashboard.ngrok.com/get-started/your-authtoken in an embedded browser, with a modal to paste the token into.
-4. **Verify** — the TEST CONNECTION button checks the token's format, starts the web server and a real tunnel, fetches `{public-url}/webhooks/health` through the tunnel, and tears both back down. Passing this step means the entire pipeline works.
+4. **Verify** — the TEST CONNECTION button checks the token's format, starts the web server and a real tunnel, POSTs an unsigned `{}` to `{public-url}/webhooks/kick` through the tunnel (the signature middleware's 401 proves the tunnel reaches Kestrel; `/webhooks/health` itself is loopback-only), and tears both back down. Passing this step means the entire pipeline works.
 
 Finishing the wizard saves the token per-profile (a plaintext `ngrok_credentials.json` inside the profile folder) **and** writes it into ngrok's own machine-level config with `ngrok config add-authtoken` — so the token JSON is per-profile, but the ngrok agent config on your machine is shared across all profiles.
 
@@ -35,7 +35,7 @@ Three cards (plus a static "About Webhook Infrastructure" card):
 **Webhook Server.** START / STOP buttons, a status dot and text, the current public URL, and two helpers:
 
 - **COPY URL** — copies the tunnel URL to the clipboard.
-- **TEST HEALTH** — opens `{public-url}/webhooks/health` in your browser to verify the tunnel end-to-end.
+- **TEST HEALTH** — opens `http://localhost:{port}/webhooks/health` in your browser to verify the local server (the health endpoint is loopback-only; the tunnel hostname intentionally gets a 403 there).
 - **STOP is blocked while features depend on the server.** If Kick webhooks are enabled, stopping is refused and the card lists the active dependencies. Disable the webhooks first (in the [Kick settings](overview.md)), then stop.
 
 **Server Configuration.**
@@ -53,7 +53,7 @@ Edits to the Authentication Token here **persist** (fixed 2026-08-15): Save call
 
 - **Kick webhook events** start arriving. Enable the webhooks toggle in the Kick settings page (Settings → Platforms → Kick); it requires the server to be running, a stored Kick access token, and your Kick user ID. Once enabled, the server cannot be stopped until you disable them again.
 - **Browser-source audio** — `http://localhost:5000/audio.html` becomes usable as an OBS browser source for event sounds (volume honored); see [Audio Settings](../stream-tools/audio.md) and [Sounds](../stream-tools/sounds.md).
-- **A public health endpoint** — anyone with the tunnel URL can check `GET /webhooks/health` and get a small JSON status payload.
+- **A contained tunnel** — ngrok forwards the whole local port, but a tunnel-host gate in the embedded server only lets the public hostname reach the two authenticated branches: `/webhooks/kick` (RSA signature) and `/api` (Bearer token). Everything else — the health endpoint, overlay pages, `/sounds/*`, `/audio-ws`, `/chatfeed/data`, `/songs/*` — answers 403 to tunnel-host requests and keeps working normally from `localhost`.
 - **Auto-reconnect on launch** — with Auto-start on Launch enabled, each start of Vyral brings the whole stack up automatically during profile load.
 - **Automatic Kick webhook healing on URL rotation** — if the free-plan tunnel URL changes, the coordinator refreshes the Kick token if needed and resubscribes the webhooks to the new URL (fixed 2026-08-15); the manual off/on toggle is only the fallback if that fails.
 
@@ -117,13 +117,14 @@ The full internals — middleware order, signature validation, subscription orch
 |---|---|
 | [WebServerSettingsView.xaml](../../src/VyralBot.UI/Views/WebServerSettingsView.xaml) | Both screens: the three main cards and the inline ngrok token/region editor |
 | [WebServerSettingsViewModel.cs](../../src/VyralBot.UI/ViewModels/WebServerSettingsViewModel.cs) | Load/save, start/stop with dependency gating, setup-completeness check, auto-start side effect |
-| [NgrokSetupWizardViewModel.cs](../../src/VyralBot.UI/ViewModels/NgrokSetupWizardViewModel.cs) | The 4-step wizard, including the end-to-end tunnel health test and the token save + `ngrok config add-authtoken` write |
+| [NgrokSetupWizardViewModel.cs](../../src/VyralBot.UI/ViewModels/NgrokSetupWizardViewModel.cs) | The 4-step wizard, including the end-to-end tunnel test (unsigned POST to `/webhooks/kick` expecting 401 — health is loopback-only) and the token save + `ngrok config add-authtoken` write |
 | [WebServerEntities.cs](../../src/VyralBot.Data/Entities/WebServerEntities.cs) | `WebServerSettings` entity (single row, Id=1) and `WebhookSubscription` |
 | [WebhookCoordinatorService.cs](../../src/VyralBot.Api/Services/WebhookCoordinatorService.cs) | Orchestrates Kestrel + ngrok + Kick subscriptions; auto-start; URL-change warning |
 | [NgrokService.cs](../../src/VyralBot.Api/Services/NgrokService.cs) | Spawns the ngrok process, polls its local API for the public URL, monitors for changes, persists the per-profile token |
 | [WebServerService.cs](../../src/VyralBot.Api/Services/WebServerService.cs) | The embedded Kestrel host: controllers, validation middleware, static files, `/audio-ws` |
 | [ApiController.cs](../../src/VyralBot.Api/Controllers/ApiController.cs) | Control API routes: `/api/status`, `/api/stats/today`, `/api/version`, `POST /api/events/test` |
 | [ControlApiAuthMiddleware.cs](../../src/VyralBot.Api/Middleware/ControlApiAuthMiddleware.cs) | Fail-closed Bearer gate for every `/api` path (token = webhook token, fixed-time compare, 16 KB body cap) |
+| [TunnelHostGateMiddleware.cs](../../src/VyralBot.Api/Middleware/TunnelHostGateMiddleware.cs) | Tunnel-host containment: non-loopback Host reaches only `/webhooks/kick` + `/api`, 403 everything else (issue #86) |
 | [ControlApiStatusService.cs](../../src/VyralBot.Api/Services/ControlApiStatusService.cs) | Builds the `/api/status` payload: uptime, platform/OBS/restream state, viewer counts |
 | [TestEventPublisher.cs](../../src/VyralBot.Integrations/Testing/TestEventPublisher.cs) | The 17 canned test-event payloads — shared by the Event Testing page and the control API |
 

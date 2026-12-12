@@ -131,6 +131,15 @@ public class WebServerService : IDisposable
                     throw;
                 }
             });
+            // Host-header gate (issue #86): the socket binds loopback only, but an
+            // ngrok tunnel forwards the whole port under its public hostname. A
+            // tunnel-host request may therefore only reach the signature-checked
+            // /webhooks/kick and the Bearer-gated /api branches; everything else
+            // (static overlay pages, /sounds, /audio-ws, the loopback JSON
+            // surfaces) is 403 before any of it can run. Loopback-Host requests
+            // pass through untouched. Must run before UseStaticFiles and the
+            // /audio-ws map below so no loopback-only surface is tunnel-reachable.
+            _app.UseMiddleware<VyralBot.Api.Middleware.TunnelHostGateMiddleware>();
             _app.UseWebSockets();
 
             // Serve static files (audio.html, sounds) from the app's output wwwroot.
