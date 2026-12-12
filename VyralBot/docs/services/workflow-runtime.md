@@ -126,3 +126,48 @@ touching the service, `Shown=false` maps onto
 `NodeResult.Fail(message)` (error branch / workflow Error Handler), service
 exceptions fail instead of throwing, and run-level cancellation is rethrown
 so the run records `"Cancelled"`.
+
+## HTTP Request block — SSRF guardrails, response cap, status semantics
+
+`Nodes/HttpNode.cs` (`http_request`; params `Method`/`Url`/`Headers`/`Body`/
+`SaveAs`, all but `Method` `{variable}`-substituted — `Headers` is split per
+configured line first and each half substituted separately with CR/LF
+stripped, so a variable cannot inject header lines; `SaveAs` is substituted
+too). This block is reachable with viewer-steerable variables (e.g. a
+community-shared flow with `Url = https://{args}`), so it may only talk to
+the public internet:
+
+- **Address check before connecting.** The host is resolved and *every*
+  resulting address must be public (`HttpRequestNode.IsPublicAddress`):
+  loopback, RFC1918, link-local (incl. `169.254.169.254` cloud metadata),
+  CGNAT `100.64/10`, `0/8`, documentation/benchmark/multicast/reserved
+  ranges, IPv6 ULA/link-local/site-local, and v4-mapped/NAT64/6to4 forms
+  embedding a non-public IPv4 are refused. A mixed public+private DNS answer
+  is refused outright. Literal-IP hosts skip DNS.
+- **Redirects are manual** (max `MaxRedirects` = 5 hops, `307/308` preserve
+  method+body, `303`/`301`+`302`-POST downgrade to GET) and each hop —
+  including every redirect target — is re-validated before it is sent.
+  `Authorization`/`Cookie` are dropped on a cross-origin redirect.
+- **Connect-callback backstop.** The shared `SocketsHttpHandler` disables
+  proxies and installs a `ConnectCallback` that re-resolves, re-checks every
+  address, and dials only a validated address — closing the DNS-rebinding
+  race between the pre-check and the connect. (An injected test handler
+  bypasses sockets, so tests rely on the pre-check, which runs either way;
+  the internal handler/resolver seam exists for `VyralBot.UI.Tests` via
+  `InternalsVisibleTo` on the Workflows project.)
+- **Response cap.** The body is streamed (`ResponseHeadersRead`) under one
+  overall 15 s deadline (linked token — `HttpClient.Timeout` alone stops
+  covering the download once headers are read) and capped at
+  `MaxResponseBytes` = 1 MiB. An oversized response is truncated at the cap,
+  stored, and **fails** the node.
+- **Status semantics.** Only 2xx succeeds. Non-2xx (incl. a redirect with no
+  `Location`) fails the node to its error branch — but `{http_status}` and
+  the capped body are stored first, so an error handler can inspect them.
+  Error messages use a user-info-stripped URL.
+
+Breaking change, by design: flows that used this block to call LAN-only
+endpoints (Hue bridge, Home Assistant, router admin, `localhost` APIs) now
+fail with a "non-public IP address" error. Those targets keep their
+dedicated integrations (e.g. the lights webhook client), which are
+streamer-configured rather than URL-variable-driven. Regression coverage:
+`tests/VyralBot.UI.Tests/HttpRequestNodeSecurityTests.cs`.

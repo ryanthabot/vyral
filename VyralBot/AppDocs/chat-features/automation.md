@@ -174,7 +174,7 @@ Only Hue and the generic webhook exist today, and only flash + power — no scen
 
 | Block (`type`) | What it does | Key settings |
 |---|---|---|
-| 🌐 `http_request` — HTTP Request | Calls an external API; the response body is stored as `{http_response}` and the status as `{http_status}`. | `Method` (GET/POST/PUT/DELETE), `Url`, `Headers` (`Key: Value` per line), `Body`, `SaveAs` (variable name, default `http_response`) |
+| 🌐 `http_request` — HTTP Request | Calls a **public** external API; the response body is stored as `{http_response}` and the status as `{http_status}`. Private/loopback/link-local (incl. cloud-metadata) addresses are blocked — including every redirect hop — so viewer-supplied URL variables cannot reach LAN devices; use the dedicated device integrations for those. A non-2xx status, and a response over 1 MiB (truncated at the cap), **fail the node** to its error port (status/body are still stored). | `Method` (GET/POST/PUT/DELETE), `Url` (supports `{variables}`), `Headers` (`Key: Value` per line, supports `{variables}`), `Body`, `SaveAs` (variable name, supports `{variables}`, default `http_response`) |
 | ⏱️ `wait` — Delay | Pauses the flow for a fixed duration. | `seconds` (default 5) |
 | 🔊 `play_sound` — Play Sound | Plays a file from your [Sounds](../stream-tools/sounds.md) library — from a command, timer or event flow, at an optional volume. Respects the Streamer/Stream output toggles (added in 1.1.0; the 25th action block at its addition — the four Streaming blocks above brought the total to 29). | `SoundName` (file name as listed on the Sounds page, supports `{variables}`), `Volume` (0–100, default 100) |
 | 📝 `log` — Log | Writes a message to the engine log (debugging). | `text` |
