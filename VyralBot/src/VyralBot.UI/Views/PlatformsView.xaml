@@ -51,8 +51,9 @@
                          Foreground="{DynamicResource TextSecondaryBrush}"
                          Margin="0,0,0,24"/>
 
-                <!-- Coming-soon feedback: TikTok/Facebook/Rumble card clicks
-                     set StatusMessage; collapsed when empty (AutomationView pattern) -->
+                <!-- Coming-soon feedback: TikTok card click sets StatusMessage;
+                     collapsed when empty (AutomationView pattern). Facebook/Rumble
+                     cards are disabled Coming Soon with no click handler (#131). -->
                 <TextBlock Text="{Binding StatusMessage}"
                            FontSize="14"
                            Foreground="{DynamicResource TextSecondaryBrush}"
@@ -392,15 +393,16 @@
                         </StackPanel>
                     </materialDesign:Card>
 
-                    <!-- Facebook Gaming Card (coming soon — informational only) -->
+                    <!-- Facebook Gaming Card (coming soon: disabled, same pattern as
+                         the Settings card and the TikTok card — no click handler) -->
                     <materialDesign:Card Grid.Row="6" Grid.Column="0"
                                         Padding="32"
                                         Background="{DynamicResource CardBackgroundBrush}"
                                         Effect="{DynamicResource CardShadow}"
-                                        Cursor="Hand">
-                        <materialDesign:Card.InputBindings>
-                            <MouseBinding Command="{Binding SelectFacebookCommand}" MouseAction="LeftClick"/>
-                        </materialDesign:Card.InputBindings>
+                                        IsEnabled="False"
+                                        Opacity="0.6"
+                                        ToolTipService.ShowOnDisabled="True"
+                                        ToolTip="Coming Soon — this platform is not available yet">
                         <StackPanel HorizontalAlignment="Center">
                             <materialDesign:PackIcon Kind="ViewDashboard"
                                                      Width="64"
@@ -448,15 +450,16 @@
                         </StackPanel>
                     </materialDesign:Card>
 
-                    <!-- Rumble Card (coming soon — informational only) -->
+                    <!-- Rumble Card (coming soon: disabled, same pattern as
+                         the Settings card and the TikTok card — no click handler) -->
                     <materialDesign:Card Grid.Row="6" Grid.Column="2"
                                         Padding="32"
                                         Background="{DynamicResource CardBackgroundBrush}"
                                         Effect="{DynamicResource CardShadow}"
-                                        Cursor="Hand">
-                        <materialDesign:Card.InputBindings>
-                            <MouseBinding Command="{Binding SelectRumbleCommand}" MouseAction="LeftClick"/>
-                        </materialDesign:Card.InputBindings>
+                                        IsEnabled="False"
+                                        Opacity="0.6"
+                                        ToolTipService.ShowOnDisabled="True"
+                                        ToolTip="Coming Soon — this platform is not available yet">
                         <StackPanel HorizontalAlignment="Center">
                             <materialDesign:PackIcon Kind="PlayCircleOutline"
                                                      Width="64"

@@ -13,6 +13,18 @@ shortcut chip (publishes `NavigateToPageEvent`).
   `YoutubeChatSettingsViewModel`, `TiktokChatSettingsViewModel`, `DiscordChatSettingsViewModel`
 - **Quick-settings popups (ChatView):** `Views/{Twitch,Kick,Youtube,Tiktok,Discord}ChatSettingsView.xaml`
 
+## Connection status (issue #131)
+Per-tab status is bound to live state, never the DB row alone:
+`ChatHubViewModel.ResolveLiveStatus` checks
+`PlatformConnectionService.IsPlatformConnected` first ("Connected"), then
+falls back to the persisted row only for "Error — not connected" /
+"Configured — not connected" (credentials stored, service down) /
+"Not connected" — the same rule as `PlatformsViewModel.ResolveLiveStatus`
+(#123). The header shows `CurrentPlatformStatus` with that text; TikTok
+always shows "Coming Soon" (no pipeline). `Is*Connected` drives the
+Connect/Disconnect buttons, the not-connected warning and the settings
+disable gate.
+
 ## General card (all platforms)
 | Control | Persistence |
 |---|---|

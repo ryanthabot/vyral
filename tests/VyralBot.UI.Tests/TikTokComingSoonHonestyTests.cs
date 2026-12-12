@@ -17,11 +17,12 @@ namespace VyralBot.UI.Tests;
 /// platforms (Facebook/Rumble), while the 7-platform linking-enum note stays.
 ///
 /// (2) UI: PlatformsView.xaml had no binding to StatusMessage at all, so the
-/// correctly-computed coming-soon messages for TikTok / Facebook / Rumble
-/// (PlatformsViewModel.cs) were never displayed — clicking the clickable
-/// Coming Soon cards appeared dead. The platform-selection view must bind
-/// StatusMessage with a visible/collapsed-when-empty pattern (as sibling
-/// views do) so all three messages actually show.
+/// correctly-computed coming-soon message for TikTok (PlatformsViewModel.cs)
+/// was never displayed — clicking the clickable Coming Soon card appeared
+/// dead. The platform-selection view must bind StatusMessage with a
+/// visible/collapsed-when-empty pattern (as sibling views do) so the message
+/// actually shows. (Facebook/Rumble cards became disabled Coming Soon with
+/// no click handler in #131 — Issue131HonestyTests pins that.)
 /// </summary>
 public class TikTokComingSoonHonestyTests
 {
@@ -86,9 +87,9 @@ public class TikTokComingSoonHonestyTests
             "copy the sibling visible/collapsed pattern (StringToVisibilityConverter or DataTrigger).");
 
         // The binding must live in the platform-selection view (the grid shown
-        // when no platform is selected), because that is where the TikTok /
-        // Facebook / Rumble cards are clicked and where SelectTikTokAsync /
-        // SelectFacebookAsync / SelectRumbleAsync leave the user.
+        // when no platform is selected), because that is where the TikTok card
+        // is clicked and where SelectTikTokAsync leaves the user. (Facebook /
+        // Rumble cards are disabled with no click handler since #131.)
         var selectionStart = xaml.IndexOf("ShowPlatformSelection", StringComparison.Ordinal);
         var selectionEnd = xaml.IndexOf("<!-- WebView Setup", StringComparison.Ordinal);
         var statusIndex = xaml.IndexOf("{Binding StatusMessage}", StringComparison.Ordinal);
@@ -98,7 +99,7 @@ public class TikTokComingSoonHonestyTests
     }
 
     [Fact]
-    public void PlatformsViewModel_SetsComingSoonMessages_ForTikTokFacebookRumble()
+    public void PlatformsViewModel_SetsComingSoonMessage_ForTikTok()
     {
         var root = FindRepoRoot()
             ?? throw new InvalidOperationException(
@@ -108,11 +109,12 @@ public class TikTokComingSoonHonestyTests
         Assert.True(File.Exists(vmPath), $"Expected view model at {vmPath}");
         var source = File.ReadAllText(vmPath);
 
-        // Guard: the messages themselves are already computed correctly; the
-        // bug is that the view never displayed them. These must stay intact.
+        // Guard: the TikTok message is computed correctly and the view must
+        // display it. Facebook/Rumble no longer set a message at all — their
+        // Platforms cards are disabled Coming Soon with no click handler
+        // (issue #131; the stub commands were removed, see
+        // Issue131HonestyTests). This must stay intact for TikTok.
         Assert.Contains("TikTok integration is coming soon — chat is not available yet.", source);
-        Assert.Contains("Facebook Gaming support is coming soon", source);
-        Assert.Contains("Rumble support is coming soon", source);
     }
 
     private static string? FindRepoRoot()
