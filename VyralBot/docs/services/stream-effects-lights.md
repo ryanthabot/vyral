@@ -130,14 +130,18 @@ itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
 - **Direct commands** (`ChatViewModel.TryHandleStreamEffectCommandAsync`):
   guild-only — a DM (empty `GuildId`) is silently ignored, firing nothing
   and sending no denial reply. The channel must also pass
-  `IsStreamEffectChannelAsync`: an empty channel never passes; otherwise it
-  passes when no connected-channel service is wired, or
-  `IConnectedChannelService.AcceptsCommandsAsync` accepts it (nothing
-  configured → every channel accepted, legacy rule; once configured, only
-  monitoring-enabled channels tagged Moderation or Admin), or it is the
-  configured mod channel (`Mod.ChannelId` config, falling back to the
-  primary bot's `DiscordBots.ModChannelId`). Anything else silently falls
-  through to other handlers.
+  `IsStreamEffectChannelAsync`: an empty channel never passes; a missing
+  connected-channel service never allows by itself. Otherwise it passes when
+  the strict `IConnectedChannelService.AcceptsStreamEffectCommandsAsync`
+  accepts it (the channel must be configured for the origin bot, monitored,
+  and tagged Moderation or Admin — NO legacy allow-all: with nothing
+  configured streamfx is denied everywhere, unlike the general
+  `AcceptsCommandsAsync` legacy rule), or it is the origin bot's configured
+  mod channel (`Mod.ChannelId` config, falling back to that bot's
+  `DiscordBots.ModChannelId` row via
+  `ModCommandEngine.ResolveModChannelIdAsync(data, botId)` — resolved
+  per origin bot, so a non-primary bot's mod channel matches its own
+  messages). Anything else silently falls through to other handlers.
 - **`!mod <verb>`** (`ModCommandEngine.HandleMessageAsync`): inert when no
   mod channel is configured, and only the configured mod channel itself
   (same `Mod.ChannelId` → `ModChannelId` resolution) carries `!mod`

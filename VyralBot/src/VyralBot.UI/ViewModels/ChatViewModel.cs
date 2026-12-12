@@ -2888,12 +2888,12 @@ public class ChatViewModel : ViewModelBase
 	}
 
 	/// <summary>
-	/// True when stream-effect commands may run in this channel: a channel that
-	/// accepts tier-gated commands (channels tagged Mod/Admin; legacy: every
-	/// channel while nothing is configured), or the bot's configured mod
-	/// channel — resolved the same way the !mod engine's channel provider
-	/// resolves it (Config "Mod.ChannelId", falling back to the bot's
-	/// DiscordBots.ModChannelId row).
+	/// True when stream-effect commands may run in this channel (issue #94):
+	/// either a channel configured for the ORIGIN bot, monitored and tagged
+	/// Mod/Admin (strict check — no legacy allow-all when nothing is
+	/// configured, and a missing connected-channel service never allows), or
+	/// that origin bot's configured mod channel. This matches the Discord
+	/// gating in ModCommandEngine, which is mod-channel-only.
 	/// </summary>
 	private async Task<bool> IsStreamEffectChannelAsync(string? botId, string? channelId)
 	{
@@ -2902,18 +2902,18 @@ public class ChatViewModel : ViewModelBase
 			return false;
 		}
 
-		if (_connectedChannels == null ||
-			await _connectedChannels.AcceptsCommandsAsync(botId ?? "", channelId))
+		if (_connectedChannels != null &&
+			await _connectedChannels.AcceptsStreamEffectCommandsAsync(botId ?? "", channelId))
 		{
 			return true;
 		}
 
-		var modChannelId = await ResolveModChannelIdAsync();
+		var modChannelId = await ResolveModChannelIdAsync(botId);
 		return !string.IsNullOrWhiteSpace(modChannelId) &&
 			string.Equals(channelId.Trim(), modChannelId!.Trim(), StringComparison.OrdinalIgnoreCase);
 	}
 
-	private async Task<string?> ResolveModChannelIdAsync()
+	private async Task<string?> ResolveModChannelIdAsync(string? botId)
 	{
 		if (_dataService == null)
 		{
@@ -2922,17 +2922,11 @@ public class ChatViewModel : ViewModelBase
 
 		try
 		{
-			string? configured = await _dataService.GetConfigValueAsync("Mod.ChannelId");
-			if (!string.IsNullOrWhiteSpace(configured))
-			{
-				return configured;
-			}
-
-			string? primaryBotId = _discordBotManager.Primary?.BotId;
-			IEnumerable<DiscordBot> botRows = await _dataService.GetDiscordBotsAsync();
-			return (!string.IsNullOrWhiteSpace(primaryBotId)
-				? botRows.FirstOrDefault(b => string.Equals(b.Id, primaryBotId, StringComparison.Ordinal))
-				: botRows.FirstOrDefault(b => !string.IsNullOrWhiteSpace(b.ModChannelId)))?.ModChannelId;
+			// Per-origin-bot resolution: the shared resolver returns the
+			// configured Mod.ChannelId when set, otherwise the given bot's
+			// DiscordBots.ModChannelId row — so a non-first bot's mod channel
+			// is matched for messages from that bot.
+			return await ModCommandEngine.ResolveModChannelIdAsync(_dataService, botId);
 		}
 		catch (Exception exception)
 		{
