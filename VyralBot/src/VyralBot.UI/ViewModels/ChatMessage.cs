@@ -120,14 +120,21 @@ public class ChatMessage : INotifyPropertyChanged
 		// and then mutates that dictionary directly (#116). Compare the
 		// desired badges against the ones the last compute used, so late
 		// mutations still compute while setter-then-Initialize callers
-		// (desired unchanged) remain a no-op.
+		// (desired unchanged) remain a no-op. The mirror edge (#147): the
+		// dictionary mutated to EMPTY after the setter must also recompute —
+		// the empty compute clears the stale published badges and bumps the
+		// generation, invalidating any still-pending load so a removed
+		// badge cannot publish late. A fresh message that was never computed
+		// and has nothing desired remains a no-op.
 		var desired = BuildDesiredBadges();
 		bool needsCompute;
+		bool hadDesiredBadges;
 		lock (_badgeImagesLock)
 		{
 			needsCompute = _badgeImages == null || !desired.SequenceEqual(_desiredBadges);
+			hadDesiredBadges = _desiredBadges.Count > 0;
 		}
-		if (needsCompute && _badges.Count > 0)
+		if (needsCompute && (_badges.Count > 0 || hadDesiredBadges))
 		{
 			ComputeBadgeImages();
 		}

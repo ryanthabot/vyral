@@ -58,56 +58,79 @@ public class ChatMessageBadgeAsyncTests
     [Fact]
     public void BadgesSetter_UncachedRemoteBadge_DoesNotBlockCaller()
     {
-        // Ensure the subscriber badge URL is NOT in the static cache, so the
-        // setter hits the download path (the first-sighting case from #24).
-        ClearBadgeCaches();
-
-        long elapsedMs = -1;
-        int immediateCount = -1;
-        Exception? threadError = null;
-
-        // BitmapImage creation is STA-friendly in the app (UI thread), so run
-        // the probe on an STA thread just like production caller threads.
-        var thread = new Thread(() =>
+        // Issue #147 (Part B): deterministic version of this pre-existing
+        // test. It used the real network and a stopwatch bound, so it flaked
+        // both ways — a fast CDN/download could populate BadgeImages before
+        // the immediate count was read, and a slow machine/network could
+        // exceed the elapsed bound. A gated fake handler makes "download
+        // still in flight" a fact the test controls instead of a race: the
+        // setter cannot have waited for (or observed) the badge, because
+        // the gate is only released after those assertions.
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new StubHandler(async (request, cancellationToken) =>
         {
-            try
+            await gate.Task.ConfigureAwait(false);
+            return PngResponse();
+        });
+        // Installing the fake client also clears the single-flight caches,
+        // so the subscriber badge is guaranteed uncached (first sighting,
+        // the #24 download path).
+        var (fakeClient, originalClient) = InstallFakeClient(handler);
+        try
+        {
+            ChatMessage? message = null;
+            long elapsedMs = -1;
+            int immediateCount = -1;
+
+            // BitmapImage creation is STA-friendly in the app (UI thread), so
+            // run the probe on an STA thread just like production callers.
+            var error = RunOnStaThread(() =>
             {
-                var message = new ChatMessage { Username = "alice", Message = "hi" };
+                var created = new ChatMessage { Username = "alice", Message = "hi" };
                 var sw = Stopwatch.StartNew();
-                message.Badges = new Dictionary<string, string>
+                created.Badges = new Dictionary<string, string>
                 {
                     ["subscriber"] = "1",
                 };
                 sw.Stop();
                 elapsedMs = sw.ElapsedMilliseconds;
-                immediateCount = message.BadgeImages.Count;
-            }
-            catch (Exception ex)
-            {
-                threadError = ex;
-            }
-        });
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        thread.Join();
+                immediateCount = created.BadgeImages.Count;
+                message = created;
+            });
 
-        Assert.Null(threadError);
-        Assert.True(elapsedMs >= 0, "Badges setter did not run.");
+            Assert.Null(error);
+            Assert.True(elapsedMs >= 0, "Badges setter did not run.");
 
-        // Async loading contract: the setter must return without waiting on
-        // the network. A generous bound — the sync-over-async path blocks
-        // for the full download (up to the 5s HttpClient timeout) — while
-        // the async path returns in milliseconds.
-        Assert.True(elapsedMs < 1500,
-            $"Badges setter blocked the caller for {elapsedMs}ms on an uncached remote badge " +
-            "(sync-over-async download) — expected non-blocking async load.");
+            // Async loading contract: the setter returned while the download
+            // was still gated in flight. A generous bound — the old
+            // sync-over-async path blocks for the full download (up to the
+            // 5s HttpClient timeout; here it would block on the gate until
+            // RunOnStaThread's join times out) — while the async path
+            // returns in milliseconds.
+            Assert.True(elapsedMs < 1500,
+                $"Badges setter blocked the caller for {elapsedMs}ms on an uncached remote badge " +
+                "(sync-over-async download) — expected non-blocking async load.");
 
-        // Uncached remote badges are not yet available when the setter
-        // returns: the list starts empty and is published later via
-        // PropertyChanged("BadgeImages") when the download completes.
-        // (Pre-fix, a fast download instead populates the list synchronously
-        // during the setter, which is exactly the reported blocking.)
-        Assert.Equal(0, immediateCount);
+            // The badge cannot be available yet — the fake download is still
+            // gated — so the list deterministically starts empty. It is
+            // published later via PropertyChanged("BadgeImages").
+            Assert.Equal(0, immediateCount);
+            Assert.Equal(1, handler.CallCount);
+
+            gate.SetResult();
+            Assert.True(
+                WaitUntil(() => message!.BadgeImages.Count == 1),
+                "Badge image never published after the gated download completed.");
+            Assert.Equal("Subscriber", message!.BadgeImages[0].Name);
+            Assert.Equal(1, handler.CallCount);
+        }
+        finally
+        {
+            // Release even on assertion failure so a regressed blocking
+            // setter thread (parked on the gate) can unwind.
+            gate.TrySetResult();
+            RestoreFakeClient(fakeClient, originalClient);
+        }
     }
 
     [Fact]
@@ -584,6 +607,122 @@ public class ChatMessageBadgeAsyncTests
         }
     }
 
+    /// <summary>
+    /// Issue #147 (Part B): the mirror edge of the test above. The setter
+    /// computes with a badge, the dictionary is then mutated to EMPTY, and
+    /// InitializeBadges must clear the published badges instead of parking
+    /// on the stale computed list. Mutating the same badge back in must
+    /// publish again.
+    /// </summary>
+    [Fact]
+    public void BadgeDictMutatedToEmptyAfterSetter_InitializeBadgesClearsPublishedBadges()
+    {
+        var handler = new StubHandler((request, cancellationToken) =>
+            Task.FromResult(PngResponse()));
+        var (fakeClient, originalClient) = InstallFakeClient(handler);
+        try
+        {
+            ChatMessage? message = null;
+            var error = RunOnStaThread(() =>
+            {
+                var created = new ChatMessage { Username = "viewer", Message = "hi" };
+                created.Badges = new Dictionary<string, string>
+                {
+                    ["subscriber"] = "1",
+                };
+                message = created;
+            });
+            Assert.Null(error);
+            Assert.NotNull(message);
+            Assert.True(
+                WaitUntil(() => message!.BadgeImages.Count == 1, timeoutMs: 5000),
+                "Subscriber badge never published from the setter.");
+            Assert.Equal("Subscriber", message!.BadgeImages[0].Name);
+
+            int countAfterClear = -1;
+            var clearError = RunOnStaThread(() =>
+            {
+                message!.Badges.Clear();
+                message.InitializeBadges();
+                countAfterClear = message.BadgeImages.Count;
+            });
+            Assert.Null(clearError);
+            Assert.Equal(0, countAfterClear);
+            Assert.Empty(message!.BadgeImages);
+
+            var reAddError = RunOnStaThread(() =>
+            {
+                message!.Badges["subscriber"] = "1";
+                message.InitializeBadges();
+            });
+            Assert.Null(reAddError);
+            Assert.True(
+                WaitUntil(() => message!.BadgeImages.Count == 1, timeoutMs: 5000),
+                "Subscriber badge never re-published after being re-added " +
+                "by mutating the dictionary following the empty clear.");
+            Assert.Equal("Subscriber", message!.BadgeImages[0].Name);
+            Assert.True(message.BadgeImages[0].Image.IsFrozen);
+        }
+        finally
+        {
+            RestoreFakeClient(fakeClient, originalClient);
+        }
+    }
+
+    /// <summary>
+    /// Issue #147 (Part B), pending-load variant: the badge dictionary is
+    /// cleared and InitializeBadges runs while the setter's download is
+    /// still gated in flight. When the download later completes, the stale
+    /// badge must not publish — the empty compute must invalidate the
+    /// pending generation / desired set.
+    /// </summary>
+    [Fact]
+    public void BadgeDictClearedWhileLoadPending_InitializeBadgesPreventsLateBadgePublish()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new StubHandler(async (request, cancellationToken) =>
+        {
+            await gate.Task.ConfigureAwait(false);
+            return PngResponse();
+        });
+        var (fakeClient, originalClient) = InstallFakeClient(handler);
+        try
+        {
+            ChatMessage? message = null;
+            int immediateCount = -1;
+            var error = RunOnStaThread(() =>
+            {
+                var created = new ChatMessage { Username = "viewer", Message = "hi" };
+                created.Badges = new Dictionary<string, string>
+                {
+                    ["subscriber"] = "1",
+                };
+                created.Badges.Clear();
+                created.InitializeBadges();
+                immediateCount = created.BadgeImages.Count;
+                message = created;
+            });
+            Assert.Null(error);
+            Assert.NotNull(message);
+            Assert.Equal(0, immediateCount);
+            Assert.Equal(1, handler.CallCount);
+
+            gate.SetResult();
+            Assert.True(
+                WaitUntil(() => IsBadgeLoadCompleted(SubscriberBadgeUrl), timeoutMs: 5000),
+                "The gated badge load never completed.");
+            // Give any late publish from the completed load time to land.
+            Thread.Sleep(400);
+
+            Assert.Empty(message!.BadgeImages);
+        }
+        finally
+        {
+            gate.TrySetResult();
+            RestoreFakeClient(fakeClient, originalClient);
+        }
+    }
+
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
@@ -670,38 +809,6 @@ public class ChatMessageBadgeAsyncTests
             return false;
         }
         return lazy.Value.IsCompleted;
-    }
-
-    /// <summary>
-    /// Clears every static dictionary-typed cache on ChatMessage via
-    /// reflection, without assuming the cache's concrete shape.
-    /// </summary>
-    private static void ClearBadgeCaches()
-    {
-        foreach (var field in typeof(ChatMessage).GetFields(
-                     BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public))
-        {
-            object? value;
-            try
-            {
-                value = field.GetValue(null);
-            }
-            catch
-            {
-                continue;
-            }
-
-            if (value == null)
-            {
-                continue;
-            }
-
-            var clear = value.GetType().GetMethod("Clear", Type.EmptyTypes);
-            if (clear != null && field.FieldType.Name.Contains("Dictionary"))
-            {
-                clear.Invoke(value, null);
-            }
-        }
     }
 
     private static string? FindRepoRoot()
