@@ -107,6 +107,14 @@ public sealed class ObsWindowHostService : IDisposable
     private long statusNotificationSequence; // assigned in SnapshotLocked (stateLock held)
     private long lastDeliveredNotificationSequence; // only touched under statusChangedLock
 
+    // Newest sequence among snapshots taken FOR DELIVERY (GetStatus polls
+    // consume sequence numbers too but never update this). Written under
+    // stateLock in SnapshotLocked; read via Volatile in RaiseStatusChanged
+    // so a newer snapshot taken on another thread — which then blocks on
+    // statusChangedLock before it can update lastDelivered... — still
+    // suppresses the remainder of an in-flight older delivery (#67).
+    private long newestDeliverableNotificationSequence;
+
     // Serializes whole embeds (attempts included) without holding stateLock
     // across the inter-attempt wait — see EmbedIntoAsync.
     private readonly SemaphoreSlim embedGate = new(1, 1);
@@ -206,7 +214,7 @@ public sealed class ObsWindowHostService : IDisposable
     {
         lock (stateLock)
         {
-            return SnapshotLocked();
+            return SnapshotLocked(forDelivery: false);
         }
     }
 
@@ -218,16 +226,24 @@ public sealed class ObsWindowHostService : IDisposable
     /// subscribers after a newer one: the sequence is checked on entry and
     /// re-checked before each handler, so a Park raised re-entrantly from a
     /// handler (or from another thread once this lock is released) suppresses
-    /// the remaining deliveries of a now-stale snapshot. Returns false when
-    /// the snapshot was suppressed wholly or part-way — embed callers treat
-    /// that as superseded. Handlers must not synchronously block on a thread
-    /// that raises a status (the ordering lock is held across delivery).
+    /// the remaining deliveries of a now-stale snapshot. The same
+    /// suppression applies cross-thread (#67): a Park snapshot taken on
+    /// another thread advances newestDeliverableNotificationSequence under
+    /// stateLock BEFORE that thread blocks on statusChangedLock, so the
+    /// in-flight delivery sees itself superseded even though
+    /// lastDeliveredNotificationSequence still holds its own sequence.
+    /// Returns false when the snapshot was suppressed wholly or part-way —
+    /// embed callers treat that as superseded. Handlers must not
+    /// synchronously block on a thread that raises a status (the ordering
+    /// lock is held across delivery).
     /// </summary>
     private bool RaiseStatusChanged(ObsHostStatus snapshot)
     {
         lock (statusChangedLock)
         {
-            if (snapshot.NotificationSequence <= lastDeliveredNotificationSequence)
+            if (snapshot.NotificationSequence <= lastDeliveredNotificationSequence
+                || snapshot.NotificationSequence
+                    < System.Threading.Volatile.Read(ref newestDeliverableNotificationSequence))
             {
                 return false;
             }
@@ -242,7 +258,9 @@ public sealed class ObsWindowHostService : IDisposable
 
             foreach (Action<ObsHostStatus> handler in handlers.GetInvocationList())
             {
-                if (snapshot.NotificationSequence < lastDeliveredNotificationSequence)
+                if (snapshot.NotificationSequence < lastDeliveredNotificationSequence
+                    || snapshot.NotificationSequence
+                        < System.Threading.Volatile.Read(ref newestDeliverableNotificationSequence))
                 {
                     return false;
                 }
@@ -773,6 +791,23 @@ public sealed class ObsWindowHostService : IDisposable
             if (!RaiseStatusChanged(snapshot))
             {
                 throw new OperationCanceledException(cancellationToken);
+            }
+
+            // Delivery returned true, but a Park from another thread may
+            // have snapshotted (newer sequence, bumped generation) after
+            // RaiseStatusChanged's last per-handler check and before this
+            // point — its own delivery was blocked on statusChangedLock
+            // throughout. Re-validate before reporting success so a
+            // superseded embed never reports success to its caller (#67);
+            // the embed host re-checks GetStatus() again at activation for
+            // a Park landing after this recheck.
+            lock (stateLock)
+            {
+                ThrowIfEmbedSupersededLocked(generation, cancellationToken);
+                if (state != ObsHostState.Embedded)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
             }
         }
         finally
@@ -1832,9 +1867,20 @@ public sealed class ObsWindowHostService : IDisposable
     // Caller must hold stateLock. The sequence is assigned here so every
     // snapshot's order matches the state-change order under the lock;
     // GetStatus snapshots consume a sequence too but are never delivered,
-    // which only leaves harmless gaps.
-    private ObsHostStatus SnapshotLocked() =>
-        new(state, detail, processId, obsHwnd) { NotificationSequence = ++statusNotificationSequence };
+    // which only leaves harmless gaps — and (forDelivery: false) they do
+    // not advance newestDeliverableNotificationSequence, so a mere poll
+    // can never supersede an in-flight delivery.
+    private ObsHostStatus SnapshotLocked(bool forDelivery = true)
+    {
+        long sequence = ++statusNotificationSequence;
+        if (forDelivery)
+        {
+            System.Threading.Volatile.Write(
+                ref newestDeliverableNotificationSequence, sequence);
+        }
+
+        return new(state, detail, processId, obsHwnd) { NotificationSequence = sequence };
+    }
 
     /// <summary>
     /// Takes the cross-instance host mutex (a short wait — the other instance
