@@ -65,7 +65,11 @@ publishes onto the event bus:
   happen, *unless the refund itself reports failure* (`AddCurrencyAsync`
   returns `false`): that case is CRITICAL-logged for manual adjustment (the
   viewer may stay charged) and is never *reported* as refunded. A refund is
-  only claimed when it actually landed.
+  only claimed when it actually landed. Exception (issue #169): a
+  zero/non-positive `Cost` (legacy/imported reward) was never charged, so
+  both refund paths short-circuit as a no-op success before calling
+  `AddCurrencyAsync` — whose `<= 0` guard stays in place for other callers —
+  and a failed zero-cost redeem cleans up its partial row silently.
 - **`rewardredeemed` fan-out.** Only after the charge and both saves are
   durable does the service publish `CurrencyRewardRedeemedEvent`, which
   `WorkflowTriggerService` dispatches onto the same canonical
@@ -98,8 +102,10 @@ publishes onto the event bus:
   reported as refunded. Reject claims the `Rejected` save BEFORE refunding
   (if that save throws, nothing was refunded and the retry is safe); a failed
   refund reverts the claim to its previous status so the rejection stays
-  retryable. Only `Pending` rows can be approved or rejected — an approved
-  redemption has already published its effects, so refunding it would reward
+  retryable (a `Cost <= 0` rejection skips the refund as a no-op success and
+  persists `Rejected` — see the #169 note above). Only `Pending` rows can be
+  approved or rejected — an approved redemption has already published its
+  effects, so refunding it would reward
   the viewer twice. A per-redemption gate serializes the three moderator
   actions, guaranteeing exactly one outcome (and at most one refund/publish)
   when two moderators race. `!daily` follows the same claim-first pattern:
