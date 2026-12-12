@@ -126,7 +126,7 @@ public class ModWorkflowInvokerTests
                 new PollService(Data, NullLogger<PollService>.Instance),
                 bus, NullLogger<ModCommandEngine>.Instance, invoker)
             {
-                ModChannelIdProvider = () => Task.FromResult<string?>(ModChannelId),
+                ModChannelIdProvider = _ => Task.FromResult<string?>(ModChannelId),
                 BotResolver = _ => Bot,
             };
         }

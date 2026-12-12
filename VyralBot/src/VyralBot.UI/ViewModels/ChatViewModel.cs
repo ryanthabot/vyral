@@ -2893,11 +2893,19 @@ public class ChatViewModel : ViewModelBase
 	/// Mod/Admin (strict check — no legacy allow-all when nothing is
 	/// configured, and a missing connected-channel service never allows), or
 	/// that origin bot's configured mod channel. This matches the Discord
-	/// gating in ModCommandEngine, which is mod-channel-only.
+	/// gating in ModCommandEngine, which is mod-channel-only. A missing
+	/// origin bot id never passes (issue #126): without it we cannot know
+	/// whether this channel is configured for the sending bot, and the
+	/// resolver must not fall back to another bot's channel.
 	/// </summary>
 	private async Task<bool> IsStreamEffectChannelAsync(string? botId, string? channelId)
 	{
 		if (string.IsNullOrWhiteSpace(channelId))
+		{
+			return false;
+		}
+
+		if (string.IsNullOrWhiteSpace(botId))
 		{
 			return false;
 		}

@@ -126,12 +126,13 @@ in the ModActions log.
   unmute/purge/slowmode to the Discord command handler; unknown verbs fall
   through to `IModWorkflowInvoker` (custom `!mod` workflows). Every executed
   action is audited via `SaveModActionAsync`. The mod-channel provider is
-  async (`Func<Task<string?>>`, resolved by
-  `ModCommandEngine.ResolveModChannelIdAsync`: `Mod.ChannelId` config wins,
-  else the primary bot's `DiscordBots.ModChannelId`, else — with no primary —
-  the first bot with one set; empty = inert). Resolution happens exactly
-  once per Discord message (issue #117): the App subscriber filter resolves
-  it, gates on it, and threads the result onto the forwarded
+  async and per origin bot (`Func<string?, Task<string?>>`, resolved by
+  `ModCommandEngine.ResolveModChannelIdAsync(data, botId)`: `Mod.ChannelId`
+  config wins, else the origin bot's `DiscordBots.ModChannelId`; a missing
+  bot id fails closed with no first-bot/Primary fallback — #126; empty =
+  inert). Resolution happens exactly once per Discord message (issue
+  #117): the App subscriber filter resolves it (for the message's origin
+  bot), gates on it, and threads the result onto the forwarded
   `ModChannelMessage` (`ResolvedModChannelId` + `HasResolvedModChannelId`,
   where a supplied null/empty is authoritative "no mod channel");
   `HandleMessageAsync` consumes the threaded value verbatim and only calls
@@ -146,7 +147,9 @@ in the ModActions log.
   gets no reply). The same wrap covers
   `IConnectedChannelService.AcceptsCommandsAsync`: a throwing service
   fails closed for command attempts and passes ordinary messages through
-  instead of faulting the subscriber.
+  instead of faulting the subscriber. Because resolution is per origin
+  bot, a non-primary bot's mod channel carries its own `!mod` commands
+  and Primary's channel never authorizes another bot's.
 - `ModTiers` — cumulative ladder TrialMod ⊂ Mod ⊂ SeniorMod ⊂ Admin.
 - `ModRoleService` — persisted `ModRoleAssignment` upsert + best-effort
   Discord role grant.

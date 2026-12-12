@@ -73,28 +73,32 @@ public class ModCommandEngine : IModCommandEngine
     }
 
     /// <summary>
-    /// Returns the configured mod-command channel snowflake id. Null (or a
-    /// null/empty result) makes the engine inert. Set by the DI composition.
-    /// Async because resolution reads SQLite (config + bot rows) — callers
-    /// must await it rather than block a handler thread on the database.
-    /// Production wiring resolves through this delegate exactly once per
-    /// message in the App subscriber filter and threads the result on
+    /// Returns the configured mod-command channel snowflake id for the bot
+    /// that received the message (the origin bot id is passed in). Null (or a
+    /// null/empty result) makes the engine inert for that message. Set by the
+    /// DI composition. Async because resolution reads SQLite (config + bot
+    /// rows) — callers must await it rather than block a handler thread on
+    /// the database. Production wiring resolves through this delegate exactly
+    /// once per message in the App subscriber filter (with that message's
+    /// origin bot id) and threads the result on
     /// <see cref="ModChannelMessage.ResolvedModChannelId"/> (issue #117);
     /// the engine only invokes this provider for messages that arrive
     /// without a threaded value.
     /// </summary>
-    public Func<Task<string?>>? ModChannelIdProvider { get; set; }
+    public Func<string?, Task<string?>>? ModChannelIdProvider { get; set; }
 
     /// <summary>
-    /// Resolves the mod channel snowflake id from storage, preserving the
-    /// established precedence: the explicit <c>Mod.ChannelId</c> config wins;
-    /// otherwise the primary bot's <c>DiscordBots.ModChannelId</c> row (when a
-    /// primary bot id is supplied), else the first bot row with a
-    /// <c>ModChannelId</c> set; null/empty means no mod channel (engine inert).
+    /// Resolves the mod channel snowflake id from storage for one bot,
+    /// preserving the established precedence: the explicit
+    /// <c>Mod.ChannelId</c> config wins; otherwise the given (origin) bot's
+    /// <c>DiscordBots.ModChannelId</c> row. A missing bot id fails closed —
+    /// there is no bot whose channel this could be, so it never falls back
+    /// to another (e.g. the primary/first configured) bot's channel
+    /// (issue #126); null/empty means no mod channel (engine inert).
     /// Shared by the DI composition so the per-message resolution is awaited
     /// end-to-end with no sync-over-async.
     /// </summary>
-    public static async Task<string?> ResolveModChannelIdAsync(IDataService dataService, string? primaryBotId)
+    public static async Task<string?> ResolveModChannelIdAsync(IDataService dataService, string? botId)
     {
         ArgumentNullException.ThrowIfNull(dataService);
 
@@ -104,10 +108,15 @@ public class ModCommandEngine : IModCommandEngine
             return configured;
         }
 
+        if (string.IsNullOrWhiteSpace(botId))
+        {
+            // Fail closed (issue #126): without an origin bot id there is no
+            // bot whose mod channel this could be.
+            return null;
+        }
+
         var botRows = await dataService.GetDiscordBotsAsync().ConfigureAwait(false);
-        return !string.IsNullOrWhiteSpace(primaryBotId)
-            ? botRows.FirstOrDefault(b => string.Equals(b.Id, primaryBotId, StringComparison.Ordinal))?.ModChannelId
-            : botRows.FirstOrDefault(b => !string.IsNullOrWhiteSpace(b.ModChannelId))?.ModChannelId;
+        return botRows.FirstOrDefault(b => string.Equals(b.Id, botId, StringComparison.Ordinal))?.ModChannelId;
     }
 
     /// <summary>
@@ -189,9 +198,10 @@ public class ModCommandEngine : IModCommandEngine
         // already resolved the mod channel for this message and threads the
         // result on the message, so the engine must not hit SQLite again.
         // Only direct callers that supply no threaded value fall back to the
-        // provider — exactly once — and a provider fault there (or a fault
-        // flagged by the filter) surfaces as a reply-path failure below,
-        // never as an unhandled exception.
+        // provider — exactly once, for the message's origin bot (issue #126)
+        // — and a provider fault there (or a fault flagged by the filter)
+        // surfaces as a reply-path failure below, never as an unhandled
+        // exception.
         if (message.ModChannelResolutionFaulted)
         {
             await ReplyModChannelResolutionFaultAsync(message, fault: null).ConfigureAwait(false);
@@ -207,7 +217,7 @@ public class ModCommandEngine : IModCommandEngine
         {
             try
             {
-                modChannelId = await ModChannelIdProvider().ConfigureAwait(false);
+                modChannelId = await ModChannelIdProvider(message.BotId).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -219,7 +229,6 @@ public class ModCommandEngine : IModCommandEngine
         {
             modChannelId = null;
         }
-
         if (string.IsNullOrWhiteSpace(modChannelId))
         {
             // No mod channel configured — the engine is intentionally inert.

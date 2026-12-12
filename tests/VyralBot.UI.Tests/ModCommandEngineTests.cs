@@ -65,7 +65,7 @@ public class ModCommandEngineTests
     [Fact]
     public async Task Ignores_Messages_When_No_ModChannel_Configured()
     {
-        var t = MakeEngine(modChannel: () => Task.FromResult<string?>(null));
+        var t = MakeEngine(modChannel: _ => Task.FromResult<string?>(null));
 
         await t.Engine.HandleMessageAsync(Msg("!mod kick @spammer"));
 
@@ -76,7 +76,7 @@ public class ModCommandEngineTests
     [Fact]
     public async Task Ignores_Messages_When_ModChannel_Id_Is_Empty()
     {
-        var t = MakeEngine(modChannel: () => Task.FromResult<string?>("  "));
+        var t = MakeEngine(modChannel: _ => Task.FromResult<string?>("  "));
 
         await t.Engine.HandleMessageAsync(Msg("!mod kick @spammer"));
 
@@ -643,7 +643,7 @@ public class ModCommandEngineTests
 
     private sealed class Harness
     {
-        public Harness(Func<Task<string?>>? modChannel = null, IEventBus? bus = null)
+        public Harness(Func<string?, Task<string?>>? modChannel = null, IEventBus? bus = null)
         {
             Data = new FakeDataService();
             Currency = new FakeCurrencyService();
@@ -658,7 +658,7 @@ public class ModCommandEngineTests
                 Roles, new ModTierResolver(Roles, Bot), Data, Currency, Giveaways, Polls, Bus,
                 NullLogger<ModCommandEngine>.Instance)
             {
-                ModChannelIdProvider = modChannel ?? (() => Task.FromResult<string?>(ModChannelId)),
+                ModChannelIdProvider = modChannel ?? (_ => Task.FromResult<string?>(ModChannelId)),
                 BotResolver = _ => Bot,
             };
         }
@@ -673,7 +673,7 @@ public class ModCommandEngineTests
         public ModCommandEngine Engine { get; }
     }
 
-    private static Harness MakeEngine(Func<Task<string?>>? modChannel = null, IEventBus? bus = null)
+    private static Harness MakeEngine(Func<string?, Task<string?>>? modChannel = null, IEventBus? bus = null)
         => new(modChannel, bus);
 
     private static void PromoteAdmin(Harness t) => t.Roles.Store[AdminSender] = "Admin";
