@@ -384,6 +384,17 @@ public class SoundService : ISoundService
     /// are rejected outright; the final full-path containment check under the
     /// sounds directory is defense-in-depth. Callers keep their existing
     /// failure mode for a null result (throw / false / log-and-return).
+    ///
+    /// Two lexical-containment residuals are closed here as well (#66):
+    /// dot/space aliases ("...", ".. ", ". ") are trimmed by
+    /// <see cref="Path.GetFullPath"/> onto the sounds directory itself and are
+    /// rejected because no real file-name stem remains, and an existing
+    /// symlink/junction entry whose final link target lies outside the sounds
+    /// directory is rejected (a link planted by a sync tool or an extracted
+    /// sound pack must not let play/exists/delete/upload-copy follow it out
+    /// of the library). Links whose final target stays inside keep resolving
+    /// to their lexical path, and non-existent plain names keep the lexical
+    /// behaviour so new uploads still work.
     /// </summary>
     private string? ResolveSoundPath(string? fileName)
     {
@@ -417,9 +428,28 @@ public class SoundService : ISoundService
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
 
-            return fullPath.StartsWith(directoryWithSeparator, comparison)
-                ? fullPath
-                : null;
+            // Dot/space aliases ("...", ".. ", ". ") collapse onto the sounds
+            // directory itself under GetFullPath's trailing dot/space trimming;
+            // no file-name stem remains, so this is not a sound file at all.
+            if (string.Equals(
+                    TrimTrailingDirectorySeparators(fullPath),
+                    TrimTrailingDirectorySeparators(fullDirectory),
+                    comparison))
+            {
+                return null;
+            }
+
+            if (!fullPath.StartsWith(directoryWithSeparator, comparison))
+            {
+                return null;
+            }
+
+            if (LinkTargetEscapesSoundsDirectory(fullPath, fullDirectory, directoryWithSeparator, comparison))
+            {
+                return null;
+            }
+
+            return fullPath;
         }
         catch (Exception)
         {
@@ -427,6 +457,170 @@ public class SoundService : ISoundService
             // treat as invalid rather than letting it reach the file system.
             return null;
         }
+    }
+
+    private static string TrimTrailingDirectorySeparators(string path)
+    {
+        var rootLength = Path.GetPathRoot(path)?.Length ?? 0;
+        var end = path.Length;
+        while (end > rootLength
+            && (path[end - 1] == Path.DirectorySeparatorChar
+                || path[end - 1] == Path.AltDirectorySeparatorChar))
+        {
+            end--;
+        }
+
+        return end == path.Length ? path : path[..end];
+    }
+
+    /// <summary>
+    /// True when <paramref name="fullPath"/> exists as a symlink/junction (or a
+    /// dangling link to a not-yet-existing target) whose final link target is
+    /// outside the sounds directory. The final target is found by walking the
+    /// <see cref="FileSystemInfo.LinkTarget"/> chain (relative targets are
+    /// resolved against the link's own directory), so chains of links ending
+    /// outside are caught, not just a single hop. Plain existing files and
+    /// plain non-existent names have no link target and never escape here.
+    /// A link loop fails closed (treated as escaping).
+    /// </summary>
+    private static bool LinkTargetEscapesSoundsDirectory(
+        string fullPath,
+        string fullDirectory,
+        string directoryWithSeparator,
+        StringComparison comparison)
+    {
+        if (!TryResolveFinalLinkTarget(fullPath, comparison, out var finalTargetPath, out var isLinkLoop))
+        {
+            return false; // Not a link entry: lexical containment already passed.
+        }
+
+        if (isLinkLoop)
+        {
+            return true;
+        }
+
+        // The sounds directory itself may be reached through a junction (e.g.
+        // a relocated profile folder): a final target under the resolved
+        // library root is inside even if its spelling differs from the
+        // lexical directory.
+        var libraryRootWithSeparator = directoryWithSeparator;
+        if (TryResolveFinalLinkTarget(fullDirectory, comparison, out var finalDirectoryPath, out var directoryIsLinkLoop)
+            && !directoryIsLinkLoop)
+        {
+            var trimmed = TrimTrailingDirectorySeparators(finalDirectoryPath);
+            libraryRootWithSeparator = trimmed.EndsWith(Path.DirectorySeparatorChar)
+                ? trimmed
+                : trimmed + Path.DirectorySeparatorChar;
+        }
+
+        return !finalTargetPath.StartsWith(directoryWithSeparator, comparison)
+            && !finalTargetPath.StartsWith(libraryRootWithSeparator, comparison);
+    }
+
+    /// <summary>
+    /// Walks the link chain starting at <paramref name="path"/>. Returns false
+    /// when the entry is not a link at all. When it returns true,
+    /// <paramref name="finalTargetPath"/> is the fully normalised end of the
+    /// chain (which may not exist, for a dangling link), or
+    /// <paramref name="isLinkLoop"/> is set when the chain cycles.
+    /// </summary>
+    private static bool TryResolveFinalLinkTarget(
+        string path,
+        StringComparison comparison,
+        out string finalTargetPath,
+        out bool isLinkLoop)
+    {
+        finalTargetPath = path;
+        isLinkLoop = false;
+
+        var currentPath = path;
+        var visited = new HashSet<string>(comparison == StringComparison.OrdinalIgnoreCase
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal);
+
+        for (var depth = 0; depth < 40; depth++)
+        {
+            // Directory.Exists follows links, so a link to a directory is a
+            // DirectoryInfo (junctions included); everything else, including
+            // a dangling file link, is probed as a FileInfo.
+            FileSystemInfo entry = Directory.Exists(currentPath)
+                ? new DirectoryInfo(currentPath)
+                : new FileInfo(currentPath);
+
+            string? linkTarget;
+            try
+            {
+                linkTarget = entry.LinkTarget;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // An entry we cannot even inspect for a link target must not
+                // be followed out of the library by callers.
+                if (depth == 0)
+                {
+                    // Probe failed on the very entry asked about: treat an
+                    // entry that the directory listing shows but the file API
+                    // cannot stat as a dangling (escaping) link candidate,
+                    // unless nothing is there at all.
+                    if (DirectoryEntryExists(currentPath))
+                    {
+                        isLinkLoop = true; // fail closed, same as a loop
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                isLinkLoop = true;
+                return true;
+            }
+
+            if (linkTarget is null)
+            {
+                if (depth == 0)
+                {
+                    return false; // Plain file, directory or non-existent name.
+                }
+
+                finalTargetPath = currentPath;
+                return true;
+            }
+
+            if (!visited.Add(currentPath))
+            {
+                isLinkLoop = true;
+                return true;
+            }
+
+            var targetPath = Path.IsPathRooted(linkTarget)
+                ? linkTarget
+                : Path.Combine(Path.GetDirectoryName(currentPath) ?? string.Empty, linkTarget);
+            currentPath = Path.GetFullPath(targetPath);
+        }
+
+        // Chain longer than any sane link depth: fail closed.
+        isLinkLoop = true;
+        return true;
+    }
+
+    /// <summary>
+    /// True when an entry with this path is present in its parent directory's
+    /// listing, even when neither File.Exists nor Directory.Exists sees it
+    /// (a dangling symlink's target does not exist).
+    /// </summary>
+    private static bool DirectoryEntryExists(string path)
+    {
+        var parent = Path.GetDirectoryName(path);
+        if (parent is null || !Directory.Exists(parent))
+        {
+            return false;
+        }
+
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        return Directory.EnumerateFileSystemEntries(parent)
+            .Any(entry => string.Equals(entry, path, comparison));
     }
 
     private bool IsSupportedAudioFile(string filePath)

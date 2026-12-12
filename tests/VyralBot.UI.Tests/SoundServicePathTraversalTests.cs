@@ -220,6 +220,261 @@ public class SoundServicePathTraversalTests : IDisposable
         Assert.Empty(_broadcasts);
     }
 
+    // ===== #66 residuals: dot/space aliases collapse to the library directory =====
+
+    [Theory]
+    [InlineData("...")]
+    [InlineData("....")]
+    [InlineData(". ")]
+    [InlineData(".. ")]
+    [InlineData("... ")]
+    [InlineData(".  ")]
+    public async Task UploadSoundAsync_DotSpaceAliasName_ThrowsArgumentException(string name)
+    {
+        // Path.GetFullPath trims trailing dots/spaces, collapsing pure
+        // dot/space names onto the sounds directory itself. The resolver must
+        // reject them (ArgumentException, like other invalid names) instead
+        // of proceeding to copy against the library directory.
+        var svc = CreateService();
+        var source = NewSourceFile();
+
+        await Assert.ThrowsAsync<ArgumentException>(() => svc.UploadSoundAsync(source, name));
+    }
+
+    [Theory]
+    [InlineData("...")]
+    [InlineData(".. ")]
+    [InlineData(". ")]
+    public void SoundFileExists_DotSpaceAliasName_ReturnsFalse(string name)
+    {
+        var svc = CreateService();
+        Assert.False(svc.SoundFileExists(name));
+    }
+
+    // ===== #66 residuals: symlinks inside the library escaping it =====
+
+    // Returns null only where the OS/user may not create links at all (no
+    // Developer Mode / privilege on Windows): callers then return early, so
+    // the test passes vacuously instead of failing the whole suite. On a
+    // machine that can create links (normal dev/CI), every assertion runs.
+    // (xUnit 2.9's SkipException/Assert.Skip are not usable here.)
+    private string? CreateSoundSymlink(string linkName, string targetPath)
+    {
+        var linkPath = Path.Combine(_soundsDir, linkName);
+        try
+        {
+            File.CreateSymbolicLink(linkPath, targetPath);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            _ = ex.Message;
+            return null;
+        }
+
+        return linkPath;
+    }
+
+    private string? CreateSoundDirectorySymlink(string linkName, string targetPath)
+    {
+        var linkPath = Path.Combine(_soundsDir, linkName);
+        try
+        {
+            Directory.CreateSymbolicLink(linkPath, targetPath);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            _ = ex.Message;
+            return null;
+        }
+
+        return linkPath;
+    }
+
+    [Fact]
+    public void SoundFileExists_SymlinkToOutside_ReturnsFalse()
+    {
+        var svc = CreateService();
+        var outside = Path.Combine(_profileDir, "outside.wav");
+        Assert.True(File.Exists(outside));
+        if (CreateSoundSymlink("escaping.wav", outside) is null) return;
+
+        Assert.False(svc.SoundFileExists("escaping.wav"));
+    }
+
+    [Fact]
+    public void SoundFileExists_SymlinkChainToOutside_ReturnsFalse()
+    {
+        var svc = CreateService();
+        var outside = Path.Combine(_profileDir, "outside.wav");
+        var intermediate = CreateSoundSymlink("chain-mid.wav", outside);
+        if (intermediate is null) return;
+        if (CreateSoundSymlink("escaping-chain.wav", intermediate) is null) return;
+
+        Assert.False(svc.SoundFileExists("escaping-chain.wav"));
+    }
+
+    [Fact]
+    public async Task PlaySoundFileAsync_SymlinkToOutside_DoesNotPlayOutsideFile()
+    {
+        var svc = CreateService();
+        var outside = Path.Combine(_profileDir, "outside.wav");
+        if (CreateSoundSymlink("escaping.wav", outside) is null) return;
+
+        await svc.PlaySoundFileAsync("escaping.wav");
+
+        Assert.Empty(_broadcasts);
+    }
+
+    [Fact]
+    public async Task DeleteSoundAsync_SymlinkToOutside_ReturnsFalseAndTargetSurvives()
+    {
+        var svc = CreateService();
+        var outside = Path.Combine(_profileDir, "outside.wav");
+        var linkPath = CreateSoundSymlink("escaping.wav", outside);
+        if (linkPath is null) return;
+
+        var deleted = await svc.DeleteSoundAsync("escaping.wav");
+
+        Assert.False(deleted);
+        Assert.True(File.Exists(outside), "File outside the sounds library must survive a symlink delete");
+        Assert.True(File.Exists(linkPath), "Rejected symlink delete must leave the link itself untouched");
+    }
+
+    [Fact]
+    public async Task UploadSoundAsync_SymlinkToOutside_ThrowsArgumentExceptionAndTargetUnchanged()
+    {
+        var svc = CreateService();
+        var outside = Path.Combine(_profileDir, "outside.wav");
+        if (CreateSoundSymlink("escaping.wav", outside) is null) return;
+        var source = NewSourceFile();
+
+        await Assert.ThrowsAsync<ArgumentException>(() => svc.UploadSoundAsync(source, "escaping.wav"));
+
+        Assert.Equal("outside", File.ReadAllText(outside));
+    }
+
+    [Fact]
+    public async Task SymlinkToInsideFile_KeepsWorking()
+    {
+        // Links whose final target stays inside the library keep working:
+        // exists + play through the link, and deleting the link leaves the
+        // real inside file in place.
+        var svc = CreateService();
+        var inside = Path.Combine(_soundsDir, "seed.wav");
+        Assert.True(File.Exists(inside));
+        if (CreateSoundSymlink("alias-inside.wav", inside) is null) return;
+
+        Assert.True(svc.SoundFileExists("alias-inside.wav"));
+
+        await svc.PlaySoundFileAsync("alias-inside.wav");
+        var json = Assert.Single(_broadcasts);
+        using (var doc = JsonDocument.Parse(json))
+        {
+            Assert.Equal("alias-inside.wav", doc.RootElement.GetProperty("sound").GetString());
+        }
+
+        // Upload-copy through the same name dedupes inside the library and
+        // leaves the link target untouched.
+        var uploadSource = NewSourceFile();
+        var uploaded = await svc.UploadSoundAsync(uploadSource, "alias-inside.wav");
+        Assert.Equal("alias-inside_1.wav", uploaded);
+        Assert.True(File.Exists(Path.Combine(_soundsDir, "alias-inside_1.wav")));
+        Assert.Equal("seed", File.ReadAllText(inside));
+
+        Assert.True(await svc.DeleteSoundAsync("alias-inside.wav"));
+        Assert.True(File.Exists(inside), "Deleting an inside-pointing link must not delete its target");
+    }
+
+    [Fact]
+    public void SoundFileExists_RelativeSymlinkToOutside_ReturnsFalse()
+    {
+        var svc = CreateService();
+        // Relative target: "../outside.wav" from the sounds dir is <profile>/outside.wav.
+        var outside = Path.Combine(_profileDir, "outside.wav");
+        Assert.True(File.Exists(outside));
+        if (CreateSoundSymlink("escaping-relative.wav", Path.Combine("..", "outside.wav")) is null) return;
+
+        Assert.False(svc.SoundFileExists("escaping-relative.wav"));
+    }
+
+    [Fact]
+    public void SoundFileExists_RelativeSymlinkToInside_ReturnsTrue()
+    {
+        var svc = CreateService();
+        if (CreateSoundSymlink("alias-relative.wav", Path.Combine("..", "sounds", "seed.wav")) is null) return;
+
+        Assert.True(svc.SoundFileExists("alias-relative.wav"));
+    }
+
+    [Fact]
+    public async Task UploadSoundAsync_DanglingSymlinkToOutside_ThrowsAndDoesNotCreateOutsideFile()
+    {
+        // A dangling link (target does not exist yet) planted in the library:
+        // File.Copy through it would create the target file outside.
+        var svc = CreateService();
+        var missingOutside = Path.Combine(_profileDir, "created-outside.wav");
+        Assert.False(File.Exists(missingOutside));
+        if (CreateSoundSymlink("dangling.wav", missingOutside) is null) return;
+        var source = NewSourceFile();
+
+        await Assert.ThrowsAsync<ArgumentException>(() => svc.UploadSoundAsync(source, "dangling.wav"));
+
+        Assert.False(File.Exists(missingOutside), "Upload must not create a file outside the sounds library through a dangling link");
+    }
+
+    [Fact]
+    public async Task UploadSoundAsync_DanglingSymlinkToInside_UploadsInsideLibrary()
+    {
+        // Dangling link whose final target is inside the library is not
+        // rejected: File.Exists reports the link entry itself, so the upload
+        // dedupes to the next free name inside the library (existing
+        // behaviour for a claimed name) instead of following the link.
+        var svc = CreateService();
+        var missingInside = Path.Combine(_soundsDir, "created-inside.wav");
+        Assert.False(File.Exists(missingInside));
+        if (CreateSoundSymlink("dangling-inside.wav", missingInside) is null) return;
+        var source = NewSourceFile();
+
+        var uploaded = await svc.UploadSoundAsync(source, "dangling-inside.wav");
+
+        Assert.Equal("dangling-inside_1.wav", uploaded);
+        Assert.True(File.Exists(Path.Combine(_soundsDir, "dangling-inside_1.wav")));
+        Assert.False(File.Exists(missingInside));
+    }
+
+    [Fact]
+    public async Task SymlinkLoop_DoesNotHangAndIsRejected()
+    {
+        // a -> b -> a: the resolver must terminate (visited-set/depth cap) and
+        // reject the name instead of following the cycle forever.
+        var svc = CreateService();
+        var aPath = Path.Combine(_soundsDir, "loop-a.wav");
+        var bPath = Path.Combine(_soundsDir, "loop-b.wav");
+        if (CreateSoundSymlink("loop-a.wav", bPath) is null) return;
+        if (CreateSoundSymlink("loop-b.wav", aPath) is null) return;
+
+        Assert.False(svc.SoundFileExists("loop-a.wav"));
+
+        var source = NewSourceFile();
+        await Assert.ThrowsAsync<ArgumentException>(() => svc.UploadSoundAsync(source, "loop-a.wav"));
+    }
+
+    [Fact]
+    public async Task UploadSoundAsync_DirectorySymlinkToOutside_ThrowsArgumentException()
+    {
+        // A directory link entry (the same DirectoryInfo link chain a junction
+        // takes) named like a sound must not be copied through to outside.
+        var svc = CreateService();
+        var outsideDir = Path.Combine(_profileDir, "outside-dir");
+        Directory.CreateDirectory(outsideDir);
+        if (CreateSoundDirectorySymlink("dir-escaping.wav", outsideDir) is null) return;
+        var source = NewSourceFile();
+
+        await Assert.ThrowsAsync<ArgumentException>(() => svc.UploadSoundAsync(source, "dir-escaping.wav"));
+
+        Assert.Empty(Directory.GetFileSystemEntries(outsideDir));
+    }
+
     // ===== Valid plain names keep working unchanged =====
 
     [Fact]
