@@ -556,6 +556,84 @@ public class HttpRequestNodeSecurityTests
         Assert.DoesNotContain("SECRET", result.Error);
     }
 
+    // ── issue #161: server-supplied ReasonPhrase must be scrubbed ──────────
+
+    private static HttpResponseMessage RespondWithReason(HttpStatusCode status, string reason, string body = "err")
+    {
+        var response = Respond(status, body);
+        response.ReasonPhrase = reason;
+        return response;
+    }
+
+    [Fact]
+    public async Task Non2xxReasonPhrase_WithQueryToken_IsScrubbed()
+    {
+        var handler = new FakeHandler(_ =>
+            RespondWithReason(HttpStatusCode.InternalServerError, "Oops ?token=SECRET_REASON_161#frag"));
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", "https://api.example.com/data")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("500", result.Error);
+        Assert.DoesNotContain("SECRET", result.Error);
+        Assert.DoesNotContain("token=", result.Error);
+    }
+
+    [Fact]
+    public async Task Non2xxReasonPhrase_WithEmbeddedUrlCredentialsAndQuery_IsScrubbed()
+    {
+        var handler = new FakeHandler(_ =>
+            RespondWithReason(HttpStatusCode.BadGateway,
+                "Bad https://user:SECRET_PASS@example.com/x?token=SECRET_REASON_161#SECRET_FRAG"));
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", "https://api.example.com/data")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("502", result.Error);
+        Assert.DoesNotContain("SECRET", result.Error);
+        Assert.DoesNotContain("user:", result.Error);
+    }
+
+    [Fact]
+    public async Task Non2xxReasonPhrase_ControlCharsStrippedAndLengthCapped()
+    {
+        // NB: HttpResponseMessage.ReasonPhrase setter rejects CR/LF/NUL, so use
+        // the other control chars a hostile/buggy server (or handler) can carry.
+        string evil = "Bad\u0001\u001f\u007fInjected" + new string('a', 1000);
+        var handler = new FakeHandler(_ =>
+            RespondWithReason(HttpStatusCode.InternalServerError, evil));
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", "https://api.example.com/data")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("500", result.Error);
+        Assert.DoesNotContain("\r", result.Error);
+        Assert.DoesNotContain("\n", result.Error);
+        Assert.False(result.Error.Any(char.IsControl),
+            "error must contain no control chars, found: " +
+            string.Join(",", result.Error.Where(char.IsControl).Select(c => ((int)c).ToString())));
+        // (Assert.DoesNotContain with a lone control-char substring misfires
+        // in xUnit v3 — it reports a match at position 0 — so check chars directly.)
+        Assert.False(result.Error.Contains('\u0001'));
+        Assert.False(result.Error.Contains('\u001f'));
+        Assert.False(result.Error.Contains('\u007f'));
+        Assert.True(result.Error.Length < 500,
+            $"reason phrase must be capped, error length was {result.Error.Length}");
+    }
+
+    [Fact]
+    public async Task Non2xxReasonPhrase_BenignReasonIsPreserved()
+    {
+        var handler = new FakeHandler(_ =>
+            RespondWithReason(HttpStatusCode.NotFound, "Not Found"));
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", "https://api.example.com/missing")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("404", result.Error);
+        Assert.Contains("Not Found", result.Error);
+    }
+
     [Fact]
     public async Task TransportError_RedactsQueryEmbeddedInExceptionMessage()
     {
