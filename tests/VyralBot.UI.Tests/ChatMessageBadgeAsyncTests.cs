@@ -724,6 +724,95 @@ public class ChatMessageBadgeAsyncTests
     }
 
     // ------------------------------------------------------------------
+    // Issue #105 pins not covered above
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// #105 AC1: the exact YouTube construction sequence with all three
+    /// roles set — empty setter, direct mutation of broadcaster /
+    /// moderator / subscriber, then InitializeBadges — must publish all
+    /// three badges. (The single-moderator case is pinned above; this
+    /// pins the owner+mod+member combination the issue names.)
+    /// </summary>
+    [Fact]
+    public void BadgesMutatedAfterEmptySetter_AllYouTubeRoles_PublishAllBadges()
+    {
+        var handler = new StubHandler((request, cancellationToken) =>
+            Task.FromResult(PngResponse()));
+        var (fakeClient, originalClient) = InstallFakeClient(handler);
+        try
+        {
+            ChatMessage? message = null;
+            var error = RunOnStaThread(() =>
+            {
+                var created = new ChatMessage
+                {
+                    Username = "owner",
+                    Message = "hi",
+                    Badges = new Dictionary<string, string>(),
+                };
+                created.Badges["broadcaster"] = "1";
+                created.Badges["moderator"] = "1";
+                created.Badges["subscriber"] = "1";
+                created.InitializeBadges();
+                message = created;
+            });
+
+            Assert.Null(error);
+            Assert.NotNull(message);
+            Assert.True(
+                WaitUntil(() => message!.BadgeImages.Count == 3, timeoutMs: 5000),
+                "Owner/mod/member badges mutated after the empty setter never all published.");
+            Assert.Equal(
+                new[] { "Broadcaster", "Moderator", "Subscriber" },
+                message!.BadgeImages.Select(b => b.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray());
+            Assert.All(message.BadgeImages, b => Assert.True(b.Image.IsFrozen));
+            Assert.Equal(3, handler.CallCount);
+        }
+        finally
+        {
+            RestoreFakeClient(fakeClient, originalClient);
+        }
+    }
+
+    /// <summary>
+    /// #105 AC3 (direct loader seam): the sighting that detects a
+    /// completed-failed load must itself start/return a fresh load, not
+    /// merely observe the failed (null) result.
+    /// </summary>
+    [Fact]
+    public async Task LoadBadgeImageAsync_DetectingSightingAfterFailure_Retries()
+    {
+        int attempts = 0;
+        var handler = new StubHandler(async (request, cancellationToken) =>
+        {
+            await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                throw new HttpRequestException("simulated transient badge CDN failure");
+            }
+            return PngResponse();
+        });
+        var (fakeClient, originalClient) = InstallFakeClient(handler);
+        try
+        {
+            var first = await ChatMessage.LoadBadgeImageAsync(SubscriberBadgeUrl);
+            Assert.Null(first);
+            Assert.Equal(1, Volatile.Read(ref attempts));
+
+            var retry = ChatMessage.LoadBadgeImageAsync(SubscriberBadgeUrl);
+            var image = await retry;
+            Assert.NotNull(image);
+            Assert.True(image!.IsFrozen);
+            Assert.Equal(2, Volatile.Read(ref attempts));
+        }
+        finally
+        {
+            RestoreFakeClient(fakeClient, originalClient);
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
 
