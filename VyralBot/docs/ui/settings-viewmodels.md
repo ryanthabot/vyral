@@ -100,21 +100,35 @@ ViewModels for specific settings areas: web server, audio, sounds, alerts, varia
 | `TwitchChatSettingsViewModel` | `TwitchChatSettingsViewModel.cs` | ~224 | `ILogger`, `IChatEventSettingsService` |
 | `KickChatSettingsViewModel` | `KickChatSettingsViewModel.cs` | ~384 | `ILogger`, `IChatEventSettingsService` |
 | `YoutubeChatSettingsViewModel` | `YoutubeChatSettingsViewModel.cs` | ~237 | `ILogger`, `IDataService`, `IEventBus` |
-| `TiktokChatSettingsViewModel` | `TiktokChatSettingsViewModel.cs` | ~243 | `ILogger`, `IDataService`, `IEventBus` |
+| `TiktokChatSettingsViewModel` | `TiktokChatSettingsViewModel.cs` | ~252 | `ILogger`, `IDataService`, `IEventBus` — **Coming Soon gate, see below** |
 | `DiscordChatSettingsViewModel` | `DiscordChatSettingsViewModel.cs` | ~176 | `ILogger`, `IDataService`, `IEventBus` |
 
-All have properties: `_isChatEnabled`, `_autoStartChat`, `_autoRepliesEnabled`, `_status`
-Twitch and Kick additionally have: `_showFollowsInChat`
-YouTube + TikTok additionally have: `_showBadges`, `_showTimestamps`, `_compactMode`
-(bound by `Views/YoutubeChatSettingsView.xaml` / `Views/TiktokChatSettingsView.xaml`)
+The functional peers (Twitch, Kick, YouTube, Discord) have properties:
+`_isChatEnabled`, `_autoStartChat`, `_autoRepliesEnabled`, `_status`.
+Twitch and Kick additionally have: `_showFollowsInChat`.
+YouTube additionally has: `_showBadges`, `_showTimestamps`, `_compactMode`
+(bound by `Views/YoutubeChatSettingsView.xaml`).
+
+**TikTok is not a functional peer.** `TiktokChatSettingsViewModel.ChatPipelineAvailable`
+is `false` (`TiktokChatSettingsViewModel.cs:24` — "no TikTok chat pipeline exists yet:
+no chat service, no receive path, no send path"), and its view binds
+`IsEnabled="{x:Static vm:TiktokChatSettingsViewModel.ChatPipelineAvailable}"` on the
+toggle and the display-options stack (`Views/TiktokChatSettingsView.xaml:29,36`), so
+the whole card is disabled. `PlatformStartupSettingsViewModel` likewise has no TikTok
+arm: it never persists or reads `TiktokChatAutoStart`
+(`PlatformStartupSettingsViewModel.cs:251-252,347-348`). TikTok's toggles/display prefs
+are **stored for later only — no chat pipeline exists to read them** (same wording as
+the TikTok row in `docs/ui/chat-hub.md`).
 
 Auto-replies master toggle persistence (`IDataService` config keys, category null):
 `Chat.Twitch.AutoRepliesEnabled`, `Kick.AutoRepliesEnabled` (shared with
 `KickSettingsViewModel`), `Chat.YouTube.AutoRepliesEnabled`,
 `Chat.TikTok.AutoRepliesEnabled`, `Chat.Discord.AutoRepliesEnabled` — default
-true; saved on toggle and via SaveSettings. YouTube/TikTok display prefs persist
-under `Chat.{YouTube|TikTok}.{ShowBadges|ShowTimestamps|CompactMode}`
-(defaults: badges on, timestamps/compact off).
+true; saved on toggle and via SaveSettings. The TikTok key is written by its
+view model but gated off in the UI and read by no live pipeline. YouTube display prefs persist
+under `Chat.YouTube.{ShowBadges|ShowTimestamps|CompactMode}`
+(defaults: badges on, timestamps/compact off); TikTok's `Chat.TikTok.*` display
+prefs use the same keys but are stored for later behind the gate above.
 
 ## Chat Settings Views
 | View File |
