@@ -430,6 +430,213 @@ public class ChatStoreBoundedChannelTests
     }
 
     // ------------------------------------------------------------------
+    // Sustained overload (Kick mirror of the Twitch test above, #111):
+    // oldest pending writes are dropped, enqueue never blocks the callback
+    // while the consumer is stuck in a store write.
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task KickStoreWrites_UnderOverload_DropOldestPendingWithoutBlocking()
+    {
+        const int total = 1100; // capacity (1024) + in-flight (1) + overflow (75 dropped)
+        var store = new GatedStore();
+        using var service = new KickLibChatService(
+            NullLogger<KickLibChatService>.Instance,
+            new Wave2TestDataService(),
+            new NoOpBus(),
+            chatMessageStore: store);
+
+        var onChatMessage = typeof(KickLibChatService).GetMethod(
+            "OnChatMessage", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("OnChatMessage moved — update the #54 tests");
+
+        void Send(int seq) => onChatMessage.Invoke(service, new object?[]
+        {
+            null,
+            new ChatMessageEventArgs
+            {
+                Data = new ChatMessageEvent
+                {
+                    Id = $"kick-{seq}",
+                    Content = $"seq-{seq:D4}",
+                    Sender = new MessageSender
+                    {
+                        Id = 42,
+                        Username = "alice"
+                    }
+                }
+            }
+        });
+
+        // First write occupies the single consumer and blocks in the store.
+        Send(0);
+        await store.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Flood past capacity: every enqueue must return immediately even
+        // though the consumer is blocked (DropOldest, never Wait).
+        for (var i = 1; i < total; i++)
+        {
+            Send(i);
+        }
+
+        store.Release.TrySetResult();
+        await WaitUntilAsync(() => store.CompletionsSnapshot().Length >= 1025, timeoutMs: 15000);
+
+        var completions = store.CompletionsSnapshot();
+        Assert.Equal(1025, completions.Length); // 1 in-flight + 1024 queued; 75 dropped
+        Assert.Equal(0, completions[0]);
+        Assert.Contains(total - 1, completions); // newest retained under DropOldest
+        Assert.DoesNotContain(1, completions); // oldest queued dropped first
+        Assert.Equal(completions.OrderBy(x => x).ToArray(), completions); // still arrival order
+    }
+
+    // ------------------------------------------------------------------
+    // Fault containment (Kick mirror of the Twitch test above, #111): a
+    // faulting write is logged and the consumer loop continues.
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task KickStoreFault_IsLoggedAndConsumerContinues()
+    {
+        var logger = new CapturingLogger54<KickLibChatService>();
+        var store = new FaultOnFirstStore();
+        using var service = new KickLibChatService(
+            logger,
+            new Wave2TestDataService(),
+            new NoOpBus(),
+            chatMessageStore: store);
+
+        var onChatMessage = typeof(KickLibChatService).GetMethod(
+            "OnChatMessage", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("OnChatMessage moved — update the #54 tests");
+
+        for (var i = 0; i < 3; i++)
+        {
+            var args = new ChatMessageEventArgs
+            {
+                Data = new ChatMessageEvent
+                {
+                    Id = $"kick-{i}",
+                    Content = $"seq-{i:D2}",
+                    Sender = new MessageSender
+                    {
+                        Id = 42,
+                        Username = "alice"
+                    }
+                }
+            };
+            onChatMessage.Invoke(service, new object?[] { null, args });
+        }
+
+        await WaitUntilAsync(
+            () => store.CompletionsSnapshot().Length >= 2 && logger.HasErrorContaining("chat store exploded"),
+            timeoutMs: 10000);
+
+        Assert.Equal(new[] { 1, 2 }, store.CompletionsSnapshot());
+        Assert.True(logger.HasErrorContaining("chat store exploded"),
+            "Kick chat-store fault in the consumer was not logged");
+    }
+
+    // ------------------------------------------------------------------
+    // Dispose: completes/cancels the consumer promptly even while a store
+    // write is stuck — no shutdown hang (mirrors
+    // YouTubeDispose_DoesNotHangWhileStoreWriteGated, #111).
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task TwitchDispose_DoesNotHangWhileStoreWriteGated()
+    {
+        var store = new GatedStore();
+        var oauth = new TwitchOAuthService(
+            NullLogger<TwitchOAuthService>.Instance, new Wave2TestDataService(), new StubProfileService54());
+        var service = new TwitchService(
+            NullLogger<TwitchService>.Instance,
+            NullLoggerFactory.Instance,
+            new NoOpBus(),
+            oauth,
+            chatMessageStore: store);
+
+        try
+        {
+            var onMessage = typeof(TwitchService).GetMethod(
+                "OnMessageReceived", BindingFlags.NonPublic | BindingFlags.Instance)
+                ?? throw new InvalidOperationException("OnMessageReceived moved — update the #54 tests");
+            onMessage.Invoke(service, new object?[]
+            {
+                null,
+                new TwitchMessageEventArgs
+                {
+                    Username = "alice",
+                    DisplayName = "Alice",
+                    UserId = "42",
+                    Message = "seq-00",
+                    Channel = "somechannel"
+                }
+            });
+            await store.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            var disposeTask = Task.Run(service.Dispose);
+            var winner = await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(5)));
+
+            Assert.True(winner == disposeTask,
+                "Twitch Dispose hung (>5s) waiting on the gated store consumer — shutdown must not wait for the store loop (#54).");
+            await disposeTask;
+        }
+        finally
+        {
+            // Let the stuck write unwind so the discarded consumer can end.
+            store.Release.TrySetResult();
+            service.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task KickDispose_DoesNotHangWhileStoreWriteGated()
+    {
+        var store = new GatedStore();
+        var service = new KickLibChatService(
+            NullLogger<KickLibChatService>.Instance,
+            new Wave2TestDataService(),
+            new NoOpBus(),
+            chatMessageStore: store);
+
+        try
+        {
+            var onChatMessage = typeof(KickLibChatService).GetMethod(
+                "OnChatMessage", BindingFlags.NonPublic | BindingFlags.Instance)
+                ?? throw new InvalidOperationException("OnChatMessage moved — update the #54 tests");
+            var args = new ChatMessageEventArgs
+            {
+                Data = new ChatMessageEvent
+                {
+                    Id = "kick-0",
+                    Content = "seq-00",
+                    Sender = new MessageSender
+                    {
+                        Id = 42,
+                        Username = "alice"
+                    }
+                }
+            };
+            onChatMessage.Invoke(service, new object?[] { null, args });
+            await store.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            var disposeTask = Task.Run(service.Dispose);
+            var winner = await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(5)));
+
+            Assert.True(winner == disposeTask,
+                "Kick Dispose hung (>5s) waiting on the gated store consumer — shutdown must not wait for the store loop (#54).");
+            await disposeTask;
+        }
+        finally
+        {
+            // Let the stuck write unwind so the discarded consumer can end.
+            store.Release.TrySetResult();
+            service.Dispose();
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Source pin: SafeStoreAsync enqueues to a bounded DropOldest channel
     // instead of launching a Task.Run per message (Twitch + Kick).
     // ------------------------------------------------------------------

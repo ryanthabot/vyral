@@ -60,7 +60,13 @@ public interface ICurrencyRewardsService
     Task<bool> ApproveRedemptionAsync(string redemptionId, string approvedBy, string? notes = null);
 
     /// <summary>
-    /// Reject a redemption and refund currency (moderator action).
+    /// Reject a pending redemption and refund currency (moderator action).
+    /// Only Pending rows can be rejected. The Rejected claim is saved before
+    /// the refund and the refund's bool result is checked: when the refund
+    /// reports failure the claim is reverted to Pending (CRITICAL-logged) and
+    /// false is returned, so the rejection stays retryable and a refund is
+    /// never claimed when none landed. Approve/Reject/Complete are serialized
+    /// per redemption, so exactly one outcome wins a race.
     /// </summary>
     Task<bool> RejectRedemptionAsync(string redemptionId, string rejectedBy, string? notes = null);
 

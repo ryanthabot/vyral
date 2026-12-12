@@ -56,6 +56,36 @@ public sealed record ModChannelMessage(
     /// with the stored assignment alone.
     /// </summary>
     public string? GuildId { get; init; }
+
+    /// <summary>
+    /// The mod channel already resolved for this message by the upstream
+    /// subscriber filter (issue #117: resolution must happen once per
+    /// message, in the filter, and be threaded through to the engine instead
+    /// of hitting SQLite a second time inside <c>HandleMessageAsync</c>).
+    /// Meaningful only when <see cref="HasResolvedModChannelId"/> is true; a
+    /// null/empty value then means "no mod channel" (engine inert / not the
+    /// mod channel) and is authoritative — the engine must not re-resolve.
+    /// </summary>
+    public string? ResolvedModChannelId { get; init; }
+
+    /// <summary>
+    /// True when <see cref="ResolvedModChannelId"/> was supplied by the
+    /// upstream filter for this message (including a null/empty "no mod
+    /// channel" result). The engine consumes it verbatim and does not call
+    /// its <c>ModChannelIdProvider</c> again. False (the default, e.g.
+    /// direct/test callers) means the engine resolves via the provider
+    /// exactly once.
+    /// </summary>
+    public bool HasResolvedModChannelId { get; init; }
+
+    /// <summary>
+    /// True when the upstream filter's mod-channel resolution itself faulted
+    /// (e.g. SQLite unavailable). The engine surfaces this as a reply-path
+    /// failure (logs it and answers a <c>!mod</c> attempt with the generic
+    /// error reply in the origin channel) and never lets it escape
+    /// unhandled. Takes precedence over <see cref="HasResolvedModChannelId"/>.
+    /// </summary>
+    public bool ModChannelResolutionFaulted { get; init; }
 }
 
 /// <summary>

@@ -63,6 +63,23 @@ Files: `VyralBot.Integrations/Discord/DiscordService.cs` (one gateway session),
 channel: the selected channel is the SEND target only (`SendMessageAsync`,
 used by announcements); `AssignedChannelIds` gates currency earning only.
 
+- **Chat persistence (since #90):** `OnMessageReceivedAsync` enqueues via
+  `SafeStoreAsync` — a non-blocking TryWrite onto a bounded (1024) DropOldest
+  channel drained serially, in arrival order, by one background consumer
+  (`StoreWritesLoopAsync`, started only when an `IChatMessageStore` is
+  present; `DiscordBotManager` passes the DI store to every managed bot and
+  the DI singleton `DiscordService` receives it directly). Mirrors
+  Twitch/Kick (#54/#61) and YouTube (#63). Store faults are caught and logged
+  at Warning by the consumer (`Failed to persist Discord chat message from
+  {Username}` — the template the old inline ChatViewModel write used) and
+  never fault the gateway handler or the loop; under sustained overload the
+  oldest pending write is dropped. `ChatViewModel` no longer awaits the
+  store before the UI add. `Dispose()` completes the queue and cancels the
+  consumer without waiting for it. Storage is unconditional for published
+  user messages (self/system/bot-authored messages are already filtered in
+  the service); the view model's `DiscordFilterEnabled`/auto-mod/stream-effect
+  handling controls display and consumption, not storage — mirroring Twitch.
+
 ## Direct messages (DM subsystem)
 
 DM plumbing spans `DiscordService` (send APIs + channel cache),
@@ -143,7 +160,11 @@ per-profile SQLite table `DiscordDmMessages` (`DapperDataService`).
   the same synthesis the text path uses; DMs seed an empty list). The bridge
   copies all three to the engine records (null `RoleNames` stays null =
   unseeded), and `WorkflowTriggerService` seeds `{userId}`/`{userRoles}` +
-  `userRolesSeeded` from them. The generic
+  `userRolesSeeded` from them. `{userRoles}` uses the delimiter-safe
+  `UserRolesCodec` encoding (issue #127: commas/backslashes inside role
+  names are backslash-escaped), and every consumer — permission option,
+  role conditions, moderator derivations, the AllowedChannels bypass —
+  matches on exactly decoded names, never fragments/substrings. The generic
   `ChatMessageReceivedEvent.RoleNames` carries the same list for Discord text
   commands, merged with the badge names in `ChatViewModel` (which also now
   passes `evt.UserId` and `evt.ChannelId` into `TryHandleCommand`).

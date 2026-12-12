@@ -69,7 +69,7 @@ public interface IEventBus
 |--------|-------------|
 | `PublishAsync<TEvent>` | Writes an event into the internal channel for asynchronous dispatch |
 | `SubscribeAsync<TEvent>` | Registers a handler for `TEvent`, returns a `Guid` subscription ID |
-| `Subscribe<TEvent>` | Synchronous registration returning the `Guid` immediately — use from constructors/sync contexts instead of blocking on `SubscribeAsync` with `.GetAwaiter().GetResult()` (sync-over-async, banned). Shares one registration core with `SubscribeAsync`; the interface default (for legacy hand-written fakes) delegates only when `SubscribeAsync` already completed, otherwise throws `NotSupportedException` |
+| `Subscribe<TEvent>` | Synchronous registration returning the `Guid` immediately — use from constructors/sync contexts instead of blocking on `SubscribeAsync` with `.GetAwaiter().GetResult()` (sync-over-async, banned). Shares one registration core with `SubscribeAsync`; the interface default (for legacy hand-written fakes) delegates only when `SubscribeAsync` already completed, otherwise throws `NotSupportedException` and rolls back (unsubscribes) the in-flight registration when it completes, so a fake that registers after an await cannot leave an orphaned subscription the caller holds no ID for (issue #113) |
 | `Unsubscribe(Guid)` | Removes a subscription by its ID |
 | `SubscriptionCount` | Total number of active subscriptions across all event types |
 

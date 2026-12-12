@@ -193,8 +193,10 @@ itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
   mod channel is configured, and only the configured mod channel itself
   (same `Mod.ChannelId` → `ModChannelId` resolution) carries `!mod`
   commands — any other channel is silently dropped. (The App wiring
-  pre-filters to the mod channel or an `AcceptsCommandsAsync` channel, but
-  the engine then re-checks the exact mod channel, so `!mod` stream verbs
+  pre-filters to the mod channel or an `AcceptsCommandsAsync` channel and
+  threads its single per-message mod-channel resolution onto the forwarded
+  message (issue #117); the engine re-checks the exact mod channel against
+  that threaded value without resolving again, so `!mod` stream verbs
   effectively run in the mod channel only.)
 
 ## Not implemented (honest gaps)

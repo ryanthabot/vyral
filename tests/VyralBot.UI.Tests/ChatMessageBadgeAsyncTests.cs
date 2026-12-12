@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -8,6 +9,7 @@ using System.Net.Http;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Media.Imaging;
 using Xunit;
 using VyralBot.UI.ViewModels;
 
@@ -33,6 +35,9 @@ public class ChatMessageBadgeAsyncTests
 
     private const string SubscriberBadgeId = "5d9f2208-5dd8-11e7-8513-2ff4adfae661";
     private const string VipBadgeId = "b817aba4-fad8-49e2-b88a-7cc744dfa6ec";
+
+    private const string SubscriberBadgeUrl =
+        "https://static-cdn.jtvnw.net/badges/v1/" + SubscriberBadgeId + "/1";
 
     [Fact]
     public void ChatMessageSource_HasNoSyncOverAsyncBadgeDownload()
@@ -376,6 +381,210 @@ public class ChatMessageBadgeAsyncTests
     }
 
     // ------------------------------------------------------------------
+    // Issue #116 regressions
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// #116 (1) Lost-publish window: if a badge download completes after
+    /// ComputeBadgeImages has built its available list but before the
+    /// post-snapshot cache check, the old code saw "now cached", skipped
+    /// attaching, and that message permanently lacked the badge. The
+    /// synchronous PropertyChanged("BadgeImages") raised between the
+    /// snapshot and the cache check is the deterministic seam: completing
+    /// the gated download inside that handler lands the completion exactly
+    /// in the window.
+    /// </summary>
+    [Fact]
+    public void CompletionBetweenSnapshotAndAttachCheck_StillPublishesBadge()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new StubHandler(async (request, cancellationToken) =>
+        {
+            await gate.Task.ConfigureAwait(false);
+            return PngResponse();
+        });
+        var (fakeClient, originalClient) = InstallFakeClient(handler);
+        try
+        {
+            ChatMessage? victim = null;
+            var error = RunOnStaThread(() =>
+            {
+                // Starter message: first sighting starts the gated download.
+                var starter = new ChatMessage { Username = "starter", Message = "hi" };
+                starter.Badges = new Dictionary<string, string>
+                {
+                    ["subscriber"] = "1",
+                };
+
+                victim = new ChatMessage { Username = "victim", Message = "hi" };
+                int triggered = 0;
+                victim.PropertyChanged += (_, e) =>
+                {
+                    if (e.PropertyName != "BadgeImages")
+                    {
+                        return;
+                    }
+                    if (Interlocked.Exchange(ref triggered, 1) != 0)
+                    {
+                        return;
+                    }
+                    // Lands completion between the victim's snapshot build
+                    // and its attach/cache check: wait until the shared
+                    // single-flight task has fully completed (the completed
+                    // cache is populated before the task completes).
+                    gate.SetResult();
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 5000)
+                    {
+                        if (ChatMessage.LoadBadgeImageAsync(SubscriberBadgeUrl).IsCompleted)
+                        {
+                            break;
+                        }
+                        Thread.Sleep(10);
+                    }
+                };
+                victim.Badges = new Dictionary<string, string>
+                {
+                    ["subscriber"] = "1",
+                };
+            });
+
+            Assert.Null(error);
+            Assert.NotNull(victim);
+            Assert.True(
+                WaitUntil(() => victim!.BadgeImages.Count == 1, timeoutMs: 5000),
+                "Badge completing between snapshot build and attach check never published " +
+                "(lost-publish window): the victim message permanently lacks the badge.");
+            Assert.Equal("Subscriber", victim!.BadgeImages[0].Name);
+            Assert.True(victim.BadgeImages[0].Image.IsFrozen);
+            Assert.Equal(1, handler.CallCount);
+        }
+        finally
+        {
+            RestoreFakeClient(fakeClient, originalClient);
+        }
+    }
+
+    /// <summary>
+    /// #116 (2) Failed-load eviction discarded a failed entry on the next
+    /// sighting but still returned the failed task, so that sighting (and
+    /// its message) got null and never retried. The next sighting must
+    /// start a fresh load itself.
+    /// </summary>
+    [Fact]
+    public void FailedBadgeLoad_IsRetriedOnNextMessageSighting()
+    {
+        int subscriberAttempts = 0;
+        var handler = new StubHandler(async (request, cancellationToken) =>
+        {
+            await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+            if (request.RequestUri!.ToString().Contains(SubscriberBadgeId)
+                && Interlocked.Increment(ref subscriberAttempts) == 1)
+            {
+                throw new HttpRequestException("simulated transient badge CDN failure");
+            }
+            return PngResponse();
+        });
+        var (fakeClient, originalClient) = InstallFakeClient(handler);
+        try
+        {
+            ChatMessage? first = null;
+            var firstError = RunOnStaThread(() =>
+            {
+                first = new ChatMessage { Username = "first", Message = "hi" };
+                first.Badges = new Dictionary<string, string>
+                {
+                    ["subscriber"] = "1",
+                };
+            });
+            Assert.Null(firstError);
+            Assert.NotNull(first);
+
+            // Wait for the failed load to fully complete WITHOUT sighting
+            // it again through LoadBadgeImageAsync (that would itself be
+            // the retry under test and consume it).
+            Assert.True(
+                WaitUntil(() => IsBadgeLoadCompleted(SubscriberBadgeUrl), timeoutMs: 5000),
+                "The failed badge load never completed.");
+            Assert.Empty(first!.BadgeImages);
+            Assert.Equal(1, Volatile.Read(ref subscriberAttempts));
+
+            ChatMessage? second = null;
+            var secondError = RunOnStaThread(() =>
+            {
+                second = new ChatMessage { Username = "second", Message = "hi" };
+                second.Badges = new Dictionary<string, string>
+                {
+                    ["subscriber"] = "1",
+                };
+            });
+            Assert.Null(secondError);
+            Assert.NotNull(second);
+
+            Assert.True(
+                WaitUntil(() => second!.BadgeImages.Count == 1, timeoutMs: 5000),
+                "Failed badge load was not retried on the next sighting: " +
+                "the second message never got the badge.");
+            Assert.Equal("Subscriber", second!.BadgeImages[0].Name);
+            Assert.True(second.BadgeImages[0].Image.IsFrozen);
+            Assert.Equal(2, Volatile.Read(ref subscriberAttempts));
+        }
+        finally
+        {
+            RestoreFakeClient(fakeClient, originalClient);
+        }
+    }
+
+    /// <summary>
+    /// #116 (3) YouTube path (ChatViewModel): the Badges setter runs with an
+    /// empty dictionary (parking a non-null, empty computed list), the
+    /// dictionary is then mutated directly, and InitializeBadges used to
+    /// no-op because the computed list was non-null — badges arriving after
+    /// the empty setter never published. Mirror that exact sequence.
+    /// </summary>
+    [Fact]
+    public void BadgesMutatedAfterEmptySetter_InitializeBadgesPublishesLateBadges()
+    {
+        var handler = new StubHandler((request, cancellationToken) =>
+            Task.FromResult(PngResponse()));
+        var (fakeClient, originalClient) = InstallFakeClient(handler);
+        try
+        {
+            ChatMessage? message = null;
+            var error = RunOnStaThread(() =>
+            {
+                var created = new ChatMessage
+                {
+                    Username = "viewer",
+                    Message = "hi",
+                    Badges = new Dictionary<string, string>(),
+                };
+                // Moderator (a badge the YouTube path sets this way), not
+                // Subscriber: no other test in this class loads it, so a
+                // stray completed-cache entry from another test's download
+                // cannot satisfy this test without the handler running.
+                created.Badges["moderator"] = "1";
+                created.InitializeBadges();
+                message = created;
+            });
+
+            Assert.Null(error);
+            Assert.NotNull(message);
+            Assert.True(
+                WaitUntil(() => message!.BadgeImages.Count == 1, timeoutMs: 5000),
+                "Badge added by mutating the dictionary after the empty setter " +
+                "never published (InitializeBadges parked as a no-op).");
+            Assert.Equal("Moderator", message!.BadgeImages[0].Name);
+            Assert.True(message.BadgeImages[0].Image.IsFrozen);
+            Assert.Equal(1, handler.CallCount);
+        }
+        finally
+        {
+            RestoreFakeClient(fakeClient, originalClient);
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
 
@@ -442,6 +651,25 @@ public class ChatMessageBadgeAsyncTests
             Thread.Sleep(20);
         }
         return condition();
+    }
+
+    /// <summary>
+    /// Polls the single-flight cache directly (without sighting the URL
+    /// again through LoadBadgeImageAsync, which would itself be a fresh
+    /// sighting) until the load for <paramref name="url"/> has completed.
+    /// </summary>
+    private static bool IsBadgeLoadCompleted(string url)
+    {
+        var field = typeof(ChatMessage).GetField(
+                "_badgeImageCache", BindingFlags.NonPublic | BindingFlags.Static)
+            ?? throw new InvalidOperationException("ChatMessage._badgeImageCache moved — update the #116 tests");
+        var cache = field.GetValue(null)
+            as ConcurrentDictionary<string, Lazy<Task<BitmapImage?>>>;
+        if (cache == null || !cache.TryGetValue(url, out var lazy))
+        {
+            return false;
+        }
+        return lazy.Value.IsCompleted;
     }
 
     /// <summary>

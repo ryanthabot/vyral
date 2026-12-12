@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using VyralBot.Core.Services.Commands;
+using VyralBot.Workflows.Abstractions;
 using VyralBot.Workflows.Models;
 using VyralBot.Workflows.Runtime;
 using ExecutionContext = VyralBot.Workflows.Runtime.ExecutionContext;
@@ -83,7 +84,11 @@ public class BuiltinCommandNode : INode
     /// </summary>
     private static CommandContext BuildCommandContext(ExecutionContext ctx)
     {
-        var rolesLower = (ctx.GetVariable("userRoles") ?? string.Empty).ToLowerInvariant();
+        // Exact decoded membership (issue #127): substring tests on the raw
+        // string would let fragments of comma-containing role names (and
+        // superstrings like "notmoderator") count as moderator/VIP badges.
+        var rolesRaw = ctx.GetVariable("userRoles");
+        bool HasRole(string role) => UserRolesCodec.ContainsRole(rolesRaw, role);
         var isModeratorVariable = string.Equals(ctx.GetVariable("isModerator"), "true", StringComparison.OrdinalIgnoreCase);
 
         var balance = 0;
@@ -99,11 +104,11 @@ public class BuiltinCommandNode : INode
             Platform = ctx.Platform,
             Channel = ctx.Channel,
             IsModerator = isModeratorVariable
-                || rolesLower.Contains("moderator")
-                || rolesLower.Contains("broadcaster"),
-            IsBroadcaster = rolesLower.Contains("broadcaster"),
-            IsVIP = rolesLower.Contains("vip"),
-            IsSubscriber = rolesLower.Contains("subscriber"),
+                || HasRole("moderator")
+                || HasRole("broadcaster"),
+            IsBroadcaster = HasRole("broadcaster"),
+            IsVIP = HasRole("vip"),
+            IsSubscriber = HasRole("subscriber"),
             CurrencyBalance = balance,
             DiscordBotId = ctx.BotId
         };

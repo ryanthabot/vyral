@@ -1,10 +1,12 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Threading.Channels;
 using Discord;
 using Discord.Net;
 using Discord.WebSocket;
 using Microsoft.Extensions.Logging;
 using VyralBot.Core.Models;
+using VyralBot.Core.Services.Chat;
 using VyralBot.Core.Services.EventBus;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
@@ -28,6 +30,31 @@ public class DiscordService : IDiscordService, IDisposable
     private readonly ILogger<DiscordService> _logger;
     private readonly IDataService _dataService;
     private readonly IEventBus _eventBus;
+    private readonly IChatMessageStore? _chatMessageStore;
+
+    /// <summary>
+    /// Bounded chat-store queue (#90, mirroring #54/#61 for Twitch/Kick and
+    /// #63 for YouTube): storing a chat message only enqueues here
+    /// (non-blocking TryWrite); one background consumer drains it serially.
+    /// Under sustained overload the OLDEST pending write is dropped instead
+    /// of stalling the gateway callback / chat UI on SQLite I/O.
+    /// </summary>
+    private const int ChatStoreQueueCapacity = 1024;
+
+    // Fully qualified: mirrors Twitch/YouTube's store-queue declaration.
+    private readonly System.Threading.Channels.Channel<ChatStoreItem> _storeQueue =
+        System.Threading.Channels.Channel.CreateBounded<ChatStoreItem>(new BoundedChannelOptions(ChatStoreQueueCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleWriter = false,
+            SingleReader = true
+        });
+
+    private readonly CancellationTokenSource _storeShutdownCts = new();
+    private readonly Task? _storeConsumerTask;
+
+    private sealed record ChatStoreItem(string Platform, string Channel, IEvent Event);
+
     private readonly SemaphoreSlim _connectionLock = new(1, 1);
     private readonly object _stateSync = new();
 
@@ -249,11 +276,20 @@ public class DiscordService : IDiscordService, IDisposable
     public DiscordService(
         ILogger<DiscordService> logger,
         IDataService dataService,
-        IEventBus eventBus)
+        IEventBus eventBus,
+        IChatMessageStore? chatMessageStore = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _dataService = dataService ?? throw new ArgumentNullException(nameof(dataService));
         _eventBus = eventBus ?? throw new ArgumentNullException(nameof(eventBus));
+        _chatMessageStore = chatMessageStore;
+
+        // Single chat-store consumer (#90): started only when a store is
+        // present; it is the ONLY task that ever calls the store.
+        if (_chatMessageStore != null)
+        {
+            _storeConsumerTask = Task.Run(StoreWritesLoopAsync);
+        }
     }
 
     /// <inheritdoc />
@@ -1851,6 +1887,16 @@ public class DiscordService : IDiscordService, IDisposable
             };
 
             await SafePublishAsync(genericEvent, nameof(ChatMessageReceivedEvent)).ConfigureAwait(false);
+
+            // Store in database (enqueue only, #90): a non-blocking TryWrite
+            // to the bounded DropOldest store queue. The single consumer
+            // performs the SQLite I/O off the gateway/UI path, so a
+            // slow/locked DB cannot delay the message reaching chat UI
+            // (ChatViewModel no longer awaits the store inline). Display
+            // filtering (DiscordFilterEnabled, auto-mod, stream effects)
+            // lives in ChatViewModel and controls display, not storage —
+            // mirroring Twitch's always-store behaviour.
+            SafeStoreAsync(discordEvent);
         }
         catch (Exception ex)
         {
@@ -2107,6 +2153,71 @@ public class DiscordService : IDiscordService, IDisposable
         catch (Exception publishEx)
         {
             _logger.LogError(publishEx, "❌ Failed to publish {Event} to EventBus", eventName);
+        }
+    }
+
+    /// <summary>
+    /// Enqueues a chat event for persistence without blocking the gateway
+    /// callback (#90, mirroring #54/#61 Twitch/Kick and #63 YouTube). This
+    /// is a non-blocking TryWrite to the bounded DropOldest store queue: it
+    /// never spawns a task per message and never blocks; under sustained
+    /// overload the oldest PENDING write is dropped instead of queueing
+    /// unboundedly. The single background consumer
+    /// (<see cref="StoreWritesLoopAsync"/>) performs the real SQLite I/O
+    /// serially in arrival order and logs failures exactly as the old
+    /// inline ChatViewModel write did (LogWarning, same template), so a
+    /// faulted write is never lost silently and never faults the consumer,
+    /// the caller, or the gateway handler.
+    /// </summary>
+    private void SafeStoreAsync(DiscordChatMessageEvent chatEvent)
+    {
+        if (_chatMessageStore == null || _disposed)
+        {
+            return;
+        }
+
+        // Channel key preserved from the old inline ChatViewModel write:
+        // the event's channel name, falling back to its channel id.
+        var channelName = !string.IsNullOrEmpty(chatEvent.Channel)
+            ? chatEvent.Channel
+            : (chatEvent.ChannelId ?? "Unknown");
+
+        // TryWrite returns false only once the queue is completed (Dispose);
+        // with DropOldest it otherwise always succeeds without blocking.
+        _storeQueue.Writer.TryWrite(new ChatStoreItem(PlatformName, channelName, chatEvent));
+    }
+
+    /// <summary>
+    /// Single-consumer store loop (#90): drains <see cref="_storeQueue"/>
+    /// serially, awaiting each store write in arrival order. A faulting
+    /// write is caught and logged (same LogWarning template as the old
+    /// inline ChatViewModel write) and the loop continues with the next item.
+    /// </summary>
+    private async Task StoreWritesLoopAsync()
+    {
+        var store = _chatMessageStore!;
+
+        try
+        {
+            await foreach (var item in _storeQueue.Reader.ReadAllAsync(_storeShutdownCts.Token).ConfigureAwait(false))
+            {
+                try
+                {
+                    await store.AddAsync(item.Platform, item.Channel, item.Event).ConfigureAwait(false);
+                }
+                catch (Exception storeEx)
+                {
+                    _logger.LogWarning(storeEx, "Failed to persist Discord chat message from {Username}", (item.Event as DiscordChatMessageEvent)?.Username ?? "unknown");
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown (Dispose cancels the token) - fall through.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Discord chat-store consumer loop terminated unexpectedly");
         }
     }
 
@@ -5328,6 +5439,24 @@ public class DiscordService : IDiscordService, IDisposable
         try
         {
             _disposed = true;
+
+            // Stop the chat-store consumer (#90): complete the queue and
+            // cancel the loop WITHOUT waiting for it (no shutdown hang, even
+            // if a store write is stuck); the discarded consumer task
+            // observes the cancellation and ends on its own. Any
+            // still-queued writes are dropped. Inside the lock-guarded body
+            // (after _disposed is set, so SafeStoreAsync drops late
+            // enqueues) so a lock-timeout early return above can be retried
+            // by a later Dispose call.
+            try
+            {
+                _storeQueue.Writer.TryComplete();
+                _storeShutdownCts.Cancel();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Error stopping Discord chat-store consumer");
+            }
 
             // Unhook the live client's handlers before disposing it so disposal
             // cannot reenter our callbacks
