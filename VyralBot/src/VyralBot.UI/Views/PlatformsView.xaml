@@ -50,6 +50,15 @@
                          FontSize="14"
                          Foreground="{DynamicResource TextSecondaryBrush}"
                          Margin="0,0,0,24"/>
+
+                <!-- Coming-soon feedback: TikTok/Facebook/Rumble card clicks
+                     set StatusMessage; collapsed when empty (AutomationView pattern) -->
+                <TextBlock Text="{Binding StatusMessage}"
+                           FontSize="14"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           TextWrapping="Wrap"
+                           Margin="0,0,0,24"
+                           Visibility="{Binding StatusMessage, Converter={StaticResource StringToVisibilityConverter}}"/>
             </StackPanel>
 
             <!-- Scrollable Platform Grid -->
@@ -238,8 +247,8 @@
                         </StackPanel>
                     </materialDesign:Card>
 
-                    <!-- TikTok Card (coming soon — stream/OAuth connect is stubbed;
-                         TikTok chat still works from Chat Hub) -->
+                    <!-- TikTok Card (coming soon — stream/OAuth connect and chat are
+                         both not implemented; the click shows the coming-soon StatusMessage above) -->
                     <materialDesign:Card Grid.Row="2" Grid.Column="2"
                                         Padding="32"
                                         Background="{DynamicResource CardBackgroundBrush}"
