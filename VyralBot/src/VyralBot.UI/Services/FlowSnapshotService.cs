@@ -72,6 +72,10 @@ public static class FlowSnapshotService
             }).ToList(),
             ["entryNodeId"] = snapshot.EntryNodeId,
             ["errorHandlerEntryId"] = snapshot.ErrorHandlerEntryId,
+            // Per-platform reply overrides (issue #98) so an exported/shared
+            // command keeps them; the parse side maps the map back onto
+            // FlowEditorSnapshotDto.PlatformResponses (sanitized there).
+            ["platformResponses"] = NormalizePlatformResponses(snapshot.PlatformResponses),
             ["nodes"] = (snapshot.Nodes ?? new List<FlowNodeDto>()).Select(n => new Dictionary<string, object?>
             {
                 ["id"] = n.Id,
@@ -116,6 +120,45 @@ public static class FlowSnapshotService
     private static bool IsKnownNodeType(string? blockType) =>
         !string.IsNullOrWhiteSpace(blockType) &&
         (BlockCatalog.Find(blockType!) != null || ExtraImportableTypes.Contains(blockType!));
+
+    /// <summary>
+    /// Canonicalizes per-platform replies: only Twitch/Kick/YouTube/Discord
+    /// (canonical casing, matched case-insensitively), trimmed, blank entries
+    /// dropped, values clamped to the import ceiling. Returns null when
+    /// nothing survives so documents/DTOs keep the legacy "no overrides"
+    /// shape (issue #98).
+    /// </summary>
+    private static Dictionary<string, string>? NormalizePlatformResponses(Dictionary<string, string>? responses)
+    {
+        if (responses is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (platform, reply) in responses)
+        {
+            string? canonical = CanonicalPlatform(platform);
+            var value = reply?.Trim();
+            if (canonical != null && !string.IsNullOrWhiteSpace(value))
+            {
+                map[canonical] = value!.Length > MaxImportConfigValueLength
+                    ? value[..MaxImportConfigValueLength]
+                    : value;
+            }
+        }
+
+        return map.Count > 0 ? map : null;
+    }
+
+    private static string? CanonicalPlatform(string? platform) => platform?.Trim().ToLowerInvariant() switch
+    {
+        "twitch" => "Twitch",
+        "kick" => "Kick",
+        "youtube" => "YouTube",
+        "discord" => "Discord",
+        _ => null
+    };
 
     /// <summary>Clamps a node config to the import ceilings (key count + value length).</summary>
     private static Dictionary<string, string> SanitizeConfig(Dictionary<string, string> config, int maxKeys)
@@ -226,6 +269,11 @@ public static class FlowSnapshotService
         // document chose deliberately. Set before the no-nodes early return
         // below: an empty flow still gets an editor id and autosaves.
         dto.Id = Guid.NewGuid().ToString("N");
+
+        // Per-platform replies: canonical platform keys only, trimmed,
+        // blanks/unknown platforms dropped, values clamped to the import
+        // ceiling (issue #98 — carried in documents, sanitized on import).
+        dto.PlatformResponses = NormalizePlatformResponses(dto.PlatformResponses);
 
         if (dto.Options is { Count: > MaxImportOptions })
         {
