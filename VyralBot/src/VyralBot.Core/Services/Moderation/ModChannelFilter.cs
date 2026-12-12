@@ -117,8 +117,9 @@ public static class ModChannelFilter
         if (resolutionFaulted)
         {
             // Fail closed at the filter during an outage: ordinary chatter
-            // stops here; command attempts go down the engine's fault reply
-            // path (generic failure reply, nothing executed).
+            // stops here; command attempts go down the engine's fault path
+            // (nothing executed; generic fault reply for !mod attempts
+            // only — issue #168, plain verbs are router-owned).
             return isCommandAttempt
                 ? new ModChannelFilterDecision(
                     ModChannelFilterDecisionKind.ForwardFaulted, null, false, true)
@@ -150,8 +151,9 @@ public static class ModChannelFilter
         {
             onFault?.Invoke(ex, "Failed to check connected channels in the mod-command filter");
             // Fail closed for command attempts (fault-flagged forward: the
-            // engine replies generically and executes nothing); ordinary
-            // messages pass through (the engine drops non-mod channels).
+            // engine executes nothing and replies generically only for
+            // !mod attempts — issue #168); ordinary messages pass through
+            // (the engine drops non-mod channels).
             return isCommandAttempt
                 ? new ModChannelFilterDecision(
                     ModChannelFilterDecisionKind.ForwardFaulted, modChannelId, true, true)

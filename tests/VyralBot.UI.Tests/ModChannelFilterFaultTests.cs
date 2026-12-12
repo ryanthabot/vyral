@@ -20,8 +20,9 @@ namespace VyralBot.UI.Tests;
 ///    the engine (relying on the engine backstop to execute nothing). Tighten
 ///    so ordinary chatter is dropped at the filter during an outage, while
 ///    !mod/streamfx attempts are forwarded fault-flagged: the engine then
-///    answers with the generic failure reply, executes nothing, and no fault
-///    escapes unhandled.
+///    answers !mod attempts with the generic failure reply (plain verbs
+///    get no engine reply — issue #168, see point 2 below), executes
+///    nothing, and no fault escapes unhandled.
 /// 2. Wrap AcceptsCommandsAsync faults in the App subscriber filter so a
 ///    throwing connected-channel service cannot fault the filter path:
 ///    fail closed for command attempts (fault-flagged forward, generic reply
