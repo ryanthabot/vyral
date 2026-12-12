@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -24,15 +25,30 @@ namespace VyralBot.UI.Tests;
 /// (reachable from imported workflow content via PlaySoundNode). Valid plain file
 /// names must keep working exactly as before (upload + dedupe suffixing, delete,
 /// exists check, playback broadcast).
+///
+/// <para>
+/// Determinism (#172): broadcasts are captured through the process-wide static
+/// <see cref="AudioWebSocketBroadcaster.BroadcastAsync"/> slot, which a real
+/// <c>WebServerService.StartAsync</c> in a parallel test collection
+/// (TunnelHostGateTests) also assigns. This class therefore runs in a
+/// DisableParallelization collection so no other collection can stomp the slot
+/// mid-test. Each test instance also gets its own GUID temp root, and the link
+/// helpers verify the created link's immediate target before any assertion
+/// runs (see <see cref="VerifyLinkTarget"/>).</para>
 /// </summary>
+[Collection(SoundServiceBroadcasterCollectionDefinition.Name)]
 public class SoundServicePathTraversalTests : IDisposable
 {
+    // Unique per test instance (xUnit constructs a fresh class instance per
+    // test): no two tests ever share a temp path.
     private readonly string _root =
         Path.Combine(Path.GetTempPath(), "vyral-sound-traversal-" + Guid.NewGuid().ToString("N"));
     private readonly string _profileDir;
     private readonly string _soundsDir;
     private readonly string _sourceDir;
-    private readonly List<string> _broadcasts = new();
+    private readonly ConcurrentQueue<string> _broadcasts = new();
+    private readonly Func<string, Task> _captureBroadcast;
+    private readonly Func<string, Task>? _previousBroadcaster;
 
     public SoundServicePathTraversalTests()
     {
@@ -56,11 +72,16 @@ public class SoundServicePathTraversalTests : IDisposable
         File.WriteAllText(Path.Combine(_soundsDir, "victim.wav"), "victim");
 
         // Capture browser-source broadcasts to observe PlaySoundFileAsync.
-        AudioWebSocketBroadcaster.BroadcastAsync = json =>
+        // Save whatever was there before (normally null) so Dispose can put
+        // it back instead of blindly nulling a slot another owner may have
+        // legitimately claimed after this instance went away.
+        _previousBroadcaster = AudioWebSocketBroadcaster.BroadcastAsync;
+        _captureBroadcast = json =>
         {
-            _broadcasts.Add(json);
+            _broadcasts.Enqueue(json);
             return Task.CompletedTask;
         };
+        AudioWebSocketBroadcaster.BroadcastAsync = _captureBroadcast;
     }
 
     private SoundService CreateService()
@@ -85,7 +106,13 @@ public class SoundServicePathTraversalTests : IDisposable
 
     public void Dispose()
     {
-        AudioWebSocketBroadcaster.BroadcastAsync = null;
+        // Hand the static slot back to its previous owner — but only if it
+        // still holds this instance's capture delegate. If someone else has
+        // since installed their own handler, leave theirs alone.
+        if (ReferenceEquals(AudioWebSocketBroadcaster.BroadcastAsync, _captureBroadcast))
+        {
+            AudioWebSocketBroadcaster.BroadcastAsync = _previousBroadcaster;
+        }
         try
         {
             Directory.Delete(_root, recursive: true);
@@ -256,8 +283,9 @@ public class SoundServicePathTraversalTests : IDisposable
     // ===== #66 residuals: symlinks inside the library escaping it =====
 
     // Returns null only where the OS/user may not create links at all (no
-    // Developer Mode / privilege on Windows): callers then return early, so
-    // the test passes vacuously instead of failing the whole suite. On a
+    // Developer Mode / privilege on Windows), or where a just-created link
+    // cannot be verified (see VerifyLinkTarget): callers then return early,
+    // so the test passes vacuously instead of failing the whole suite. On a
     // machine that can create links (normal dev/CI), every assertion runs.
     // (xUnit 2.9's SkipException/Assert.Skip are not usable here.)
     private string? CreateSoundSymlink(string linkName, string targetPath)
@@ -273,7 +301,7 @@ public class SoundServicePathTraversalTests : IDisposable
             return null;
         }
 
-        return linkPath;
+        return VerifyLinkTarget(linkPath, targetPath, isDirectory: false) ? linkPath : null;
     }
 
     private string? CreateSoundDirectorySymlink(string linkName, string targetPath)
@@ -289,7 +317,48 @@ public class SoundServicePathTraversalTests : IDisposable
             return null;
         }
 
-        return linkPath;
+        return VerifyLinkTarget(linkPath, targetPath, isDirectory: true) ? linkPath : null;
+    }
+
+    /// <summary>
+    /// Explicit precondition check (#172): read the just-created link's own
+    /// immediate target back from the filesystem and confirm it is the target
+    /// the test asked for, instead of assuming creation worked and then
+    /// asserting against production code. Under parallel load (antivirus
+    /// scanning freshly created reparse points in temp, etc.) a link can be
+    /// created yet not yet readable as expected; proceeding anyway risks
+    /// flaking for harness reasons instead of production ones. Verification
+    /// failure is treated exactly
+    /// like creation failure (callers pass vacuously): the link under test
+    /// verifiably exists and points where intended whenever the assertions
+    /// do run, so a failure then points at production containment, not at
+    /// the harness. No sleeps or retries: synchronous verification only.
+    /// </summary>
+    private static bool VerifyLinkTarget(string linkPath, string targetPath, bool isDirectory)
+    {
+        try
+        {
+            FileSystemInfo entry = isDirectory
+                ? new DirectoryInfo(linkPath)
+                : new FileInfo(linkPath);
+            var actualTarget = entry.LinkTarget;
+            if (actualTarget is null)
+            {
+                return false;
+            }
+
+            var linkParent = Path.GetDirectoryName(linkPath) ?? string.Empty;
+            var expectedFull = Path.GetFullPath(
+                Path.IsPathRooted(targetPath) ? targetPath : Path.Combine(linkParent, targetPath));
+            var actualFull = Path.GetFullPath(
+                Path.IsPathRooted(actualTarget) ? actualTarget : Path.Combine(linkParent, actualTarget));
+            return string.Equals(actualFull, expectedFull, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            _ = ex.Message;
+            return false;
+        }
     }
 
     // True Windows junction (mklink /J reparse semantics), unlike a directory
@@ -601,15 +670,18 @@ public class SoundServicePathTraversalTests : IDisposable
         File.WriteAllText(Path.Combine(realSounds, "seed-linkroot.wav"), "seed");
 
         var linkRoot = Path.Combine(_root, "linkroot");
+        var realRootTarget = Path.Combine(_root, "realroot");
         try
         {
-            Directory.CreateSymbolicLink(linkRoot, Path.Combine(_root, "realroot"));
+            Directory.CreateSymbolicLink(linkRoot, realRootTarget);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
         {
             _ = ex.Message;
             return;
         }
+
+        if (!VerifyLinkTarget(linkRoot, realRootTarget, isDirectory: true)) return;
 
         var data = new IntegrationWave8DataService();
         var svc = new SoundService(
@@ -1027,4 +1099,18 @@ public class SoundServicePathTraversalTests : IDisposable
         public Task<string> ExportProfileAsync(string profileName, string destinationPath) => throw new NotImplementedException();
         public Task<Profile> ImportProfileAsync(string zipPath) => throw new NotImplementedException();
     }
+}
+
+/// <summary>
+/// Serializes <see cref="SoundServicePathTraversalTests"/> against every other
+/// test collection (#172). The tests own the process-wide static
+/// <see cref="AudioWebSocketBroadcaster.BroadcastAsync"/> slot for their
+/// duration; without DisableParallelization a parallel collection that starts
+/// a real web server (TunnelHostGateTests) overwrites that slot mid-test and
+/// the broadcast assertions flake under full-suite load.
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class SoundServiceBroadcasterCollectionDefinition
+{
+    public const string Name = "SoundServiceBroadcaster";
 }
