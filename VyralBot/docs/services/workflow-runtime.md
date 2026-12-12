@@ -180,12 +180,20 @@ the public internet:
   a message is scrubbed the same way, since it can contain the full URL.
   The invalid-URL message echoes only the redacted form as well. The
   server-supplied reason phrase echoed alongside a non-2xx status is
-  scrubbed the same way (issue #161): control chars stripped, embedded
-  URLs lose user-info/query/fragment, a bare `?token=…`/`#…`/sensitive
-  `token=…`/`Bearer …` assignment is dropped, whitespace collapsed, and
-  the phrase capped at `MaxReasonPhraseLength` = 128 chars — the numeric
-  status code is always surfaced, and benign phrases (e.g. `Not Found`)
-  pass through unchanged. CRLF or
+  scrubbed the same way (issues #161/#189): control chars stripped, embedded
+  URLs lose user-info/query/fragment, a bare `?token=…`/`#…` truncates the
+  rest, and a sensitive credential assignment is dropped with **any**
+  separator — `token=…`, `token:…`, `token;…`, spaced forms (`token = …`),
+  quoted values, percent-encoded separators (`token%3A…`, `token%3D…`), or
+  an auth-scheme prefix (`Bearer …`, `Basic:…`, `Authorization:Bearer …`) —
+  whitespace collapsed, and the phrase capped at
+  `MaxReasonPhraseLength` = 128 chars. The scrubbing lives in the shared
+  `VyralBot.Core/Services/Security/ReasonPhraseScrubber.cs` (also used by
+  `DiscordService.ValidateTokenAsync` for its rejection log, the only other
+  `ReasonPhrase` echo in `src/` — see
+  [reason-phrase-scrubber.md](reason-phrase-scrubber.md)); the numeric
+  status code is always surfaced, and benign phrases (e.g. `Not Found`,
+  `Token Expired`) pass through unchanged. CRLF or
   whitespace substituted into the *host* makes the URL invalid (blocked);
   in the *path* it is percent-encoded by `Uri`, never sent raw.
 

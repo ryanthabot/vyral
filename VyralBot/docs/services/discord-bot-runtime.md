@@ -26,6 +26,12 @@ Files: `VyralBot.Integrations/Discord/DiscordService.cs` (one gateway session),
   Status is NOT rewritten on flaps (it is the next launch's auto-restore hint).
 - Identity: `BotIdentityDetected` (username/application id/avatar from READY)
   is persisted by the manager onto the bot's `DiscordBots` row.
+- Token validation: `ValidateTokenAsync` checks the bot token with a direct
+  REST `GET /users/@me` (not Discord.Net login state). On rejection it logs
+  the HTTP status code plus the **scrubbed** reason phrase
+  (`ReasonPhraseScrubber.Scrub(response.ReasonPhrase)`, issue #189) — the raw
+  server-supplied phrase is never logged. See
+  [reason-phrase-scrubber.md](reason-phrase-scrubber.md).
 
 ## Multi-bot manager (DiscordBotManager)
 

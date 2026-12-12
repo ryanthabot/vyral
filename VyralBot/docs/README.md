@@ -167,6 +167,7 @@ Where the major subsystems live and which doc covers them:
 | [services/discord-bot-runtime.md](services/discord-bot-runtime.md) | Discord gateway + multi-bot manager |
 | [services/embedded-web-server.md](services/embedded-web-server.md) | Embedded Kestrel web server (webhooks + Bearer control API) |
 | [services/crash-pipeline.md](services/crash-pipeline.md) | Global exception handling, secret scrubbing, crash dialog |
+| [services/reason-phrase-scrubber.md](services/reason-phrase-scrubber.md) | Shared Core scrubbing for server-supplied HTTP reason phrases (HttpRequestNode errors, Discord token-validation log) |
 | [services/obs-websocket-client.md](services/obs-websocket-client.md) | obs-websocket 5 remote-control client |
 | [services/test-event-publisher-service.md](services/test-event-publisher-service.md) | TestEventPublisher (canned events for testing + control API) |
 | [services/performance-monitor.md](services/performance-monitor.md) | Performance + pooling |

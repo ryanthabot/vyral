@@ -634,6 +634,68 @@ public class HttpRequestNodeSecurityTests
         Assert.Contains("Not Found", result.Error);
     }
 
+    // ── issue #189 (follow-up to #178/#161): exotic credential separators ─────
+    // The #161 scrubbing only recognised "token=…" (plus a bare "Bearer …").
+    // A hostile/buggy server can echo the same credential with a different
+    // separator — "token:…", "token;…", "token = …", quoted values,
+    // url-encoded separators ("%3A"/"%3D"/"%3B"), or an auth-scheme prefix
+    // glued to its value ("Bearer:…", "Basic …") — and it must still never
+    // reach the node error (and from there logs/chat). The numeric status
+    // must survive every variant (#161/#133 semantics).
+
+    [Theory]
+    [InlineData("Oops token:SECRET_REASON_189")]
+    [InlineData("Oops token: SECRET_REASON_189")]
+    [InlineData("Oops token;SECRET_REASON_189")]
+    [InlineData("Oops token; SECRET_REASON_189")]
+    [InlineData("Oops token = SECRET_REASON_189")]
+    [InlineData("Oops token= \"SECRET_REASON_189\"")]
+    [InlineData("Oops token:\"SECRET_REASON_189\"")]
+    [InlineData("Oops \"token\":\"SECRET_REASON_189\"")]
+    [InlineData("Oops token%3ASECRET_REASON_189")]
+    [InlineData("Oops token%3aSECRET_REASON_189")]
+    [InlineData("Oops token%3DSECRET_REASON_189")]
+    [InlineData("Oops token%3BSECRET_REASON_189")]
+    [InlineData("Oops token%3D%22SECRET_REASON_189%22")]
+    [InlineData("Oops password:SECRET_REASON_189")]
+    [InlineData("Oops api_key: SECRET_REASON_189")]
+    [InlineData("Oops Bearer:SECRET_REASON_189")]
+    [InlineData("Oops Bearer=SECRET_REASON_189")]
+    [InlineData("Oops Authorization:Bearer SECRET_REASON_189")]
+    [InlineData("Oops Basic SECRET_REASON_189")]
+    [InlineData("Oops Basic:SECRET_REASON_189")]
+    public async Task Non2xxReasonPhrase_ExoticCredentialSeparator_IsScrubbed(string reason)
+    {
+        var handler = new FakeHandler(_ =>
+            RespondWithReason(HttpStatusCode.InternalServerError, reason));
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", "https://api.example.com/data")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("500", result.Error);
+        Assert.DoesNotContain("SECRET_REASON_189", result.Error, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("Not Found")]
+    [InlineData("Internal Server Error")]
+    [InlineData("Service Unavailable")]
+    [InlineData("Bad Request: missing field")]
+    [InlineData("Token Expired")]
+    [InlineData("Key Not Found")]
+    [InlineData("I'm a teapot")]
+    public async Task Non2xxReasonPhrase_BenignPhrases_ArePreservedUnchanged(string reason)
+    {
+        var handler = new FakeHandler(_ =>
+            RespondWithReason(HttpStatusCode.NotFound, reason));
+        var result = await SeamNode(handler).ExecuteAsync(
+            Node(("Method", "GET"), ("Url", "https://api.example.com/missing")), Context());
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("404", result.Error);
+        Assert.Contains(reason, result.Error);
+    }
+
     [Fact]
     public async Task TransportError_RedactsQueryEmbeddedInExceptionMessage()
     {
