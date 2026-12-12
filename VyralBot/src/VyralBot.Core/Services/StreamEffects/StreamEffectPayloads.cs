@@ -71,8 +71,11 @@ public static class StreamEffectPayloads
 
     /// <summary>
     /// The honest reply sent in Twitch/Kick/YouTube chat when a stream-effect
-    /// verb is typed there: these commands run only in Discord mod channels.
-    /// Nothing is published, audited or fired on that path.
+    /// verb is typed there: these commands run only in Discord mod channels
+    /// (a channel configured for the bot and tagged Mod/Admin, or that bot's
+    /// mod channel — see IConnectedChannelService.AcceptsStreamEffectCommandsAsync;
+    /// with nothing configured they run nowhere). Nothing is published,
+    /// audited or fired on that path.
     /// </summary>
     public static string BuildDiscordOnlyReply(string verb)
         => $"'!{(verb ?? "").Trim().ToLowerInvariant()}' runs only in Discord mod channels.";
