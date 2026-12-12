@@ -143,14 +143,40 @@ public class CurrencyBankService : ICurrencyBankService
         _currencyService = currencyService ?? throw new ArgumentNullException(nameof(currencyService));
     }
 
+    /// <summary>
+    /// Validates the configured withdrawal-penalty percent (issue #196).
+    /// A percent outside [0, 100] or non-finite (NaN / ±Infinity — the
+    /// "non-numeric" values a corrupted DB row or a failed UI parse can
+    /// carry) must never reach the penalty arithmetic in
+    /// <see cref="WithdrawAsync"/>: a negative penalty would credit the
+    /// wallet MORE than the bank was deducted (minted points). Finite
+    /// values clamp into [0, 100]; non-finite values fall back to the
+    /// 0 default (no penalty). Applied at both seams — here on read
+    /// (covers legacy DB rows however they got there) and in
+    /// <see cref="CurrencyService.SaveSettingsAsync"/> on write — so an
+    /// invalid stored value can never do arithmetic, and a newly saved
+    /// invalid value is corrected instead of persisted.
+    /// </summary>
+    internal static double SanitizeWithdrawalPenaltyPercent(double configured)
+        => !double.IsFinite(configured) ? 0.0 : Math.Clamp(configured, 0.0, 100.0);
+
     public async Task<BankSettings> GetBankSettingsAsync()
     {
         var settings = await _currencyService.GetSettingsAsync();
+        var configuredPenalty = settings?.BankWithdrawalPenalty ?? 0.0;
+        var penaltyPercent = SanitizeWithdrawalPenaltyPercent(configuredPenalty);
+        if (penaltyPercent != configuredPenalty)
+        {
+            _logger.LogWarning(
+                "Stored BankWithdrawalPenalty {Configured} is outside the valid percent range — using {Sanitized} (finite values clamp to [0, 100], non-finite fall back to 0); re-save the currency settings to persist the correction",
+                configuredPenalty, penaltyPercent);
+        }
+
         return new BankSettings(
             Enabled: settings?.BankEnabled ?? false,
             DailyInterestRate: settings?.BankInterestRate ?? 1.0,
             MaxBankBalance: settings?.BankMaxBalance ?? 1000000,
-            WithdrawalPenaltyPercent: settings?.BankWithdrawalPenalty ?? 0.0,
+            WithdrawalPenaltyPercent: penaltyPercent,
             WithdrawalCooldownMinutes: settings?.BankWithdrawalCooldownMinutes ?? 0
         );
     }
@@ -173,21 +199,96 @@ public class CurrencyBankService : ICurrencyBankService
                 return (false, $"Insufficient wallet balance (have {balance:N0}, need {amount:N0}).");
 
             // Check max bank balance
-            var account = await GetOrCreateAccountAsync(username, platform);
+            UserBankAccount account;
+            try
+            {
+                account = await GetOrCreateAccountAsync(username, platform);
+            }
+            catch (Exception ex)
+            {
+                // No money has moved yet (the wallet debit below has not run),
+                // so the deposit simply fails retryable.
+                _logger.LogError(ex,
+                    "Failed to load or create the bank account for deposit of {Amount} by {Username} ({Platform}) — no wallet debit issued, retry is safe",
+                    amount, username, platform);
+                return (false, "Deposit failed — please try again in a moment.");
+            }
+
             if (bankSettings.MaxBankBalance > 0 && (long)account.BankBalance + amount > bankSettings.MaxBankBalance)
                 return (false, $"Deposit would exceed bank cap of {bankSettings.MaxBankBalance:N0}.");
 
-            // Remove from wallet
-            var removed = await _currencyService.RemoveCurrencyAsync(
-                username, platform, amount, "Bank deposit", "BankDeposit");
+            // Remove from wallet (the claim). RemoveCurrencyAsync reports
+            // failure by returning false (it never throws in production) —
+            // the bool MUST be checked, and a throw from any other
+            // implementation is treated the same way (issue #196, mirror of
+            // the #162 wallet-credit check in WithdrawAsync): no bank
+            // credit has been issued yet, so the deposit simply fails
+            // retryable — never report success for money that did not move.
+            var bankBalanceBefore = account.BankBalance;
+            var totalDepositedBefore = account.TotalDeposited;
+            bool removed;
+            try
+            {
+                removed = await _currencyService.RemoveCurrencyAsync(
+                    username, platform, amount, "Bank deposit", "BankDeposit");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex,
+                    "Wallet debit of {Amount} for deposit by {Username} ({Platform}) threw — no bank credit issued, retry is safe",
+                    amount, username, platform);
+                return (false, "Deposit failed — please try again in a moment.");
+            }
+
             if (!removed)
                 return (false, "Failed to deduct from wallet.");
 
-            // Add to bank
+            // Add to bank. The wallet debit above has landed, so a failed
+            // bank-credit save must refund the wallet debit (checked bool +
+            // catch, same pattern as WithdrawAsync's revert): an unchecked
+            // failed credit would silently destroy the deposited points
+            // while the exception propagated as if the deposit had failed
+            // cleanly (issue #196).
             account.BankBalance += amount;
             account.TotalDeposited += amount;
             account.UpdatedAt = DateTime.UtcNow;
-            await _dataService.SaveUserBankAccountAsync(account);
+            try
+            {
+                await _dataService.SaveUserBankAccountAsync(account);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex,
+                    "Failed to save bank credit of {Amount} for {Username} ({Platform}) after the wallet debit landed — refunding the wallet debit",
+                    amount, username, platform);
+                account.BankBalance = bankBalanceBefore;
+                account.TotalDeposited = totalDepositedBefore;
+
+                var refunded = false;
+                try
+                {
+                    refunded = await _currencyService.AddCurrencyAsync(
+                        username, platform, amount, "Bank deposit refund", "BankDepositRefund");
+                }
+                catch (Exception refundEx)
+                {
+                    _logger.LogCritical(refundEx,
+                        "CRITICAL: wallet refund of {Amount} for failed deposit by {Username} ({Platform}) threw after the bank credit save failed — the wallet debit landed without a bank credit, manual adjustment may be needed",
+                        amount, username, platform);
+                }
+
+                if (!refunded)
+                {
+                    _logger.LogCritical(
+                        "CRITICAL: wallet refund of {Amount} for failed deposit by {Username} ({Platform}) did not land after the bank credit save failed — the wallet debit landed without a bank credit, manual adjustment may be needed",
+                        amount, username, platform);
+                }
+
+                // A landed refund leaves the deposit retryable; a failed
+                // refund is the CRITICAL-logged manual-adjustment case
+                // above. Either way the deposit never reports success.
+                return (false, "Deposit failed — please try again in a moment.");
+            }
 
             var settings = await _currencyService.GetSettingsAsync();
             var currencyName = settings?.CurrencyName ?? "Points";

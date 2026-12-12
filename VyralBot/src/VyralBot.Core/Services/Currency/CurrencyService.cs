@@ -119,6 +119,23 @@ public class CurrencyService : ICurrencyService
     {
         if (settings == null) throw new ArgumentNullException(nameof(settings));
 
+        // Bank withdrawal-penalty percent validation (issue #196): an
+        // out-of-range or non-finite value must never be persisted to reach
+        // the withdrawal arithmetic (a negative penalty mints points).
+        // Finite values clamp to [0, 100]; non-finite fall back to the 0
+        // default. The read seam in CurrencyBankService.GetBankSettingsAsync
+        // applies the same sanitization to any legacy stored value. The
+        // caller's object is corrected in place so the UI shows what will
+        // actually be used.
+        var sanitizedPenalty = CurrencyBankService.SanitizeWithdrawalPenaltyPercent(settings.BankWithdrawalPenalty);
+        if (sanitizedPenalty != settings.BankWithdrawalPenalty)
+        {
+            _logger.LogWarning(
+                "BankWithdrawalPenalty {Configured} is outside the valid percent range — saving {Sanitized} instead (finite values clamp to [0, 100], non-finite fall back to 0)",
+                settings.BankWithdrawalPenalty, sanitizedPenalty);
+            settings.BankWithdrawalPenalty = sanitizedPenalty;
+        }
+
         await _dataService.SaveCurrencySettingsAsync(settings);
 
         // Refresh the cache so saved edits take effect immediately
