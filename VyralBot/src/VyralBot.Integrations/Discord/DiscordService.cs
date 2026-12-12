@@ -5458,6 +5458,35 @@ public class DiscordService : IDiscordService, IDisposable
                 _logger.LogWarning(ex, "Error stopping Discord chat-store consumer");
             }
 
+            // Dispose the shutdown CTS (#185, mirroring YouTube #115):
+            // cancel-only leaked it. Disposing while ReadAllAsync is still
+            // registered on its token could surface ObjectDisposedException
+            // in the consumer loop, so when a consumer is running, dispose
+            // on its completion instead — still without waiting for it (a
+            // stuck store write must not hang shutdown; its CTS is then
+            // freed the moment the write unwinds, on success, fault or
+            // cancellation — the default ContinueWith runs for every
+            // completion state). With no consumer task (no store attached)
+            // or an already-completed one, dispose right away. This sits
+            // outside the try/catch above so a failed TryComplete/Cancel
+            // cannot skip it, before the client teardown below so a fault
+            // there cannot skip it either, and inside the lock-guarded body
+            // so a lock-timeout early return can still be retried by a
+            // later Dispose call — exactly once overall, since _disposed
+            // (set above) makes every later Dispose return before this.
+            if (_storeConsumerTask is null || _storeConsumerTask.IsCompleted)
+            {
+                _storeShutdownCts.Dispose();
+            }
+            else
+            {
+                _ = _storeConsumerTask.ContinueWith(
+                    _ => _storeShutdownCts.Dispose(),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+
             // Unhook the live client's handlers before disposing it so disposal
             // cannot reenter our callbacks
             var client = _client;
