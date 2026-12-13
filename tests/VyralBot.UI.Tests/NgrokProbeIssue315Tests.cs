@@ -87,17 +87,22 @@ public class NgrokProbeIssue315Tests
 
     /// <summary>
     /// Minimum flood lines the growing-buffer tests require in the captured
-    /// stdout (#397 behavioural signal): the old ~600ms grace stops after
-    /// roughly the first slice+500ms of flood, while polling to the 3s cap
-    /// consumes the whole window. Measured on the dev machine the full-cap
-    /// window captures ~1.2–1.4k junk lines (cmd echo loop ≈400 lines/s,
-    /// backpressure-paced by the pump), so the old 600ms window captures
-    /// only a few hundred. 600 sits well above the old-window count and
-    /// well below a load-slowed full-cap count; together with the 1.2s
-    /// floor it keeps the old behaviour excluded without reintroducing a
-    /// load-sensitive wall-clock pin at the cap.
+    /// stdout (#397 behavioural signal). Deliberately a LOW floor: it only
+    /// proves sustained consumption past the first drain slice, while the
+    /// cap-path proof is carried by <see cref="AssertDrainTimedOutViaKill"/>
+    /// plus the 1.2s elapsed floor. A higher line count is
+    /// rate × wall-clock and therefore load-sensitive in exactly the way
+    /// #397 removes: isolated, the full-cap window captures ~1.2–1.4k junk
+    /// lines (~400 lines/s), but under full-suite parallel load the
+    /// backpressure-paced cmd echo loop + starved pump consumed only
+    /// 387 and 562 lines in two reviewed full runs — both times with the
+    /// drain correctly polling to the hard cap, and both below the
+    /// previous 600 pin. At that loaded rate (~110 lines/s) the old
+    /// ~600ms grace window captures only a few dozen flood lines, so 150
+    /// sits well below every observed full-cap count while still proving
+    /// consumption well past the first slice + grace.
     /// </summary>
-    private const int MinFloodLinesConsumed = 600;
+    private const int MinFloodLinesConsumed = 150;
 
     private const string FloodLine = "growing junk line";
 
@@ -452,8 +457,11 @@ public class NgrokProbeIssue315Tests
     /// <summary>
     /// Asserts the continuously-growing flood was actually consumed into
     /// the captured stdout (#397): at least <see cref="MinFloodLinesConsumed"/>
-    /// junk lines arrived, which the old ~600ms grace (first slice + 500ms)
-    /// cannot accumulate at the measured flood rate.
+    /// junk lines arrived — sustained consumption well past the first
+    /// drain slice (the old ~600ms grace captures only a few dozen lines
+    /// at full-suite loaded rates). Cap-path proof proper is the kill
+    /// assert + 1.2s floor; this count is deliberately low because the
+    /// flood rate itself collapses under parallel load.
     /// </summary>
     private static void AssertFloodConsumed(string? stdout)
     {
