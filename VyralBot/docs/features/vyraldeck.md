@@ -51,7 +51,10 @@ through PIN pairing.
   `WebServerService` #347/#366) — on timeout it warns, tracks the abandoned
   disposal per port (continuation observes any eventual fault), refuses a
   same-port restart until it settles, and does not claim a clean
-  "Server stopped" while the listener may still be held.
+  "Server stopped" while the listener may still be held. The bounded-path
+  warnings (disposal timeout/fault, direct-send and broadcast stall/fault)
+  and the `Log()` helper are try/catch-guarded (#414): a throwing logger
+  can never fault shutdown or skip pending tracking / client eviction.
 - **Stream-context keys:** the state map also carries optional strings the
   mobile app renders as status chips — `nowPlaying` (current song-request
   title via `ISongRequestService.GetCurrentSongRequestAsync`), `uptimeText`
@@ -146,5 +149,7 @@ reuses the socket and drops it on any failure so the next press reconnects.
   `Issue392DeckServerBroadcastStallTests.cs` (bounded/evicting broadcast and
   close with stalled/faulting fake sockets);
   `Issue402DeckServerBoundedPathsTests.cs` (bounded host disposal with
-  pending tracking, concurrent unpair closes, bounded direct sends).
+  pending tracking, concurrent unpair closes, bounded direct sends);
+  `Issue414DeckServerThrowingLoggerTests.cs` (throwing-logger guards on the
+  bounded disposal/direct-send/broadcast paths).
 - Mobile: `mobile/vyral_deck/test/widget_test.dart` (`flutter test`).
