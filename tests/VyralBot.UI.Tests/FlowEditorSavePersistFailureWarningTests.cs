@@ -229,6 +229,11 @@ public class FlowEditorSavePersistFailureWarningTests
             // ...but the status text must honestly say the per-platform
             // replies could not be saved, not claim plain full success.
             Assert.Contains("per-platform replies could not be saved", vm.StatusText);
+
+            // Issue #372: a failed sub-persist also gates the dirty
+            // clear — the unsaved reply edit must stay dirty (draft
+            // kept), not present as saved.
+            Assert.True(vm.IsDirty);
         }
         finally
         {
@@ -281,6 +286,9 @@ public class FlowEditorSavePersistFailureWarningTests
             // replies could not be saved, not claim plain full success.
             Assert.Contains("per-platform replies could not be saved", vm.StatusText);
             Assert.DoesNotContain("per-platform replies were not loaded", vm.StatusText);
+
+            // Issue #372: failed sub-persist keeps the editor dirty.
+            Assert.True(vm.IsDirty);
         }
         finally
         {

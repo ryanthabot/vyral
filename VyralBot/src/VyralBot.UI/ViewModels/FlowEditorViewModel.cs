@@ -5701,7 +5701,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             // syncs the children that were captured, but must not run the
             // orphan sweep — a missing key there is capture loss, not a
             // removal in the editor.
-            string? componentSyncNote = await SyncComponentChildrenAsync(
+            var (componentSyncNote, componentSyncFailed) = await SyncComponentChildrenAsync(
                 workflow, capturedComponentChildren, captureComplete: !componentCaptureFailed);
 
             await _triggerService.ReloadAsync();
@@ -5715,8 +5715,24 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 !string.Equals(savedSnapshot, SerializeSnapshot(), StringComparison.Ordinal)
                 || !PlatformResponsesEqual(savedPlatformResponses, CurrentPlatformResponses());
 
+            // Sub-persist outcomes gate the dirty clear too (issue #372):
+            // the main snapshot matching says nothing about the
+            // best-effort sub-persists that ran after it. A component
+            // capture that was incomplete, a component sync that failed,
+            // or per-platform replies that were never loaded / could not
+            // be written were NOT saved by this save — clearing
+            // dirty/drafts/undo would present them as saved and delete
+            // the draft that could resurrect them. Staying dirty (with a
+            // fresh draft of the live state) keeps the status notes'
+            // "SAVE again later" honest.
+            bool subPersistIncomplete =
+                componentCaptureFailed
+                || componentSyncFailed
+                || platformResponseOutcome is PlatformResponsePersistOutcome.Failed
+                    or PlatformResponsePersistOutcome.NeverLoaded;
+
             _savedOnce = true;
-            if (!changedDuringSave)
+            if (!changedDuringSave && !subPersistIncomplete)
             {
                 IsDirty = false;
                 DeleteDrafts();
@@ -5891,12 +5907,16 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     /// space included, or null when nothing synced) instead of appended to
     /// StatusText directly: SaveAsync assigns StatusText for its final
     /// success message, and that assignment used to destroy this note
-    /// (issue #349). When <paramref name="captureComplete"/> is false the
+    /// (issue #349). The returned tuple also carries whether the sync
+    /// FAILED (issue #372): SaveAsync's dirty clear must account for the
+    /// sub-persist outcome, not only the main snapshot — a failed sync
+    /// leaves the editor dirty with its draft intact. When
+    /// <paramref name="captureComplete"/> is false the
     /// capture was incomplete (#361), so the orphan sweep is skipped: a key
     /// missing from a partial capture is capture loss, not evidence the
     /// child was removed in the editor — the next complete SAVE sweeps again.
     /// </summary>
-    private async Task<string?> SyncComponentChildrenAsync(
+    private async Task<(string? Note, bool Failed)> SyncComponentChildrenAsync(
         Workflow parent, IReadOnlyList<ComponentChildSpec> capturedChildren, bool captureComplete)
     {
         try
@@ -5960,18 +5980,18 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 _logger.LogInformation(
                     "Flow {WorkflowId} synced {Saved} component child workflows ({Deleted} removed)",
                     _workflowId, savedChildren, deleted);
-                return $" ({savedChildren} component sub-flow{(savedChildren == 1 ? "" : "s")} saved" +
-                       (deleted > 0 ? $", {deleted} removed)." : ")");
+                return ($" ({savedChildren} component sub-flow{(savedChildren == 1 ? "" : "s")} saved" +
+                       (deleted > 0 ? $", {deleted} removed)." : ")"), false);
             }
 
-            return null;
+            return (null, false);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex,
                 "Component child-workflow sync failed for workflow {WorkflowId} — the main flow is saved",
                 _workflowId);
-            return " (Note: component sub-flows could not be fully synced — SAVE again later.)";
+            return (" (Note: component sub-flows could not be fully synced — SAVE again later.)", true);
         }
     }
 
