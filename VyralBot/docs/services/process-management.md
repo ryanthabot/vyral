@@ -20,9 +20,13 @@ shared by all three call sites — `NgrokService`, `WebServerSettingsViewModel`
 and `NgrokSetupWizardViewModel` (issue #152 consolidation; do not re-add
 per-site copies). It goes through the same manager (async probe: stdout/stderr
 reads start before a bounded 5 s wait, a hung probe is killed via the manager,
-and the post-exit drain is bounded by a short grace once the process has
-exited — whether or not a version line was captured (issue #224) — so a pipe
-held open by a grandchild cannot stretch the probe to ~7 s; a hung probe still
+and the post-exit drain polls stdout-buffer progress once the process has
+exited — stopping when stable after observed growth (issue #224's short
+grace), but extending while the buffer is still growing or nothing has been
+captured yet up to a 3 s hard cap, so a version line delayed by thread-pool
+starvation is not missed and a silent pipe still terminates at the cap
+(issue #315) — so a pipe held open by a grandchild cannot stretch the probe
+to ~7 s; a hung probe still
 gets the full 5 s exit budget, is killed via the manager, and owes its 2 s
 teardown observation) — no process in `NgrokService` bypasses `IProcessManager`.
 The tunnel's stdout/stderr are drained by background pumps for the life of
