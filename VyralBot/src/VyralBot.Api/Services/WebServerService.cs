@@ -39,9 +39,22 @@ public class WebServerService : IDisposable
     // current. _stateLock guards _isRunning transitions against the
     // run-task finally, which runs outside the gate (a crashed host must
     // still be able to report not-running).
+    // Issue #333: the generation stamp/capture themselves also happen
+    // under _stateLock (StampNextGeneration/CaptureGeneration), so an
+    // increment is atomic with respect to the under-lock teardown checks
+    // that read it — no bare read-modify-write, no lost update or stale
+    // capture under concurrent start/stop.
+    // _disposed (issue #333) is the explicit post-Dispose guard: flipped
+    // FIRST by Dispose (before its own teardown stop, which bypasses the
+    // public guard via StopAsyncViaGate), it makes later public
+    // StartAsync/StopAsync fail cleanly — Start honest false, Stop an
+    // idempotent no-op, matching their existing contracts — instead of
+    // throwing ObjectDisposedException from the disposed gate or
+    // resurrecting listener/delegate state. Accessed via Volatile.
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly object _stateLock = new();
     private int _generation;
+    private bool _disposed;
 
     public bool IsRunning => _isRunning;
     public int Port => _currentPort;
@@ -65,14 +78,40 @@ public class WebServerService : IDisposable
     /// </summary>
     public async Task<bool> StartAsync(int port = 5000)
     {
+        // Post-Dispose guard (issue #333): fail cleanly with honest false
+        // (every other start failure returns false; callers check it)
+        // instead of throwing from the disposed gate below or
+        // resurrecting listener/delegate state on a dead instance.
+        if (Volatile.Read(ref _disposed))
+        {
+            _logger.LogWarning("Web server StartAsync ignored: service has been disposed.");
+            return false;
+        }
+
         // Serialize the whole lifecycle (issue #311): an overlapping start
         // waits here, then either sees the winner's running server below
         // (coalesced, returns true) or starts cleanly if it stopped in
         // the meantime. It can never build/install a second generation
         // over the first's shared fields.
-        await _lifecycleGate.WaitAsync();
         try
         {
+            await _lifecycleGate.WaitAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Dispose disposed the gate while this start was queued.
+            _logger.LogWarning("Web server StartAsync ignored: service has been disposed.");
+            return false;
+        }
+        try
+        {
+            // Recheck under the gate (issue #333): Dispose flips _disposed
+            // first, then takes this same gate to tear down — a start that
+            // was queued behind that teardown must not proceed to build a
+            // generation. (An in-flight start that already passed this
+            // check is settled by Dispose's queued stop, as before.)
+            if (Volatile.Read(ref _disposed))
+                return false;
             return await StartAsyncCore(port);
         }
         finally
@@ -88,6 +127,26 @@ public class WebServerService : IDisposable
         // not mask that operation's own outcome.
         try { _lifecycleGate.Release(); }
         catch (ObjectDisposedException) { }
+    }
+
+    // Generation stamp/capture under _stateLock (issue #333): the
+    // increment and the Stop-side capture are atomic with respect to
+    // every under-lock check below, instead of a bare increment
+    // read-modify-write racing a teardown's stamped generation read.
+    private int StampNextGeneration()
+    {
+        lock (_stateLock)
+        {
+            return ++_generation;
+        }
+    }
+
+    private int CaptureGeneration()
+    {
+        lock (_stateLock)
+        {
+            return _generation;
+        }
     }
 
     // Generation-guarded _isRunning transitions (issue #311): check and
@@ -167,8 +226,10 @@ public class WebServerService : IDisposable
         {
             // Stamp this generation before installing anything (the
             // early returns above must not bump it: an occupied-port
-            // refusal is not a generation).
-            generation = ++_generation;
+            // refusal is not a generation). Under _stateLock (issue
+            // #333): StampNextGeneration keeps the increment atomic
+            // with respect to the under-lock teardown checks.
+            generation = StampNextGeneration();
 
             _logger.LogInformation("Starting embedded web server on port {Port}...", port);
 
@@ -579,7 +640,31 @@ public class WebServerService : IDisposable
         // the returned task on a timeout (WebhookCoordinatorService) only
         // abandon their await; the gate is still released when this stop
         // finishes its own bounded teardown in the background.
-        await _lifecycleGate.WaitAsync();
+        // Post-Dispose guard (issue #333): Dispose already tore
+        // everything down, so a later stop is an idempotent no-op —
+        // matching the existing nothing-running contract — instead of
+        // throwing from the disposed gate.
+        if (Volatile.Read(ref _disposed))
+            return;
+        await StopAsyncViaGate();
+    }
+
+    // Gate-serialized stop WITHOUT the public disposed guard: Dispose
+    // flips _disposed first (so racing public starts fail cleanly) and
+    // then runs its own teardown through here, waiting out any
+    // in-flight start on the gate exactly as a public stop would.
+    private async Task StopAsyncViaGate()
+    {
+        try
+        {
+            await _lifecycleGate.WaitAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Gate disposed by a concurrent Dispose; that Dispose's own
+            // teardown owns (or already owned) this stop.
+            return;
+        }
         try
         {
             await StopAsyncCore();
@@ -594,8 +679,10 @@ public class WebServerService : IDisposable
     {
         // Capture this generation's handles up front (issue #311) and act
         // only on them: every await below is a point where the shared
-        // fields used to be re-read — and replaced under us.
-        var generation = _generation;
+        // fields used to be re-read — and replaced under us. The
+        // generation itself is captured under _stateLock (issue #333),
+        // atomic with the stamps and teardown checks that use it.
+        var generation = CaptureGeneration();
         var cts = _cts;
         var app = _app;
         var runTask = _runTask;
@@ -690,14 +777,26 @@ public class WebServerService : IDisposable
 
     public void Dispose()
     {
-        // Route through StopAsync's teardown instead of leaking the
-        // app/CTS (issue #276): a crashed instance already flipped
-        // _isRunning to false but still holds its installed delegate in
-        // _audioBroadcast, and an in-flight start has neither flag yet —
-        // the stop waits on the lifecycle gate for any in-flight start
-        // to settle, then tears that generation down (issue #311).
-        // The gate is disposed only after that stop has completed.
-        try { StopAsync().GetAwaiter().GetResult(); }
+        // Flip the disposed flag FIRST (issue #333): from here on, public
+        // StartAsync fails cleanly with false and StopAsync is a no-op,
+        // so nothing queued behind this teardown can resurrect a
+        // generation. Route the teardown itself through
+        // StopAsyncViaGate (which bypasses the public guard) instead of
+        // leaking the app/CTS (issue #276): a crashed instance already
+        // flipped _isRunning to false but still holds its installed
+        // delegate in _audioBroadcast, and an in-flight start has
+        // neither flag yet — the stop waits on the lifecycle gate for
+        // any in-flight start to settle, then tears that generation
+        // down (issue #311). The gate is disposed only after that stop
+        // has completed; a start queued on the gate at that point
+        // observes _disposed (or the disposed gate) and fails cleanly.
+        Volatile.Write(ref _disposed, true);
+        // Every Dispose call funnels through the gate-serialized stop
+        // (a repeat/concurrent call no-ops in the core, or observes the
+        // disposed gate): disposing the gate only after this stop means
+        // a concurrent second Dispose can never dispose the gate out
+        // from under the first one's in-flight teardown.
+        try { StopAsyncViaGate().GetAwaiter().GetResult(); }
         catch { }
         try { _lifecycleGate.Dispose(); }
         catch { }

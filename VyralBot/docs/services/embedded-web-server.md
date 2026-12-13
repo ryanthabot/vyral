@@ -17,7 +17,15 @@ the old teardown — teardown paths act only on their own generation's
 captured app/CTS/run-task/delegate and clear the shared fields only
 while that generation is current, so a loser's teardown can never
 dispose the winner's host (previously: silent loss of browser-source
-sounds, or an orphaned listener after stop). A host that exits between
+sounds, or an orphaned listener after stop). The generation stamp and
+the stop-side capture run under that same `_stateLock` as the teardown
+checks (issue #333), so increments are atomic — no lost update or stale
+generation capture under concurrent start/stop churn. After `Dispose()`,
+an explicit disposed flag (flipped first, with Dispose's own teardown
+stop bypassing the public guard) makes `StartAsync` return honest
+`false` and `StopAsync` an idempotent no-op per their existing
+contracts, instead of throwing from the disposed gate or resurrecting a
+listener/delegate. A host that exits between
 `ApplicationStarted` and the start returning is re-checked and torn
 down, never reported running. Port `0` binds an
 ephemeral IPv4-loopback port atomically (`ListenLocalhost` rejects dynamic
