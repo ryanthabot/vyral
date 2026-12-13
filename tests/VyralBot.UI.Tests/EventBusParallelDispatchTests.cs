@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Reflection;
 using Microsoft.Extensions.Logging.Abstractions;
 using VyralBot.Core.Services.EventBus;
@@ -177,13 +178,25 @@ public class EventBusParallelDispatchTests
         var bus = new EventBus(NullLogger<EventBus>.Instance);
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // #317 item 3: signal-gated handler completion (see wait below).
+        // The counter stays as the exact-total assertion; the TCS is set
+        // in the same finally, after the increment, so awaiting it
+        // happens-after the counter write (writer's own synchronization).
         var handlerCompleted = 0;
+        var handlerCompletedSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         bus.Subscribe<TestEvent>(async e =>
         {
             started.TrySetResult();
-            await gate.Task;
-            Interlocked.Increment(ref handlerCompleted);
+            try
+            {
+                await gate.Task;
+            }
+            finally
+            {
+                Interlocked.Increment(ref handlerCompleted);
+                handlerCompletedSignal.TrySetResult();
+            }
         });
 
         await bus.PublishAsync(new TestEvent { Source = "test", Value = 1 });
@@ -199,14 +212,59 @@ public class EventBusParallelDispatchTests
 
         // Releasing the stranded handler afterwards must not crash the process
         // (no semaphore release on a disposed semaphore escaping a task).
-        // Signal-wait for the handler itself to run to completion (issue #228)
-        // instead of a fixed sleep hoping it got there.
+        // #317 item 3: signal-gated completion — await the handler's own
+        // TCS (set in its finally, after the counter increment) instead
+        // of the old silent 5s WaitUntilAsync poll bound on
+        // `handlerCompleted`. The 5s WaitAsync below is a diagnostic
+        // backstop only (a hung handler fails the test with
+        // TimeoutException instead of hanging the suite); correctness
+        // waits on the signal, not the clock.
         gate.TrySetResult();
-        await WaitUntilAsync(() => Volatile.Read(ref handlerCompleted) >= 1, timeoutMs: 5000);
+        await handlerCompletedSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(1, Volatile.Read(ref handlerCompleted));
 
         // Second Dispose is a no-op (via `using var` pattern equivalent).
         bus.Dispose();
+    }
+
+    /// <summary>
+    /// #317 item 3 source pin: the dispose test's handler-completion wait
+    /// stays signal-gated (TCS set by the handler writer, after its
+    /// counter increment) and does not regress to the silent 5s
+    /// WaitUntilAsync poll on the counter that #294 left behind.
+    /// </summary>
+    [Fact]
+    public void DisposeTest_HandlerCompletionWait_StaysSignalGated()
+    {
+        var root = FindRepoRoot()
+            ?? throw new InvalidOperationException("Could not locate the repo root from " + AppContext.BaseDirectory);
+        var source = File.ReadAllText(Path.Combine(
+            root, "tests", "VyralBot.UI.Tests", "EventBusParallelDispatchTests.cs"));
+
+        Assert.Contains("handlerCompletedSignal.Task.WaitAsync", source);
+        Assert.Contains("handlerCompletedSignal.TrySetResult()", source);
+        // Split literal: this pin's own source must not contain the
+        // forbidden contiguous spelling it searches for.
+        Assert.DoesNotContain(
+            "WaitUntilAsync(() => Volatile.Read(ref handler" + "Completed)", source);
+    }
+
+    private static string? FindRepoRoot()
+    {
+        foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            var dir = new DirectoryInfo(start);
+            for (var i = 0; i < 10 && dir != null; i++)
+            {
+                var candidate = Path.Combine(dir.FullName, "VyralBot/src/VyralBot.Integrations/Discord/DiscordService.cs");
+                if (File.Exists(candidate))
+                    return dir.FullName;
+
+                dir = dir.Parent;
+            }
+        }
+
+        return null;
     }
 
     private static int InFlightDispatchCount(EventBus bus)
