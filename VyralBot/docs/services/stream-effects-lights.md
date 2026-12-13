@@ -11,13 +11,14 @@ LIFX cloud style).
 ## Source Files
 - `src/VyralBot.Integrations/Lights/ILightsClient.cs` — provider contract; every method returns a user-facing result string and never throws; also carries the default `CheckGateAsync` guardrail preflight (null = no block) that `LightsManager` overrides for the Discord command path
 - `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power); polls an injected live abort check between flash toggles (and in ≤50ms slices of the inter-cycle delay) so a mid-flash provider kill stops the loop and restores; a mid-SetPower abort/failure likewise restores every already-switched light to its pre-batch power and reports switched/restored/not-attempted counts (issue #191); the pre-batch priors snapshot reads with bounded concurrency (4) under a 5s overall deadline, failure strings never echo raw exception text (issue #216), and dot-segment light ids are refused before any request (issue #260)
-- `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token
+- `src/VyralBot.Integrations/Lights/LightsFailureSanitizer.cs` — shared lights failure-text scrubber (issue #249): `ScrubDescription` (`ReasonPhraseScrubber.Scrub` plus dropping any remaining URL/path-shaped token) and `StripSecrets` (verbatim configured-secret stripping), used by Hue bridge descriptions, webhook body descriptions and the service adapter's unexpected-throw text so all three scrub identically
+- `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token; failures never echo raw exception text (issue #249, mirroring Hue #216): transport failures collapse to a generic reason, a numeric HTTP status is kept, the reason phrase is never read, and a non-2xx body description (JSON `error`/`message`/`description`/`detail`, bounded to 4096 chars, or plain text) is surfaced only scrubbed
 - `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the flash debounce lock (one flash loop at a time — concurrent triggers are dropped, not queued); **enforces the device guardrails** (Provider=None kill — including aborting a Hue flash already running, via a live provider check handed to the Hue client that probes the provider only (single-key read) on the hot path, never the full snapshot per ≤50ms delay slice (issue #191) — offline gate, per-action flash cooldown, SetPower debounce, Settings-test exemption — see **Device guardrails** below) for every gated entry point, since they all funnel through this singleton; its `CheckGateAsync` peek is the non-consuming preflight the Discord dispatch runs before audit/publish
 - `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`
 - `src/VyralBot.UI/Services/StreamEffectSubscriber.cs` — EventBus subscriber: `StreamEffectEvent` → `ILightsClient` / `IStreamDeckService`; started once at app startup, never throws
 - `src/VyralBot.Core/Services/StreamEffects/` — `StreamEffectEvent`, `StreamEffectPayloads` (verb list, anchored `TryMatchVerb` detection, the pinned Discord-only reply, and the pinned ⛔ blocked reply for gate-refused lights verbs), `StreamEffectCommandRouter` (`!flashlights` requires Mod, `!lightson`/`!lightsoff` require SeniorMod, `!streamdeck` requires Admin — see Discord gating below; audited to ModActions; Discord mod channels only; both entry points expose a `LightsGateCheck` seam the composition root wires to the lights gate). On Twitch/Kick/YouTube the same verbs never fire: the unified chat handler replies once (`'!<verb>' runs only in Discord mod channels.`) and publishes/audits nothing
 - `src/VyralBot.Core/Services/StreamEffects/ILightsService.cs` — Core-side lights seam (`FlashAsync` / `SetPowerAsync` → `LightsResult`) resolved by the workflow lights nodes; mirrors the `ISoundService` pattern so VyralBot.Workflows needs no Integrations reference
-- `src/VyralBot.Integrations/Lights/LightsServiceAdapter.cs` — adapts the `ILightsClient` singleton onto `ILightsService` (❌/⚠️ messages → failed result, throws → failed result, run cancellation propagates); registered in `App.xaml.cs` against the same LightsManager instance as deck/chat
+- `src/VyralBot.Integrations/Lights/LightsServiceAdapter.cs` — adapts the `ILightsClient` singleton onto `ILightsService` (❌/⚠️ messages → failed result, throws → failed result with the caught text scrubbed through `LightsFailureSanitizer` — credentials/URLs/paths/control chars stripped, numeric HTTP status kept, benign text unchanged, generic fallback when nothing survives, issue #249 — run cancellation propagates); registered in `App.xaml.cs` against the same LightsManager instance as deck/chat
 - `src/VyralBot.Workflows/Nodes/BuiltIn/LightsNodes.cs` — `lights_flash` (Color/Times 1–20/IntervalMs 50–5000, variable-substituted, defaults #FF00AA/5/250) and `lights_power` (Action On/Off) nodes; unconfigured/offline/debounced fails the node so the error branch routes
 
 ## How it works
@@ -116,8 +117,8 @@ LIFX cloud style).
    them as failures carrying the bridge's description — never as a false
    "Flashed"/"Lights on." A failed restore PUT is counted and reported as
    `restore(s) failed` without blocking the remaining lights' restores.
-   **Failure-string sanitization (issue #216)**: raw `ex.Message` text is
-   never echoed into a flash/power result (or the `GetLightsAsync`
+   **Failure-string sanitization (issues #216/#249)**: raw `ex.Message`
+   text is never echoed into a flash/power result (or the `GetLightsAsync`
    exception the Settings page surfaces/logs — that exception also drops
    its inner exception for the same reason), because transport messages
    routinely embed the request URI with the app key in a path segment,
@@ -128,7 +129,17 @@ LIFX cloud style).
    exception (#73 semantics preserved), surfaced only after scrubbing
    via `ReasonPhraseScrubber.Scrub` plus dropping any remaining
    URL/path-shaped token, with the configured bridge IP/app key stripped
-   verbatim as a final belt.
+   verbatim as a final belt. The webhook provider and the workflow
+   adapter received the same treatment in issue #249 (held follow-up
+   from the PR #245 review), through the shared
+   `LightsFailureSanitizer`: the webhook mirrors Hue exactly (generic
+   "the webhook could not be reached…" for transport failures, numeric
+   status only for bare HTTP failures, server-supplied reason phrase
+   never read, and a non-2xx body description preserved only scrubbed),
+   while `LightsServiceAdapter` scrub-preserves benign words of an
+   unexpected throw (keeping a numeric HTTP status when present, with a
+   generic fallback when the text scrubs to nothing) so the workflow
+   error branch keeps its diagnostic value without leaking secrets.
 
 ### Device guardrails (issue #89)
 
@@ -427,3 +438,15 @@ mid-SetPower priors snapshot against a gated slow fake (300ms GETs × 8
 lights) proves parallel-but-bounded reads (max 4 in flight, total well
 under the sequential ≥2.4s), with a mid-batch failure after slow priors
 restoring the correct per-light prior and reporting honest counts.
+`tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — the issue
+#249 follow-up from the PR #245 review: webhook flash/power failures from
+a fake throwing a credential-bearing transport exception (and from a
+bare HTTP-status exception) reply with only the generic reason plus the
+numeric status; non-2xx bodies (JSON and plain text, benign and hostile)
+surface their description scrubbed with the status kept, and a hostile
+server reason phrase never leaks; `LightsServiceAdapter` failures from a
+throwing client fake are scrubbed with benign words preserved (exact
+"no route to bridge" pin), numeric status kept, and a generic fallback
+when the throw scrubs to nothing; plus a statement-level audit pinning
+every exception-message echo under `Integrations/Lights/` to a scrubbed
+statement.
