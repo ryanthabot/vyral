@@ -303,6 +303,11 @@ public class WebServerService : IDisposable
                 ?? throw new InvalidOperationException("Web host lifetime is unavailable; cannot signal server readiness.");
             using var startedRegistration = lifetime.ApplicationStarted.Register(() => started.TrySetResult());
 
+            // Captured synchronously before dispatch (issue #276): the run
+            // task's finally must uninstall exactly the delegate this start
+            // installed, never whatever _audioBroadcast may point at by the
+            // time the finally runs (a racing restart's delegate).
+            var installedBroadcast = _audioBroadcast;
             _runTask = Task.Run(async () =>
             {
                 try
@@ -320,6 +325,21 @@ public class WebServerService : IDisposable
                 }
                 finally
                 {
+                    // The host exited without StopAsync necessarily running
+                    // (crash/fault, or its lifetime stopping underneath us):
+                    // uninstall this instance's broadcast delegate here so
+                    // no stale closure over the dead client set remains in
+                    // the static slot (issue #276). ClearBroadcast is the
+                    // identity-guarded atomic compare-exchange, so a newer
+                    // instance's delegate is never cleared by this exit, and
+                    // the client count is reset only when this exit owned
+                    // the clear. Written before _isRunning so observers that
+                    // see the flag flip also see the cleared slot.
+                    if (VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClearBroadcast(installedBroadcast))
+                    {
+                        VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ResetClientCount();
+                    }
+
                     _isRunning = false;
                 }
             }, _cts.Token);
@@ -417,7 +437,13 @@ public class WebServerService : IDisposable
 
     public async Task StopAsync()
     {
-        if (!_isRunning || _cts == null)
+        // Only bail out when there is genuinely nothing to tear down
+        // (issue #276). A crashed host flips _isRunning to false in the run
+        // task's finally while _cts/_app/_audioBroadcast are still
+        // installed, and the old early return on !_isRunning then skipped
+        // the teardown — including the broadcast-delegate clear in the
+        // finally below — leaving the stale closure in the static slot.
+        if (!_isRunning && _cts == null && _app == null && _audioBroadcast == null)
         {
             return;
         }
@@ -430,7 +456,7 @@ public class WebServerService : IDisposable
             // Cancel the token — RunAsync internally calls Host.StopAsync when its
             // token fires, so we must NOT call _app.StopAsync() ourselves or it
             // deadlocks (Host.StopAsync is not re-entrant).
-            _cts.Cancel();
+            try { _cts?.Cancel(); } catch { }
 
             // Wait for RunAsync to finish its internal shutdown
             if (_runTask != null)
@@ -496,7 +522,12 @@ public class WebServerService : IDisposable
 
     public void Dispose()
     {
-        if (_isRunning)
+        // A crashed instance already flipped _isRunning to false but still
+        // holds its installed delegate in _audioBroadcast (the run-task
+        // finally cleared the static slot; the field is dropped by
+        // StopAsync's finally) — route it through StopAsync's teardown
+        // instead of leaking the app/CTS (issue #276).
+        if (_isRunning || _audioBroadcast != null)
         {
             StopAsync().GetAwaiter().GetResult();
         }
