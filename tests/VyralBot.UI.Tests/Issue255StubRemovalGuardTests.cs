@@ -26,7 +26,8 @@ namespace VyralBot.UI.Tests;
 ///     deleted and /repro_*.py probes are gitignored. (#295) The probe check
 ///     covers tracked files only (git ls-files --cached), so a developer's
 ///     local gitignored repro_*.py scratch probe does not fail the guard,
-///     while a committed/staged probe still does.
+///     while a committed/staged probe still does. (#310) A successful but
+///     empty ls-files result fails the guard instead of passing vacuously.
 ///  7. (#278) interfaces.md has no orphan empty table header left by the
 ///     deleted Action/Trigger rows.
 ///  8. (#278) Tombstone docs attribute the Task.Delay(100) simulation to
@@ -166,11 +167,18 @@ public class Issue255StubRemovalGuardTests
     // (force-added) probe still must. git ls-files --cached lists exactly
     // the tracked set; when git is unavailable (e.g. a source tarball) the
     // strict filesystem check remains so the guard is never vacuous.
+    // (#310) A successful-but-empty ls-files result (exit 0, no output —
+    // e.g. a repo with an empty index) is NOT the tracked set of this repo:
+    // it must fail the guard outright instead of vacuously passing with
+    // "no tracked probes". Only a null result (git unavailable / not a
+    // worktree) takes the strict filesystem fallback below.
     private static void AssertNoCommittedReproProbes(string root)
     {
         var tracked = GetTrackedFiles(root);
         if (tracked is not null)
         {
+            Assert.True(tracked.Count > 0,
+                $"git ls-files --cached returned no tracked files at '{root}' — empty output must fail the repro-probe guard, not vacuously pass it (#310).");
             var trackedProbes = FindTrackedReproProbes(tracked);
             Assert.True(
                 !trackedProbes.Any(p => p.Equals("repro_ki18.py", StringComparison.OrdinalIgnoreCase)),
@@ -242,8 +250,8 @@ public class Issue255StubRemovalGuardTests
             // The tracked set excludes it, so the guard passes while the
             // scratch probe is present.
             var tracked = GetTrackedFiles(root);
-            Assert.True(tracked is not null,
-                "git ls-files unavailable — cannot verify the #295 tracked-files guard path in this environment.");
+            Assert.True(tracked is not null && tracked.Count > 0,
+                "git ls-files unavailable or empty — cannot verify the #295 tracked-files guard path in this environment (#310).");
             Assert.DoesNotContain(scratchName, tracked!, StringComparer.OrdinalIgnoreCase);
             AssertNoCommittedReproProbes(root);
         }
@@ -253,6 +261,43 @@ public class Issue255StubRemovalGuardTests
             {
                 File.Delete(scratchPath);
             }
+        }
+    }
+
+    // (#310) Empty `git ls-files --cached` output must not pass the guard
+    // vacuously: a git repo with an empty index exits 0 with no output, the
+    // tracked list is empty, and "no tracked probes" would otherwise pass
+    // without checking anything — even with repro_ki18.py sitting at the root.
+    [Fact]
+    public void EmptyLsFilesOutput_DoesNotVacuouslyPassGuard()
+    {
+        var fakeRoot = Path.Combine(Path.GetTempPath(), $"vyral_empty_repo_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(fakeRoot);
+        try
+        {
+            Assert.True(TryRunGit(fakeRoot, "init", "-q") is not null,
+                "git init failed in the fake root — cannot stage the #310 empty-ls-files scenario.");
+
+            // Premise: ls-files succeeds (exit 0) but returns nothing.
+            var tracked = GetTrackedFiles(fakeRoot);
+            Assert.True(tracked is not null && tracked.Count == 0,
+                "Premise failed: expected a successful but empty git ls-files --cached in the fake root.");
+
+            // Empty tracked output alone must already fail the guard...
+            Assert.ThrowsAny<Xunit.Sdk.XunitException>(
+                () => AssertNoCommittedReproProbes(fakeRoot));
+
+            // ...and it still must when a probe is present at the root.
+            File.WriteAllText(Path.Combine(fakeRoot, "repro_ki18.py"), "# staged by the #310 vacuity test\n");
+
+            Assert.ThrowsAny<Xunit.Sdk.XunitException>(
+                () => AssertNoCommittedReproProbes(fakeRoot));
+        }
+        finally
+        {
+            try { Directory.Delete(fakeRoot, recursive: true); }
+            catch (IOException) { /* best-effort temp cleanup */ }
+            catch (UnauthorizedAccessException) { /* best-effort temp cleanup */ }
         }
     }
 
