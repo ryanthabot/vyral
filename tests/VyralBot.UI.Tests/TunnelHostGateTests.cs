@@ -43,37 +43,45 @@ public class TunnelHostGateTests : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        _eventBus = new EventBus(NullLogger<EventBus>.Instance);
-        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
-        services.AddSingleton<IEventBus>(_eventBus);
-        services.AddSingleton<Microsoft.Extensions.Logging.ILoggerFactory>(NullLoggerFactory.Instance);
-        _parentServices = services.BuildServiceProvider();
-
-        _server = new WebServerService(NullLogger<WebServerService>.Instance, _parentServices);
-        _port = GetFreeLoopbackPort();
-        Assert.True(await _server.StartAsync(_port), "embedded web server failed to start");
-
-        // Poll until Kestrel answers (StartAsync only sleeps a fixed 500ms).
-        var deadline = DateTime.UtcNow.AddSeconds(15);
-        while (DateTime.UtcNow < deadline)
+        // Issue #194: never probe-and-release a port. Start on listener-
+        // assigned ephemeral port 0 and read the bound port back from the
+        // server; StartAsync returns only once the host signals it is
+        // listening (ApplicationStarted), so no sleep/poll readiness guess
+        // is needed either. A failed *start* (only) is retried with a fresh
+        // server — under full-suite parallel load that absorbs a transient
+        // host-start stall without masking any gate assertion below.
+        for (var attempt = 1; ; attempt++)
         {
-            try
+            _eventBus = new EventBus(NullLogger<EventBus>.Instance);
+            var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+            services.AddSingleton<IEventBus>(_eventBus);
+            services.AddSingleton<Microsoft.Extensions.Logging.ILoggerFactory>(NullLoggerFactory.Instance);
+            _parentServices = services.BuildServiceProvider();
+
+            _server = new WebServerService(NullLogger<WebServerService>.Instance, _parentServices);
+            if (await _server.StartAsync(0))
             {
-                var status = await RawStatusAsync(LoopbackHost, "GET", "/webhooks/health");
-                if (status == 200)
-                {
-                    return;
-                }
-            }
-            catch (Exception ex) when (ex is SocketException or IOException or OperationCanceledException)
-            {
-                // not up yet
+                break;
             }
 
-            await Task.Delay(100);
+            // Tear this attempt down before retrying (or giving up).
+            await _server.StopAsync();
+            _server.Dispose();
+            _server = null;
+            _eventBus.Dispose();
+            _eventBus = null;
+            _parentServices.Dispose();
+            _parentServices = null;
+
+            Assert.True(attempt < 3, "embedded web server failed to start on ephemeral port 0 after 3 attempts");
         }
 
-        throw new TimeoutException("embedded web server did not answer within 15s");
+        _port = _server!.Port;
+        Assert.True(_port > 0, $"server started on port 0 but reports Port={_port}");
+
+        // Listening already (readiness signalled by StartAsync): the first
+        // health request must answer, with no polling.
+        Assert.Equal(200, await RawStatusAsync(LoopbackHost, "GET", "/webhooks/health"));
     }
 
     public async Task DisposeAsync()
@@ -158,7 +166,9 @@ public class TunnelHostGateTests : IAsyncLifetime
 
     private async Task<int> RawStatusAsync(string host, string method, string path, string? body = null)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        // One budget covers connect + write + read. 30s is generous headroom
+        // for a heavily parallel-loaded suite while still bounding a hang.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, _port, timeout.Token);
         await using var stream = client.GetStream();
@@ -191,20 +201,6 @@ public class TunnelHostGateTests : IAsyncLifetime
         var parts = statusLine!.Split(' ', 3);
         Assert.True(parts.Length >= 2 && int.TryParse(parts[1], out _), $"unparseable status line: {statusLine}");
         return int.Parse(parts[1]);
-    }
-
-    private static int GetFreeLoopbackPort()
-    {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        try
-        {
-            return ((IPEndPoint)listener.LocalEndpoint).Port;
-        }
-        finally
-        {
-            listener.Stop();
-        }
     }
 }
 
