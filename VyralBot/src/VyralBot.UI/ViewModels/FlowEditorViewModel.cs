@@ -2732,6 +2732,22 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
         }
     }
 
+    /// <summary>Outcome of <see cref="PersistPlatformResponsesAsync"/>.</summary>
+    private enum PlatformResponsePersistOutcome
+    {
+        /// <summary>Nothing to persist (not a command trigger, no linked row, or unchanged) — plain success status.</summary>
+        NoOp,
+
+        /// <summary>The replies were written to the linked Command row — plain success status.</summary>
+        Persisted,
+
+        /// <summary>The never-loaded guard skipped the persist (issue #223) — the save status warns the replies were not saved.</summary>
+        NeverLoaded,
+
+        /// <summary>The row read or write threw; the failure is swallowed so the save still succeeds, but the save status warns the replies could not be saved (issue #304).</summary>
+        Failed
+    }
+
     /// <summary>
     /// Persists the four per-platform boxes onto the linked Command row
     /// (Command.PlatformResponsesJson) after
@@ -2747,21 +2763,26 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     /// successful load is intentional and still persists as null.
     /// </para>
     /// <para>
-    /// Returns true only when the never-loaded guard skipped the persist, so
-    /// the caller can warn visibly in the save status instead of claiming
-    /// full success while this session's reply edits were not saved
-    /// (issue #223). Every other path — not a command trigger, no linked
-    /// row, unchanged, persisted, or a swallowed failure — returns false.
+    /// Returns the persist outcome so the caller can warn visibly in the
+    /// save status instead of claiming full success while this session's
+    /// reply edits were not saved: <see cref="PlatformResponsePersistOutcome.NeverLoaded"/>
+    /// when the never-loaded guard skipped the persist (issue #223), or
+    /// <see cref="PlatformResponsePersistOutcome.Failed"/> when the row
+    /// read/write threw and the failure was swallowed (issue #304). Every
+    /// other path — not a command trigger, no linked row, unchanged, or
+    /// persisted — returns <see cref="PlatformResponsePersistOutcome.NoOp"/>
+    /// or <see cref="PlatformResponsePersistOutcome.Persisted"/>, and the
+    /// save keeps the plain success status.
     /// </para>
     /// </summary>
-    private async Task<bool> PersistPlatformResponsesAsync(Workflow workflow)
+    private async Task<PlatformResponsePersistOutcome> PersistPlatformResponsesAsync(Workflow workflow)
     {
         try
         {
             if (!string.Equals(workflow.Trigger?.Type, WorkflowTriggerTypes.Command, StringComparison.OrdinalIgnoreCase)
                 || string.IsNullOrWhiteSpace(workflow.SourceCommandId))
             {
-                return false;
+                return PlatformResponsePersistOutcome.NoOp;
             }
 
             if (!_platformResponsesLoaded)
@@ -2769,13 +2790,13 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 _logger.LogWarning(
                     "Skipping per-platform response persist for command row {CommandId}: the boxes were never loaded, so blanks must not overwrite the saved replies",
                     workflow.SourceCommandId);
-                return true;
+                return PlatformResponsePersistOutcome.NeverLoaded;
             }
 
             var row = await _dataService.GetCommandAsync(workflow.SourceCommandId);
             if (row == null)
             {
-                return false;
+                return PlatformResponsePersistOutcome.NoOp;
             }
 
             var json = Command.BuildPlatformResponsesJson(new Dictionary<string, string?>
@@ -2788,7 +2809,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
 
             if (string.Equals(row.PlatformResponsesJson, json, StringComparison.Ordinal))
             {
-                return false; // unchanged — skip the write
+                return PlatformResponsePersistOutcome.NoOp; // unchanged — skip the write
             }
 
             row.PlatformResponsesJson = json;
@@ -2796,14 +2817,14 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             await _dataService.SaveCommandAsync(row);
             _logger.LogInformation("Flow {WorkflowId} saved per-platform responses for command {CommandName} ({CommandId})",
                 workflow.Id, row.Name, row.Id);
-            return false;
+            return PlatformResponsePersistOutcome.Persisted;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex,
                 "Could not persist per-platform responses for command row {CommandId} — save continues",
                 workflow.SourceCommandId);
-            return false;
+            return PlatformResponsePersistOutcome.Failed;
         }
     }
 
@@ -5589,11 +5610,12 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             await EnsureCommandRowAsync(workflow);
 
             // Per-platform reply overrides persist onto the linked Command row
-            // (the linkage above is guaranteed before this runs). True means
-            // the never-loaded guard skipped the persist (issue #223) — the
-            // save still succeeds, but the status text below must say the
-            // per-platform replies were not saved.
-            bool platformResponsesSkippedNeverLoaded = await PersistPlatformResponsesAsync(workflow);
+            // (the linkage above is guaranteed before this runs). NeverLoaded
+            // means the guard skipped the persist (issue #223) and Failed
+            // means the row read/write threw and was swallowed (issue #304)
+            // — the save still succeeds either way, but the status text
+            // below must say the per-platform replies were not saved.
+            PlatformResponsePersistOutcome platformResponseOutcome = await PersistPlatformResponsesAsync(workflow);
 
             // Component child workflows (button / select sub-flows) sync after
             // the parent row exists so the parent id in their component keys is
@@ -5614,9 +5636,14 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             _ = LoadSidePanelWorkflowsAsync();
             _ = LoadErrorLogsAsync();
 
-            StatusText = platformResponsesSkippedNeverLoaded
-                ? $"\"{workflow.Name}\" saved and live — triggers reloaded. Note: per-platform replies were not loaded, so they were not saved."
-                : $"\"{workflow.Name}\" saved and live — triggers reloaded.";
+            StatusText = platformResponseOutcome switch
+            {
+                PlatformResponsePersistOutcome.NeverLoaded =>
+                    $"\"{workflow.Name}\" saved and live — triggers reloaded. Note: per-platform replies were not loaded, so they were not saved.",
+                PlatformResponsePersistOutcome.Failed =>
+                    $"\"{workflow.Name}\" saved and live — triggers reloaded. Note: per-platform replies could not be saved.",
+                _ => $"\"{workflow.Name}\" saved and live — triggers reloaded."
+            };
             _logger.LogInformation("Flow editor saved workflow '{Name}' ({WorkflowId}, {NodeCount} nodes)",
                 workflow.Name, workflow.Id, workflow.Nodes.Count);
 
