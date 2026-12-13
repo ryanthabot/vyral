@@ -10,7 +10,8 @@ separator runs added by issue #328; shared lights failure-text
 scrubbing built on it by issues
 #216/#249; source-audit bypass hardening — raw-string holes and
 whitespace-split member access — by issue #293; all-separators segment
-scan added by issue #308).
+scan added by issue #308; bounded repeated decoding of encoded
+letters inside sensitive names/auth schemes added by issue #350).
 
 ## Overview
 
@@ -145,6 +146,26 @@ its spaced value, as does a glued separator-run assignment value
 Non-sensitive assignments stay untouched
 (`foo:bar=baz`, `Bad Request: missing field`).
 
+Issue #350: letters inside the sensitive name / auth scheme itself are
+percent-decoded up to the same quadruple bound as the separators
+before recognition — bounded to four passes of the single-pass
+decode, recognition-only. Double-encoded key letters that previously
+leaked (`t%256Fken=…`, `tok%2565n=…`, `secr%2565t=…`, `%2574oken=…`,
+`api%255Fkey=…`, and their triple/quadruple spellings) now redact at
+every key-extraction site (preceding-run key, leading-run key, bare
+tail, multi-segment/bare key), and auth-scheme letters are decoded
+before comparison at every scheme site, so even single-encoded
+schemes (`Bear%65r <value>`, `%42earer`, `B%61sic`, `OA%75th`) and
+their empty-assignment continuations (`token: Bear%65r <value>`,
+`Authorization: Bear%65r <value>`) drop the spaced credential — in
+`Scrub` and, by delegation, in `LightsFailureSanitizer.ScrubDescription`.
+Because decoding is recognition-only and never builds output, benign
+text that merely contains encoded text (`Bad%256FRequest`) and
+quadruple-encoded separators between non-sensitive words stay
+byte-identical, and quintuple-encoded name/scheme letters stay past
+the bounded quadruple cap (accepted risk, pinned from both sides in
+`ReasonPhraseScrubbing350Tests`).
+
 ## Callers
 
 | Caller | Echo |
@@ -249,6 +270,18 @@ while literal raw text mentioning the property is not.
   benign phrases unchanged, plus the webhook plain-text fallback path
   (a >4096-char JSON error body truncated to invalid JSON) driven through
   `WebhookLightsClient`.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing350Tests.cs` — #350 direct
+  helper tests: double-/triple-/quadruple-encoded letters inside
+  sensitive key names (`t%256Fken=…`, `%2574oken=…`, `api%255Fkey=…`
+  and spellings) redacted at the glued-assignment, segment, bare-key
+  and bare-tail sites, and single-/double-/quadruple-encoded auth
+  scheme letters (`Bear%65r …`, `%42earer`, `B%61sic`, `OA%75th`) —
+  including the `token:`/`Authorization:` continuations and the
+  `ScrubDescription` delegation — redacted with trailing-word
+  preservation and the glued-value counterexample (`Bear%65r:…`
+  keeps the following benign word); benign encoded text and
+  quintuple-encoded name/scheme letters pinned unchanged (the
+  bounded quadruple cap, mirroring #307's separator bound).
 - `tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — #249 lights
   tests driven through the webhook handler seam and the adapter's throwing
   client fake (credential-bearing transport/status/body/reason-phrase
