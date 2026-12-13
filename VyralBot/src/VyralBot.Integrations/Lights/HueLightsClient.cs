@@ -13,7 +13,10 @@ namespace VyralBot.Integrations.Lights;
 /// loop promptly and restores the pre-flash state (issue #139); the
 /// pre-flash snapshot GETs are likewise abort-polled (in-flight GETs are
 /// cancelled when the check fires) under the same overall deadline as the
-/// mid-SetPower priors snapshot (issue #309). Flash/SetPower return result
+/// mid-SetPower priors snapshot (issue #309), and both snapshots read with
+/// bounded concurrency (issue #351). Every bridge response body is read
+/// through a bounded stream copy (issue #351) so a buggy/hostile bridge
+/// cannot make the client buffer an unbounded body. Flash/SetPower return result
 /// strings for those failures — and for a cancelled caller token, which
 /// the abort poll reports as a stopped string (an
 /// <see cref="OperationCanceledException"/> from an in-flight request
@@ -59,8 +62,27 @@ public sealed class HueLightsClient(
     internal const string BridgeUnreachableReason =
         "the Hue bridge could not be reached (check the bridge IP and app key in Settings → Stream FX)";
 
-    /// <summary>Bounded concurrency for the mid-SetPower priors snapshot (issue #216).</summary>
+    /// <summary>Bounded concurrency for the snapshot reads — the mid-SetPower priors snapshot (issue #216) and the pre-flash originals snapshot (issue #351).</summary>
     internal const int MaxConcurrentPriorReads = 4;
+
+    /// <summary>
+    /// Byte cap for a Hue bridge response body (issue #351): legitimate
+    /// bridge payloads are tiny (a single light's state is a few hundred
+    /// bytes; the full <c>/lights</c> list for every light on a bridge
+    /// fits comfortably in tens of KB), so 1 MiB is generous headroom.
+    /// A body past the cap aborts the read and throws, which the callers'
+    /// existing sanitization collapses to the generic bridge-unreachable
+    /// failure — the body is never buffered whole first.
+    /// </summary>
+    internal const int MaxResponseBodyBytes = 1024 * 1024;
+
+    /// <summary>
+    /// Whole-body deadline for one bounded response read (issue #351):
+    /// mirrors the 5s HttpClient timeout so the headers-first completion
+    /// option below cannot reopen an unbounded trickle wait on the body
+    /// (including the <see cref="CancellationToken.None"/> restore PUTs).
+    /// </summary>
+    private static readonly TimeSpan ResponseBodyReadTimeout = TimeSpan.FromSeconds(5);
 
     /// <summary>
     /// Overall deadline for a whole snapshot (issues #216/#309): one
@@ -263,19 +285,21 @@ public sealed class HueLightsClient(
     }
 
     /// <summary>
-    /// Pre-flash originals snapshot (issue #309): sequential per-light GETs
-    /// under one overall deadline (<see cref="PriorSnapshotDeadline"/>), the
-    /// same bound as the mid-SetPower priors snapshot, so a dead/slow bridge
-    /// costs a single deadline instead of one HttpClient timeout per light.
-    /// A background poll of the abort check (50ms slices, the same cadence
-    /// as the inter-cycle delay poll) cancels the linked snapshot token, so
-    /// a provider flip mid-snapshot stops promptly — even inside a single
-    /// hanging GET — instead of after the remaining reads. Target order is
-    /// preserved and a non-abort GET failure (bridge error, deadline)
-    /// throws exactly as the plain sequential snapshot did, keeping the
-    /// flash failure reporting (issues #73/#216) unchanged. An abort is
-    /// returned rather than thrown: nothing has been toggled yet, so the
-    /// caller needs no restore.
+    /// Pre-flash originals snapshot (issues #309/#351): per-light GETs read
+    /// with bounded concurrency (<see cref="MaxConcurrentPriorReads"/>) under
+    /// one overall deadline (<see cref="PriorSnapshotDeadline"/>), the same
+    /// pattern and bound as the mid-SetPower priors snapshot, so a dead/slow
+    /// bridge costs a single deadline instead of one HttpClient timeout per
+    /// light — and a merely slow bridge costs ~N/4 rounds of latency instead
+    /// of N. A background poll of the abort check (50ms slices, the same
+    /// cadence as the inter-cycle delay poll) cancels the linked snapshot
+    /// token, so a provider flip mid-snapshot stops promptly — even inside a
+    /// single hanging GET — instead of after the remaining reads. Reads land
+    /// in indexed slots so target order is preserved, and the first failure
+    /// in target order throws exactly as the plain sequential snapshot did,
+    /// keeping the flash failure reporting (issues #73/#216) unchanged; when
+    /// the abort poll cancelled the reads, the abort reason is returned
+    /// instead (nothing has been toggled yet, so the caller needs no restore).
     /// </summary>
     private async Task<(List<(string Id, JsonElement State)> Originals, string? AbortReason)>
         SnapshotOriginalsForFlashAsync(
@@ -286,15 +310,61 @@ public sealed class HueLightsClient(
         var abortPoll = PollAbortIntoSnapshotAsync(snapshotCts, ct);
         try
         {
-            var originals = new List<(string Id, JsonElement State)>();
-            foreach (var id in targets)
+            // Already aborted before the snapshot starts: no GETs at all,
+            // exactly as the sequential snapshot's pre-read probe did.
+            if (await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } preAbortReason)
+                return ([], preAbortReason);
+
+            var results = new JsonElement[targets.Count];
+            var failures = new Exception?[targets.Count];
+            using var semaphore = new SemaphoreSlim(MaxConcurrentPriorReads);
+            var reads = targets.Select(async (id, index) =>
             {
-                if (await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } abortReason)
-                    return (originals, abortReason);
-                originals.Add((id, await GetStateAsync(bridgeIp, appKey, id, snapshotCts.Token)
-                    .ConfigureAwait(false)));
+                try
+                {
+                    await semaphore.WaitAsync(snapshotCts.Token).ConfigureAwait(false);
+                    try
+                    {
+                        results[index] = await GetStateAsync(bridgeIp, appKey, id, snapshotCts.Token)
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        semaphore.Release();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // Recorded per-index instead of thrown immediately so
+                    // target order — not completion order — decides which
+                    // failure the flash reports.
+                    failures[index] = ex;
+                }
+            }).ToArray();
+            await Task.WhenAll(reads).ConfigureAwait(false);
+
+            var firstFailureIndex = Array.FindIndex(failures, failure => failure is not null);
+            if (firstFailureIndex >= 0)
+            {
+                // Abort-poll cancellation wins: when the snapshot token
+                // fired because the abort check flipped (or the caller
+                // cancelled), the reason is read back from the probe and
+                // returned, mirroring the catch below. A deadline expiry
+                // with no abort falls through to the first failure in
+                // target order, which rethrows to FlashAsync's failure
+                // string exactly like a timed-out GET did before.
+                if (failures.Any(failure => failure is OperationCanceledException)
+                    && await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } abortReason)
+                {
+                    return ([], abortReason);
+                }
+
+                throw failures[firstFailureIndex]!;
             }
 
+            var originals = new List<(string Id, JsonElement State)>(targets.Count);
+            for (var i = 0; i < targets.Count; i++)
+                originals.Add((targets[i], results[i]));
             return (originals, null);
         }
         catch (OperationCanceledException)
@@ -660,9 +730,14 @@ public sealed class HueLightsClient(
 
     private async Task<List<LightInfo>> GetLightsCoreAsync(string bridgeIp, string appKey, CancellationToken ct)
     {
-        using var response = await _http.GetAsync($"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights", ct).ConfigureAwait(false);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights");
+        // ResponseHeadersRead is load-bearing for the bounded body read
+        // (issue #351, mirroring WebhookLightsClient): the default
+        // ResponseContentRead buffers the ENTIRE body inside SendAsync
+        // before ReadBoundedBodyAsync ever runs.
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
-        var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        var json = await ReadBoundedBodyAsync(response, ct).ConfigureAwait(false);
 
         var lights = new List<LightInfo>();
         using var doc = JsonDocument.Parse(json);
@@ -693,9 +768,11 @@ public sealed class HueLightsClient(
     private async Task<JsonElement> GetStateAsync(string bridgeIp, string appKey, string id, CancellationToken ct)
     {
         ThrowIfDotSegmentLightId(id);
-        using var response = await _http.GetAsync($"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights/{Uri.EscapeDataString(id)}", ct).ConfigureAwait(false);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights/{Uri.EscapeDataString(id)}");
+        // ResponseHeadersRead: see GetLightsCoreAsync (issue #351).
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
-        var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        var json = await ReadBoundedBodyAsync(response, ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(json);
         ThrowIfHueError(doc.RootElement);
         if (doc.RootElement.ValueKind != JsonValueKind.Object)
@@ -707,8 +784,12 @@ public sealed class HueLightsClient(
     private async Task PutStateAsync(string bridgeIp, string appKey, string id, string body, CancellationToken ct)
     {
         ThrowIfDotSegmentLightId(id);
-        using var content = new StringContent(body, Encoding.UTF8, "application/json");
-        using var response = await _http.PutAsync($"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights/{Uri.EscapeDataString(id)}/state", content, ct)
+        using var request = new HttpRequestMessage(HttpMethod.Put, $"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights/{Uri.EscapeDataString(id)}/state")
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json"),
+        };
+        // ResponseHeadersRead: see GetLightsCoreAsync (issue #351).
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
             .ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         // HTTP 200 is not success on the Hue bridge: a wrong app key or a
@@ -716,7 +797,11 @@ public sealed class HueLightsClient(
         // what makes FlashAsync report failure (and still restore) instead
         // of claiming "Flashed", and SetPowerAsync report failure instead of
         // "Lights on/off.".
-        var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        // The bounded read (issue #351) sits OUTSIDE the JsonException catch
+        // below on purpose: an oversized body throws from the read itself
+        // and must fail the call, never be swallowed here as a benign
+        // non-JSON 200.
+        var json = await ReadBoundedBodyAsync(response, ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(json)) return;
         try
         {
@@ -728,6 +813,72 @@ public sealed class HueLightsClient(
             // Non-JSON 200 body: EnsureSuccessStatusCode already passed;
             // there is no Hue error array to surface.
         }
+    }
+
+    /// <summary>
+    /// Bounded bridge-response body read (issue #351, mirroring
+    /// <c>WebhookLightsClient.ReadErrorBodyAsync</c> from issue #270): pull
+    /// at most <see cref="MaxResponseBodyBytes"/> from the content stream
+    /// and stop there — never buffering the whole body as one string, which
+    /// let a buggy/hostile bridge response allocate unboundedly on the
+    /// lights path before parsing even began. The parameterless
+    /// <c>ReadAsStreamAsync()</c> is load-bearing: the CancellationToken
+    /// overload buffers the entire content into memory to honour the token,
+    /// which would defeat the cap before the loop starts — <paramref name="ct"/>
+    /// (linked with <see cref="ResponseBodyReadTimeout"/> so a headers-first
+    /// response cannot trickle forever) is instead passed to our own
+    /// clamped reads. One byte past the cap is read so a body of exactly
+    /// the cap still passes while anything longer throws; the throw is a
+    /// plain <see cref="InvalidOperationException"/> with a fixed message,
+    /// which every caller collapses through the existing sanitized failure
+    /// reporting (issue #216).
+    /// </summary>
+    private static async Task<string> ReadBoundedBodyAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        readCts.CancelAfter(ResponseBodyReadTimeout);
+        var buffer = new byte[4096];
+        using var body = new MemoryStream();
+        while (body.Length <= MaxResponseBodyBytes)
+        {
+            var toRead = (int)Math.Min(buffer.Length, (long)MaxResponseBodyBytes + 1 - body.Length);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), readCts.Token).ConfigureAwait(false);
+            if (read == 0) break;
+            body.Write(buffer, 0, read);
+        }
+
+        if (body.Length > MaxResponseBodyBytes)
+            throw new InvalidOperationException("Hue bridge response exceeded the maximum size.");
+
+        var bytes = body.ToArray();
+        var encoding = GetResponseBodyEncoding(response);
+        // Skip a byte-order mark the way the previous whole-body string
+        // reader did, so a BOM'd body decodes identically.
+        var preamble = encoding.GetPreamble();
+        var offset = preamble.Length > 0
+            && bytes.Length >= preamble.Length
+            && bytes.AsSpan(0, preamble.Length).SequenceEqual(preamble)
+            ? preamble.Length
+            : 0;
+        return encoding.GetString(bytes, offset, bytes.Length - offset);
+    }
+
+    /// <summary>
+    /// Decoding for the bounded body read: the response charset when
+    /// declared (as the previous whole-body string read honoured it), else UTF-8. An
+    /// unrecognised charset label falls back to UTF-8.
+    /// </summary>
+    private static Encoding GetResponseBodyEncoding(HttpResponseMessage response)
+    {
+        var charSet = response.Content.Headers.ContentType?.CharSet;
+        if (!string.IsNullOrWhiteSpace(charSet))
+        {
+            try { return Encoding.GetEncoding(charSet.Trim('"')); }
+            catch (ArgumentException) { /* fall through to UTF-8 */ }
+        }
+
+        return Encoding.UTF8;
     }
 
     /// <summary>

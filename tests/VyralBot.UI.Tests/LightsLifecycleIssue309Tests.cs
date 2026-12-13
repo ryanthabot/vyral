@@ -138,10 +138,12 @@ public class LightsLifecycleIssue309Tests
         Assert.StartsWith("⚠️", result);
         Assert.Contains("stopped", result, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Flashed", result, StringComparison.Ordinal);
-        // No post-kill work: only the single in-flight snapshot GET was
-        // issued, and no PUT (flash toggle or restore) ever went out —
-        // nothing had been toggled yet.
-        Assert.Equal(1, handler.GetCount);
+        // No post-kill work: the parallel snapshot (issue #351) issues at
+        // most the bounded-concurrency GETs (4), so all 3 lights here, and
+        // no PUT (flash toggle or restore) ever went out — nothing had
+        // been toggled yet.
+        Assert.True(handler.GetCount is >= 1 and <= 4,
+            $"expected only the bounded in-flight snapshot GETs, got {handler.GetCount}");
         Assert.Equal(0, handler.PutCount);
     }
 
@@ -166,19 +168,21 @@ public class LightsLifecycleIssue309Tests
         Assert.DoesNotContain("triggered", result, StringComparison.OrdinalIgnoreCase);
     }
 
-    // ── 2b. snapshot deadline bounds a slow sequential snapshot ──────────
+    // ── 2b. snapshot deadline bounds a slow snapshot ────────────────────
 
     [Fact]
     public async Task Hue_Flash_SlowSnapshot_MissesDeadline_ReturnsFailureWithoutToggles()
     {
-        // 5 lights × 1.5s GETs sequentially would take 7.5s to snapshot and
-        // then flash; the 5s overall snapshot deadline must instead fail
-        // the flash (no originals → nothing safe to restore to) with no
-        // PUTs, and never issue the remaining GETs.
+        // 20 lights x 1.5s GETs: even with the bounded-parallel snapshot
+        // (issue #351, 4 at a time = 5 rounds) the reads would take 7.5s;
+        // the 5s overall snapshot deadline must instead fail the flash
+        // (no originals -> nothing safe to restore to) with no PUTs, and
+        // never issue the remaining GETs.
+        var ids = Enumerable.Range(1, 20).Select(i => i.ToString()).ToArray();
         var handler = new SlowGetsHueHandler(getDelayMs: 1500);
         var client = new HueLightsClient(
             () => Task.FromResult<(string? BridgeIp, string? AppKey, IReadOnlyList<string> LightIds)>(
-                ("192.168.1.2", "appkey", ["1", "2", "3", "4", "5"])),
+                ("192.168.1.2", "appkey", ids)),
             handler);
 
         var result = await client.FlashAsync("#FF00AA", times: 1, intervalMs: 50)
@@ -188,8 +192,8 @@ public class LightsLifecycleIssue309Tests
         Assert.Contains("Hue flash failed", result, StringComparison.Ordinal);
         Assert.DoesNotContain("Flashed", result, StringComparison.Ordinal);
         Assert.Equal(0, handler.PutCount);
-        Assert.True(handler.GetCount < 5,
-            $"expected the deadline to stop the snapshot before all 5 GETs, got {handler.GetCount}");
+        Assert.True(handler.GetCount < 20,
+            $"expected the deadline to stop the snapshot before all 20 GETs, got {handler.GetCount}");
     }
 
     // ── fakes ────────────────────────────────────────────────────────────
