@@ -131,9 +131,9 @@ Side effects on events: `TwitchEventSubService.cs:203-236` increments the DB var
 
 ### Reconnection
 
-- **Auth failure** → `RefreshAndReconnectAsync` (`TwitchService.cs:1635`): refresh the token via `RefreshAccessTokenAsync`, then reconnect IRC.
-- **Unintentional disconnect** → `ReconnectAsync` (`TwitchService.cs:1747`): up to **5 attempts**, delay `min(attempt × 5s, 30s)`.
-- **Single-flight** (#107, follow-ups #208, #235): reconnect and refresh share one guard (`TryBeginReconnectLoop`/`EndReconnectLoop`, `TwitchService.cs:1509`) — repeated disconnect/auth-failure signals while a loop runs are ignored instead of stacking loops that tear down each other's client, and a later genuine disconnect can still reconnect once the loop ends. The loop token is captured before the source is published/dispatched, so a racing disconnect or shutdown cancels the loop cleanly instead of faulting its start. Both entry points early-out on an **intentional** disconnect (or disposal): a stale auth failure after you press DISCONNECT does not resurrect the chat. The guard itself also rechecks disposal/intentional-disconnect after claiming the slot (#235), so a disconnect racing the loop start cancels the fresh loop source and releases the slot instead of dispatching a loop.
+- **Auth failure** → `RefreshAndReconnectAsync` (`TwitchService.cs:1649`): refresh the token via `RefreshAccessTokenAsync`, then reconnect IRC.
+- **Unintentional disconnect** → `ReconnectAsync` (`TwitchService.cs:1810`): up to **5 attempts**, delay `min(attempt × 5s, 30s)`.
+- **Single-flight** (#107, follow-ups #208, #235): reconnect and refresh share one guard (`TryBeginReconnectLoop`/`EndReconnectLoop`, `TwitchService.cs:1509`) — repeated disconnect/auth-failure signals while a loop runs are ignored instead of stacking loops that tear down each other's client, and a later genuine disconnect can still reconnect once the loop ends. The loop token is captured before the source is published/dispatched, so a racing disconnect or shutdown cancels the loop cleanly instead of faulting its start. Both entry points early-out on an **intentional** disconnect (or disposal): a stale auth failure after you press DISCONNECT does not resurrect the chat. The guard itself also rechecks disposal/intentional-disconnect after claiming the slot (#235), so a disconnect racing the loop start cancels the fresh loop source and releases the slot instead of dispatching a loop. Inside the loops the same recheck runs immediately before and after the token-less connect (#303) — a disconnect landing during client teardown aborts before the socket opens, and one landing during the connect tears down the just-connected client instead of ending JOINed — and a cancelled backoff delay stops the loop quietly instead of counting as a failed attempt.
 - **EventSub** has its own retry: `ReconnectAsync` after 2 seconds (`TwitchEventSubService.cs:170-187`).
 
 ## Files & Code
@@ -165,7 +165,7 @@ await SendRawAsync("CAP REQ :twitch.tv/tags twitch.tv/commands twitch.tv/members
 await SendRawAsync($"JOIN #{Channel}");
 ```
 
-And the reconnect backoff policy in `TwitchService.cs:1747-1762` (the loop runs on the token captured by `TryBeginReconnectLoop` — see [Reconnection](#reconnection)):
+And the reconnect backoff policy in `TwitchService.cs:1810-1827` (the loop runs on the token captured by `TryBeginReconnectLoop` — see [Reconnection](#reconnection)):
 
 ```csharp
 private async Task ReconnectAsync(CancellationToken cancellationToken)
