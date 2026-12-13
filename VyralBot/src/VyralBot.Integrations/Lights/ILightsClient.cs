@@ -41,8 +41,9 @@ public interface ILightsClient
     /// <summary>
     /// Guardrail preflight for the gated (chat) path (issue #139): returns
     /// the block message when an effect of this kind must not fire right
-    /// now (provider None/unrecognised, offline, cooldown/debounce, flash
-    /// already running, or the provider's allow-list/unconfigured refusal),
+    /// now (provider None/unrecognised, offline, cooldown/debounce, an
+    /// effect — flash or power — already running, or the provider's
+    /// allow-list/unconfigured refusal),
     /// or null when it may proceed. <see cref="LightsManager"/> implements
     /// the real gate as a <i>peek</i> — it never consumes the cooldown or
     /// debounce window; the manager re-checks authoritatively at execution.

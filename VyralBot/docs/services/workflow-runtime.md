@@ -88,7 +88,7 @@ keeps its Core+Data-only references and never references Integrations. The
 **UI layer** registers `VyralBot.Integrations.Lights.LightsServiceAdapter`
 over the existing `ILightsClient` singleton (same `LightsManager` instance
 as the VyralDeck/chat triggers — shared provider config re-read per call and
-shared flash debounce; no new config keys or safety settings). The adapter
+shared one-effect lock; no new config keys or safety settings). The adapter
 maps the client's ❌/⚠️-prefixed messages (and any throw, with the caught
 text scrubbed through the shared lights sanitizer — issue #249) to a failed
 `LightsResult`; the nodes map that onto `NodeResult.Fail(message)` so

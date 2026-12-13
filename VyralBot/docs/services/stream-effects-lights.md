@@ -13,7 +13,7 @@ LIFX cloud style).
 - `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power); polls an injected live abort check between flash toggles (and in ≤50ms slices of the inter-cycle delay) so a mid-flash provider kill stops the loop and restores; a mid-SetPower abort/failure likewise restores every already-switched light to its pre-batch power and reports switched/restored/not-attempted counts (issue #191); the pre-batch priors snapshot reads with bounded concurrency (4) under a 5s overall deadline, failure strings never echo raw exception text (issue #216), and dot-segment light ids are refused before any request (issue #260). The pre-flash originals snapshot is abort-polled under the same 5s overall deadline (issue #309): a background poll in 50ms slices cancels the linked snapshot token, so a provider flip mid-snapshot stops promptly — even inside one hanging GET — with no further GETs or toggles, and a deadline expiry fails the flash like a timed-out snapshot GET did before
 - `src/VyralBot.Integrations/Lights/LightsFailureSanitizer.cs` — shared lights failure-text scrubber (issue #249): `ScrubDescription` (`ReasonPhraseScrubber.Scrub` plus dropping any remaining URL/path-shaped token) and `StripSecrets` (verbatim configured-secret stripping), used by Hue bridge descriptions, webhook body descriptions and the service adapter's unexpected-throw text so all three scrub identically
 - `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token; failures never echo raw exception text (issue #249, mirroring Hue #216): transport failures collapse to a generic reason, a numeric HTTP status is kept, the reason phrase is never read, and a non-2xx body description (JSON `error`/`message`/`description`/`detail`, or plain text) is surfaced only scrubbed. The body read itself is bounded (issue #270): the request is sent with `ResponseHeadersRead` (the default `ResponseContentRead` would buffer the whole body inside `SendAsync`) and the error body is then streamed with a 16384-byte cap (4× the 4096-char cap, aborting past it), decoded and sliced to the first 4096 chars — a huge/hostile webhook response can no longer buffer unboundedly before the cap applies. A body that faults mid-read surfaces the numeric status alone, as before. Caller cancellation propagates as `OperationCanceledException` instead of collapsing into a failure string (issue #309 — the Flash/SetPower catch-alls and the error-body read all rethrow when the caller's token is cancelled, so `LightsServiceAdapter`'s run-cancellation contract holds for the webhook provider too); an HttpClient timeout (token not cancelled) still collapses to the generic failure string
-- `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the flash debounce lock (one flash loop at a time — concurrent triggers are dropped, not queued); **enforces the device guardrails** (Provider=None kill — including aborting a Hue flash already running, via a live provider check handed to the Hue client that probes the provider only (single-key read) on the hot path, never the full snapshot per ≤50ms delay slice (issue #191) — offline gate, per-action flash cooldown, SetPower debounce, Settings-test exemption — see **Device guardrails** below) for every gated entry point, since they all funnel through this singleton; its `CheckGateAsync` peek is the non-consuming preflight the Discord dispatch runs before audit/publish
+- `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the one-effect lock (one flash **or** power change at a time — concurrent triggers are dropped, not queued, issue #348); **enforces the device guardrails** (Provider=None kill — including aborting a Hue flash already running, via a live provider check handed to the Hue client that probes the provider only (single-key read) on the hot path, never the full snapshot per ≤50ms delay slice (issue #191) — offline gate, per-action flash cooldown, SetPower debounce, Settings-test exemption — see **Device guardrails** below) for every gated entry point, since they all funnel through this singleton; its `CheckGateAsync` peek is the non-consuming preflight the Discord dispatch runs before audit/publish
 - `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`
 - `src/VyralBot.UI/Services/StreamEffectSubscriber.cs` — EventBus subscriber: `StreamEffectEvent` → `ILightsClient` / `IStreamDeckService`; started once at app startup, never throws
 - `src/VyralBot.Core/Services/StreamEffects/` — `StreamEffectEvent`, `StreamEffectPayloads` (verb list, anchored `TryMatchVerb` detection, the pinned Discord-only reply, and the pinned ⛔ blocked reply for gate-refused lights verbs), `StreamEffectCommandRouter` (`!flashlights` requires Mod, `!lightson`/`!lightsoff` require SeniorMod, `!streamdeck` requires Admin — see Discord gating below; audited to ModActions; Discord mod channels only; both entry points expose a `LightsGateCheck` seam the composition root wires to the lights gate). On Twitch/Kick/YouTube the same verbs never fire: the unified chat handler replies once (`'!<verb>' runs only in Discord mod channels.`) and publishes/audits nothing
@@ -154,11 +154,12 @@ LIFX cloud style).
 
 One gate in `LightsManager` — the `ILightsClient` singleton behind the
 Discord subscriber and the workflow `ILightsService` adapter (and used by
-VyralDeck) — checked per call, in this order: provider configured →
-**offline gate** → per-action cooldown/debounce → delegate. Blocked calls
-return a ⚠️ string and never touch the provider; blocked attempts do not
-extend the cooldown window (the window starts when an attempt is admitted).
-Defaults are the PM-decided #89 values (2026-12-12).
+VyralDeck) — checked per call, in this order: one-effect-at-a-time lock →
+provider configured → **offline gate** → per-action cooldown/debounce →
+delegate. Blocked calls return a ⚠️ string and never touch the provider;
+blocked attempts do not extend the cooldown window (the window starts when
+an attempt is admitted). Defaults are the PM-decided #89 values
+(2026-12-12).
 
 - **Kill switch = provider opt-in**: provider **None** blocks *every*
   path (chat, workflow, deck — and the test flash) on every call, since
@@ -190,15 +191,29 @@ Defaults are the PM-decided #89 values (2026-12-12).
   **Exemption**: the Settings-page manual test flash (the streamer's own
   local UI action, `settingsManualTest: true` — passed only by
   `SettingsViewModel.TestFlashAsync`) skips the offline gate. The
-  provider check and the while-running flash lock still apply to it.
+  provider check and the while-running effect lock still apply to it.
 - **Cooldown / debounce** (streamer-editable in Settings → Stream FX):
   per-verb flash cooldown **3s** (`Lights.Flash.CooldownSeconds`)
-  between admitted gated flashes — the while-running flash lock is
+  between admitted gated flashes — the while-running effect lock is
   unchanged — and SetPower debounce **1000ms** (`Lights.Power.DebounceMs`)
   between admitted gated power changes (toggle strobes are dropped).
   Separate timestamps per action; a rapid repeat is dropped with a ⚠️
   message, never queued. The Settings test flash skips cooldown admission
   and does not consume the chat cooldown.
+- **One effect at a time** (issue #348): flash and SetPower share one
+  non-queuing lock in `LightsManager`, because both mutate light state — a
+  flash snapshots the originals and restores them when its loop ends, so a
+  power change landing mid-flash would report "Lights off." and then be
+  silently reverted by that restore (and two overlapping power changes
+  could interleave their snapshot/PUT phases, each restoring against the
+  other's half-applied batch). A flash or power call that arrives while
+  any effect is in flight is refused with the ⚠️ "already running"
+  message — never queued, and it consumes no cooldown/debounce window.
+  This applies to every caller, including the Settings test flash.
+  `CheckGateAsync` peeks mirror the refusal for both verbs while an
+  effect is in flight, so the Discord preflight never publishes/audits a
+  "triggered" effect that execution is about to refuse. Read-only
+  discovery (`GetLightsAsync`) takes no lock.
 - **Allow-list**: Hue chat/workflow/deck triggers require an explicit
   **non-empty** `LightIds` selection; empty fails closed with an explicit
   ⚠️ "No lights selected…" — it never means every light on the bridge.
