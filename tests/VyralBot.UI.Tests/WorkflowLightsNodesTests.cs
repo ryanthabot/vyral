@@ -294,7 +294,7 @@ public class WorkflowLightsNodesTests
     [InlineData("💡 Flashed 2 light(s) 3x.", true)]
     [InlineData("💡 Lights on.", true)]
     [InlineData("✅ Done", true)]
-    [InlineData("Webhook light flash triggered.", true)]
+    [InlineData("💡 Webhook light flash triggered.", true)]
     [InlineData("⚠️ Lights are not configured (pick a provider in Settings → Stream FX).", false)]
     [InlineData("⚠️ A light effect is already running — skipped.", false)]
     [InlineData("❌ Hue flash failed: boom", false)]

@@ -31,6 +31,13 @@ namespace VyralBot.Integrations.Lights;
 /// so the guardrails in <see cref="LightsManager"/> apply. Provider clients
 /// (Hue/webhook) receive the flag only so Hue can honour the settings-test
 /// selection fallback; they enforce no gate themselves.
+///
+/// Result strings follow the prefix convention consumers key on: success
+/// starts with ✅/💡, failure with ❌, warning with ⚠️.
+/// <c>DeckActionExecutor.Msg</c> derives its Ok flag solely from the
+/// ✅/💡 prefix — a plain (unprefixed) success string would surface as a
+/// deck failure (issue #367, the webhook flash string) — and
+/// <see cref="LightsServiceAdapter"/> maps ❌/⚠️ to a failed result.
 /// </summary>
 public interface ILightsClient
 {

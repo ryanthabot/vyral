@@ -2,7 +2,10 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using VyralBot.Integrations.Lights;
+using VyralBot.UI.Services.VyralDeck;
 using Xunit;
 
 namespace VyralBot.UI.Tests;
@@ -297,13 +300,102 @@ public class LightsClientTests
 
         var result = await client.FlashAsync("#00FFAA", times: 3, intervalMs: 150);
 
-        Assert.Contains("flash triggered", result, StringComparison.OrdinalIgnoreCase);
+        // Pinned exactly (incl. the 💡 prefix DeckActionExecutor.Msg keys on) — #367.
+        Assert.Equal("💡 Webhook light flash triggered.", result);
         var req = Assert.Single(handler.Requests);
         Assert.Equal("http://example.com/lights", req.Url);
         Assert.Equal("POST", req.Method);
         Assert.Contains("\"action\":\"flash\"", req.Body, StringComparison.Ordinal);
         Assert.Contains("\"color\":\"#00FFAA\"", req.Body, StringComparison.Ordinal);
         Assert.Equal("Bearer tok123", handler.AuthorizationHeaders.Single());
+    }
+
+    [Fact]
+    public async Task Webhook_Flash_Success_UsesDeckPrefixConvention()
+    {
+        // DeckActionExecutor.Msg() derives Ok solely from a ✅/💡 prefix
+        // (DeckActionExecutor.cs Msg). The Hue flash path ("💡 Flashed …")
+        // and webhook SetPower ("💡 Lights on/off.") obey it; webhook Flash
+        // must too, otherwise a successful POST surfaces as a deck failure.
+        var handler = new RecordingHandler((_, _) => RecordingHandler.Ok());
+        var client = new WebhookLightsClient(
+            () => Task.FromResult(("http://example.com/lights", (string?)"tok123")), handler);
+
+        var result = await client.FlashAsync("#00FFAA", times: 3, intervalMs: 150);
+
+        Assert.True(
+            result.StartsWith("✅", StringComparison.Ordinal)
+                || result.StartsWith("💡", StringComparison.Ordinal),
+            $"Webhook flash success must start with ✅/💡 for DeckActionExecutor.Msg(), got: '{result}'");
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Webhook_Flash_HttpFailure_ReturnsErrorPrefix()
+    {
+        var handler = new RecordingHandler((_, _) => new HttpResponseMessage(HttpStatusCode.InternalServerError));
+        var client = new WebhookLightsClient(
+            () => Task.FromResult(("http://example.com/lights", (string?)null)), handler);
+
+        var result = await client.FlashAsync("#00FFAA", times: 3, intervalMs: 150);
+
+        Assert.StartsWith("❌", result, StringComparison.Ordinal);
+        Assert.Single(handler.Requests);
+    }
+
+    private static DeckButton LightsFlashButton() => new()
+    {
+        Label = "Flash",
+        ActionType = DeckActionType.LightsFlash,
+        Param1 = "#00FFAA",
+        Param2 = "3",
+    };
+
+    private static DeckActionExecutor CreateDeckExecutor(ILightsClient lights, out ServiceProvider provider)
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<ILightsClient>(lights);
+        provider = services.BuildServiceProvider();
+        return new DeckActionExecutor(
+            provider,
+            NullLogger<DeckActionExecutor>.Instance,
+            new ObsRemoteBridge(NullLogger<ObsRemoteBridge>.Instance));
+    }
+
+    [Fact]
+    public async Task DeckLightsFlash_WebhookSuccess_ReportsOk()
+    {
+        // End-to-end symptom from #367: a VyralDeck LightsFlash button
+        // against a webhook provider reported DeckActionResult(false, …)
+        // even though the POST succeeded.
+        var handler = new RecordingHandler((_, _) => RecordingHandler.Ok());
+        var lights = new WebhookLightsClient(
+            () => Task.FromResult(("http://example.com/lights", (string?)null)), handler);
+        var executor = CreateDeckExecutor(lights, out var sp);
+        using (sp)
+        {
+            var result = await executor.ExecuteAsync(LightsFlashButton());
+
+            Assert.Single(handler.Requests);
+            Assert.True(result.Ok, $"Expected successful webhook flash to report Ok=true, got Ok=false with message: '{result.Message}'");
+        }
+    }
+
+    [Fact]
+    public async Task DeckLightsFlash_WebhookFailure_ReportsFailure()
+    {
+        var handler = new RecordingHandler((_, _) => new HttpResponseMessage(HttpStatusCode.InternalServerError));
+        var lights = new WebhookLightsClient(
+            () => Task.FromResult(("http://example.com/lights", (string?)null)), handler);
+        var executor = CreateDeckExecutor(lights, out var sp);
+        using (sp)
+        {
+            var result = await executor.ExecuteAsync(LightsFlashButton());
+
+            Assert.Single(handler.Requests);
+            Assert.False(result.Ok, $"Expected failed webhook flash to report Ok=false, got Ok=true with message: '{result.Message}'");
+            Assert.StartsWith("❌", result.Message, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
