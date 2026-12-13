@@ -14,7 +14,7 @@ LIFX cloud style).
 - `src/VyralBot.Integrations/Lights/LightsFailureSanitizer.cs` — shared lights failure-text scrubber (issue #249): `ScrubDescription` (`ReasonPhraseScrubber.Scrub` plus dropping any remaining URL/path-shaped token) and `StripSecrets` (verbatim configured-secret stripping), used by Hue bridge descriptions, webhook body descriptions and the service adapter's unexpected-throw text so all three scrub identically
 - `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token; failures never echo raw exception text (issue #249, mirroring Hue #216): transport failures collapse to a generic reason, a numeric HTTP status is kept, the reason phrase is never read, and a non-2xx body description (JSON `error`/`message`/`description`/`detail`, or plain text) is surfaced only scrubbed. The body read itself is bounded (issue #270): the request is sent with `ResponseHeadersRead` (the default `ResponseContentRead` would buffer the whole body inside `SendAsync`) and the error body is then streamed with a 16384-byte cap (4× the 4096-char cap, aborting past it), decoded and sliced to the first 4096 chars — a huge/hostile webhook response can no longer buffer unboundedly before the cap applies. A body that faults mid-read surfaces the numeric status alone, as before. Caller cancellation propagates as `OperationCanceledException` instead of collapsing into a failure string (issue #309 — the Flash/SetPower catch-alls and the error-body read all rethrow when the caller's token is cancelled, so `LightsServiceAdapter`'s run-cancellation contract holds for the webhook provider too); an HttpClient timeout (token not cancelled) still collapses to the generic failure string
 - `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the one-effect lock (one flash **or** power change at a time — concurrent triggers are dropped, not queued, issue #348); **enforces the device guardrails** (Provider=None kill — including aborting a Hue flash already running, via a live provider check handed to the Hue client that probes the provider only (single-key read) on the hot path, never the full snapshot per ≤50ms delay slice (issue #191) — offline gate, per-action flash cooldown, SetPower debounce, Settings-test exemption — see **Device guardrails** below) for every gated entry point, since they all funnel through this singleton; its `CheckGateAsync` peek is the non-consuming preflight the Discord dispatch runs before audit/publish
-- `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`
+- `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`; the snapshot is ONE `GetConfigsByCategoryAsync("StreamEffects")` query mapped in memory (issue #368), and `GetProviderAsync` (the mid-effect probe) is a single-key read served from a 250ms-TTL cache that `SetAsync(LightsProviderKey, …)` invalidates immediately — repeated polls inside the TTL cost one SQLite read total, a faulting read is never cached (fail-closed, #139/#191)
 - `src/VyralBot.UI/Services/StreamEffectSubscriber.cs` — EventBus subscriber: `StreamEffectEvent` → `ILightsClient` / `IStreamDeckService`; started once at app startup, never throws
 - `src/VyralBot.Core/Services/StreamEffects/` — `StreamEffectEvent`, `StreamEffectPayloads` (verb list, anchored `TryMatchVerb` detection, the pinned Discord-only reply, and the pinned ⛔ blocked reply for gate-refused lights verbs), `StreamEffectCommandRouter` (`!flashlights` requires Mod, `!lightson`/`!lightsoff` require SeniorMod, `!streamdeck` requires Admin — see Discord gating below; audited to ModActions; Discord mod channels only; both entry points expose a `LightsGateCheck` seam the composition root wires to the lights gate). On Twitch/Kick/YouTube the same verbs never fire: the unified chat handler replies once (`'!<verb>' runs only in Discord mod channels.`) and publishes/audits nothing
 - `src/VyralBot.Core/Services/StreamEffects/ILightsService.cs` — Core-side lights seam (`FlashAsync` / `SetPowerAsync` → `LightsResult`) resolved by the workflow lights nodes; mirrors the `ISoundService` pattern so VyralBot.Workflows needs no Integrations reference
@@ -184,8 +184,17 @@ an attempt is admitted). Defaults are the PM-decided #89 values
   fails closed (aborts + restores).
   Since issue #191 the poll itself is a **provider-only probe** (the
   composition root wires `StreamEffectsConfigService.GetProviderAsync`,
-  one KV key): the full snapshot — 12 reads including DPAPI secret
-  unwraps — is read only when an effect starts, never per delay slice.
+  one KV key): the full snapshot is read only when an effect starts,
+  never per delay slice. Since issue #368 the snapshot itself is one
+  category query mapped in memory (the two secret keys still unwrap
+  exactly once each), and the probe is served from a 250ms-TTL
+  single-key cache: repeated ≤50ms polls inside the window cost one
+  store read, the first poll after expiry re-reads, and a provider
+  write through the config service (`SetAsync`/`SaveSnapshotCoreSettingsAsync`
+  — the only production writers of `Lights.Provider`) invalidates the
+  cache immediately so the kill still bites on the next poll. A
+  faulting probe read propagates and is never cached, preserving the
+  fail-closed abort above.
   The same probe gates each SetPower toggle, and a mid-batch kill
   restores the already-switched lights per their pre-batch snapshot
   (see **Error handling**).
@@ -501,3 +510,11 @@ during SetPower are each refused with
 not queued, no bridge PUT from the refused call, the running effect
 completes and restores normally), and `CheckGateAsync` peeks report the
 same refusal for both verbs while an effect is in flight.
+`tests/VyralBot.UI.Tests/StreamEffectsConfigReadPath368Tests.cs` — issue #368:
+the snapshot issues exactly one category query and zero single-key reads
+(with every field mapped identically, secrets unwrapped once, missing
+keys keeping today's defaults); 20 back-to-back provider polls cost one
+store read; the first poll after TTL expiry re-reads (fake clock); a
+`SetAsync` provider change is seen on the next poll; an in-flight probe
+read racing a kill write never caches its pre-write value; and a
+faulting probe read propagates uncached.
