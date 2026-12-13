@@ -24,10 +24,15 @@ info updates, and structured Super Chat / membership events.
   retries exactly once after a refresh on 401/403, then fails cleanly (#95) —
   no unbounded refresh-retry recursion; discovery honours cancellation from
   the poll loop. One discovery round (the `active` query plus the
-  all-broadcasts fallback) shares a single refresh budget (#170): at most one
-  token refresh per round, so a persistently rejected token costs one refresh
-  and three `liveBroadcasts` calls per round instead of two and four; the
-  fallback query still runs with the possibly-refreshed token.
+  all-broadcasts fallback) shares a single refresh budget (#170, #243): the
+  budget is claimed only by a refresh that actually succeeds, so a
+  persistently rejected token costs at most one successful refresh per round
+  (the fallback query still runs with the possibly-refreshed token but does
+  not refresh again after a success). A failed proactive refresh does not
+  claim the budget — the reactive refresh+retry on 401/403 remains available
+  — and a failed reactive refresh does not claim it either, leaving the
+  fallback query its own reactive attempt; calls per round stay bounded (one
+  broadcast attempt per query, plus a retry only after a successful refresh).
 - Chat-message persistence is enqueue-only (#63, mirroring #61 for Twitch/Kick):
   `ProcessChatMessageAsync` `TryWrite`s to a bounded DropOldest channel (capacity
   1024) drained by one consumer task (started only when a store is supplied,
