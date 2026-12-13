@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
-using VyralBot.Core.Services.Security;
 
 namespace VyralBot.Integrations.Lights;
 
@@ -712,37 +711,21 @@ public sealed class HueLightsClient(
             reason = BridgeUnreachableReason;
         }
 
-        foreach (var secret in new[] { appKey, bridgeIp })
-        {
-            if (!string.IsNullOrWhiteSpace(secret))
-                reason = reason.Replace(secret, string.Empty, StringComparison.OrdinalIgnoreCase);
-        }
-
-        return string.Join(" ", reason.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        return LightsFailureSanitizer.StripSecrets(reason, appKey, bridgeIp);
     }
 
     /// <summary>
     /// Scrubs one bridge-supplied error description for display
-    /// (issue #216): <see cref="ReasonPhraseScrubber.Scrub"/> strips
-    /// control chars, URL user-info/query/fragment and credential-shaped
-    /// assignments, but leaves "scheme://host/path" tokens (whose path
-    /// may carry the app key) and local filesystem paths intact — those
-    /// tokens are dropped whole. Benign descriptions ("unauthorized
-    /// user", "invalid value, 255, for parameter, xy") pass through.
+    /// (issue #216): delegates to the shared
+    /// <see cref="LightsFailureSanitizer.ScrubDescription"/> (also used by
+    /// the webhook client and the service adapter, issue #249) — control
+    /// chars, URL user-info/query/fragment and credential-shaped
+    /// assignments are stripped, remaining URL/path-shaped tokens are
+    /// dropped whole, and benign descriptions ("unauthorized user",
+    /// "invalid value, 255, for parameter, xy") pass through.
     /// </summary>
-    private static string SanitizeBridgeDescription(string? description)
-    {
-        if (string.IsNullOrWhiteSpace(description))
-            return string.Empty;
-
-        var scrubbed = ReasonPhraseScrubber.Scrub(description);
-        var tokens = scrubbed
-            .Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Where(token => !token.Contains("://", StringComparison.Ordinal)
-                && !token.Contains('/', StringComparison.Ordinal)
-                && !token.Contains('\\', StringComparison.Ordinal));
-        return string.Join(" ", tokens);
-    }
+    private static string SanitizeBridgeDescription(string? description) =>
+        LightsFailureSanitizer.ScrubDescription(description);
 
     private static string FlashBody(double[]? xy) =>
         xy is null

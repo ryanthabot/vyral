@@ -89,7 +89,8 @@ keeps its Core+Data-only references and never references Integrations. The
 over the existing `ILightsClient` singleton (same `LightsManager` instance
 as the VyralDeck/chat triggers — shared provider config re-read per call and
 shared flash debounce; no new config keys or safety settings). The adapter
-maps the client's ❌/⚠️-prefixed messages (and any throw) to a failed
+maps the client's ❌/⚠️-prefixed messages (and any throw, with the caught
+text scrubbed through the shared lights sanitizer — issue #249) to a failed
 `LightsResult`; the nodes map that onto `NodeResult.Fail(message)` so
 unconfigured lights, an offline bridge or an already-running effect route
 to the error branch. Run-level cancellation is rethrown (WaitNode pattern).

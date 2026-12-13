@@ -18,7 +18,12 @@ namespace VyralBot.Integrations.Lights;
 /// the webhook client's plain "Webhook light flash triggered." are
 /// successes. Defensive catches turn any unexpected throw into a failed
 /// result so workflow nodes can route their error branch; run-level
-/// cancellation (the caller's token) still propagates.
+/// cancellation (the caller's token) still propagates. The caught text is
+/// scrubbed through the shared <see cref="LightsFailureSanitizer"/> before
+/// it reaches the workflow error branch, logs or chat (issue #249, the
+/// same sanitization Hue received in #216): credentials, URLs, paths and
+/// control chars are stripped, a numeric HTTP status is kept, and benign
+/// text passes through unchanged.
 /// </summary>
 public sealed class LightsServiceAdapter(ILightsClient lights) : ILightsService
 {
@@ -37,7 +42,7 @@ public sealed class LightsServiceAdapter(ILightsClient lights) : ILightsService
         }
         catch (Exception ex)
         {
-            return new LightsResult(false, $"Lights flash failed: {ex.Message}");
+            return new LightsResult(false, $"Lights flash failed: {SafeFailureReason(ex)}");
         }
     }
 
@@ -54,8 +59,32 @@ public sealed class LightsServiceAdapter(ILightsClient lights) : ILightsService
         }
         catch (Exception ex)
         {
-            return new LightsResult(false, $"Lights power switch failed: {ex.Message}");
+            return new LightsResult(false, $"Lights power switch failed: {SafeFailureReason(ex)}");
         }
+    }
+
+    /// <summary>
+    /// Chat/log-safe failure reason for an unexpected client throw
+    /// (issue #249): the exception text is scrubbed through the shared
+    /// helper (credentials, URL/path tokens and control chars stripped;
+    /// benign words preserved), a numeric HTTP status is kept when the
+    /// throw carries one, and text that scrubs to nothing falls back to
+    /// a generic reason. Only the top-level exception text is considered
+    /// — inner exceptions are never echoed.
+    /// </summary>
+    private static string SafeFailureReason(Exception ex)
+    {
+        var scrubbed = LightsFailureSanitizer.ScrubDescription(ex.Message);
+        if (ex is HttpRequestException { StatusCode: { } statusCode })
+        {
+            return scrubbed.Length > 0
+                ? $"{scrubbed} (HTTP {(int)statusCode})"
+                : $"the lights service responded {(int)statusCode}";
+        }
+
+        return scrubbed.Length > 0
+            ? scrubbed
+            : "the lights service could not complete the request";
     }
 
     private static bool IsFailure(string? message) =>

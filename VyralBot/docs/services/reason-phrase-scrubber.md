@@ -4,7 +4,8 @@ File: `VyralBot/src/VyralBot.Core/Services/Security/ReasonPhraseScrubber.cs`
 (issue #189, follow-up to #178/#161; percent-encoded-space separators
 added by issue #204; `%0B`/`%0C` and double-encoded separators added by
 issue #234; repeated separator runs and triple-encoded separators added
-by issue #250).
+by issue #250; shared lights failure-text scrubbing built on it by issues
+#216/#249).
 
 ## Overview
 
@@ -94,7 +95,8 @@ forms stay untouched, and encoded separators between non-sensitive words
 |---|---|
 | `HttpRequestNode` (`VyralBot.Workflows/Nodes/HttpNode.cs`, `ScrubReasonPhrase` delegate with `MaxReasonPhraseLength`) | non-2xx node error alongside the numeric status |
 | `DiscordService.ValidateTokenAsync` (`VyralBot.Integrations/Discord/DiscordService.cs`) | `HTTP {Status} {Reason}` rejection log warning |
-| `HueLightsClient.SanitizeBridgeDescription` (`VyralBot.Integrations/Lights/HueLightsClient.cs`, issue #216) | Hue error-in-200 bridge description surfaced in flash/power failure strings (transport failures there use a generic reason instead — see `stream-effects-lights.md`) |
+| `HueLightsClient.SanitizeBridgeDescription` (`VyralBot.Integrations/Lights/HueLightsClient.cs`, issue #216) | Hue error-in-200 bridge description surfaced in flash/power failure strings (transport failures there use a generic reason instead — see `stream-effects-lights.md`); delegates to the shared `LightsFailureSanitizer.ScrubDescription` (#249) |
+| `LightsFailureSanitizer.ScrubDescription` (`VyralBot.Integrations/Lights/LightsFailureSanitizer.cs`, issues #216/#249) | Shared lights failure-text scrubber: `Scrub` plus dropping any remaining URL/path-shaped token. Used by the Hue bridge description above, `WebhookLightsClient` non-2xx body descriptions (transport failures there use a generic reason + numeric status, mirroring Hue), and `LightsServiceAdapter` unexpected-throw text (scrub-preserved, benign text unchanged) — see `stream-effects-lights.md` |
 
 A grep-audit regression test (`ReasonPhraseScrubbing189Tests`) pins every
 `.ReasonPhrase` echo in `src/` to a `Scrub…` call on the same line, so a new
@@ -130,6 +132,12 @@ raw echo cannot creep in.
   standalone, leading, #205 continuation) redacted with trailing-word
   preservation; benign repeated/triple-encoded and quadruple-encoded
   (beyond the bound) phrases between non-sensitive words unchanged.
+- `tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — #249 lights
+  tests driven through the webhook handler seam and the adapter's throwing
+  client fake (credential-bearing transport/status/body/reason-phrase
+  material scrubbed, benign descriptions and adapter throws unchanged),
+  plus a statement-level audit that every exception-message echo under
+  `Integrations/Lights/` sits in a scrubbed statement.
 
 Note: this is deliberately distinct from `CrashReport.Scrub`
 (`VyralBot.UI/Services/CrashReport.cs`), which redacts secrets from exception
