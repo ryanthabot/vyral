@@ -20,7 +20,11 @@ namespace VyralBot.UI.Tests;
 ///      batch, lights already toggled are restored to their pre-batch
 ///      power state, untouched lights are never attempted, and the result
 ///      text counts switched/restored/not-attempted honestly (never a
-///      false "Lights on.").
+///      false "Lights on."). Since issue #403 the batch PUTs run
+///      bounded-parallel (4): the in-flight wave completes and is
+///      restored, lights still queued behind the semaphore re-probe the
+///      abort check and are never attempted, and the counts reflect the
+///      lights actually switched.
 ///   3. GATE EXCEPTION SANITIZATION: a throwing lights gate must not echo
 ///      the raw exception message into the Discord blocked reply — it may
 ///      embed credential/path/URL material. Only the generic reason goes
@@ -96,15 +100,19 @@ public class StreamEffectFollowUp191Tests
     // ── 2. mid-SetPower abort: restore toggled, skip the rest, count honestly ──
 
     [Fact]
-    public async Task LightsManager_SetPower_ProviderFlippedMidBatch_RestoresToggledLight_SkipsRest_CountsHonestly()
+    public async Task LightsManager_SetPower_ProviderFlippedMidBatch_RestoresSwitchedLights_SkipsRest_CountsHonestly()
     {
-        // Light 1 starts OFF (prior state served by the fake's GETs);
-        // the batch asks for ON. The first power PUT is gated in flight
-        // while the provider flips to None.
-        var handler = new GatedHueHandler(gateFirstPut: true, priorOn: false);
+        // Six lights start OFF (priors served by the fake's GETs); the
+        // batch asks for ON. Since issue #403 the batch PUTs run
+        // bounded-parallel (4), so the first wave of 4 switch PUTs is
+        // held genuinely in flight while the provider flips to None. The
+        // in-flight wave completes and is restored to OFF; the two queued
+        // lights re-probe the abort check after acquiring their slots and
+        // are never attempted.
+        var handler = new GatedHueHandler(gateFirstPut: false, priorOn: false, gateAllSwitchPuts: true);
         var config = new LightsConfig(
             "Hue", HueBridgeIp: "192.168.1.2", HueAppKey: "appkey",
-            HueLightIds: ["1", "2", "3"], PowerDebounceMs: 0);
+            HueLightIds: ["1", "2", "3", "4", "5", "6"], PowerDebounceMs: 0);
         var manager = new LightsManager(
             () => Task.FromResult(config),
             handler,
@@ -112,29 +120,33 @@ public class StreamEffectFollowUp191Tests
 
         var powerTask = manager.SetPowerAsync(true);
 
-        await handler.FirstPutStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await handler.FourthPutStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         config = new LightsConfig("None"); // the kill switch, mid-batch
         handler.ReleaseFirstPut.TrySetResult();
 
         var result = await powerTask.WaitAsync(TimeSpan.FromSeconds(10));
 
-        // Exactly two PUTs, both to light 1: the in-flight switch-on,
-        // then the restore back to its pre-batch OFF state. Lights 2
-        // and 3 are never attempted.
+        // Exactly eight PUTs: the in-flight wave of 4 switch-ons, then the
+        // 4 restores back to OFF. Lights 5 and 6 are never attempted.
         var puts = handler.Requests.Where(r => r.Method == "PUT").ToList();
-        Assert.Equal(2, puts.Count);
-        Assert.EndsWith("/lights/1/state", puts[0].Url);
-        Assert.Contains("\"on\":true", puts[0].Body);
-        Assert.EndsWith("/lights/1/state", puts[1].Url);
-        Assert.Contains("\"on\":false", puts[1].Body);
-        Assert.DoesNotContain(handler.Requests, r => r.Url.Contains("/lights/2/", StringComparison.Ordinal)
-            || r.Url.Contains("/lights/3/", StringComparison.Ordinal));
+        var switchPuts = puts.Where(r => r.Body != null && r.Body.Contains("\"on\":true", StringComparison.Ordinal)).ToList();
+        var restorePuts = puts.Where(r => r.Body != null && r.Body.Contains("\"on\":false", StringComparison.Ordinal)).ToList();
+        Assert.Equal(8, puts.Count);
+        Assert.Equal(4, switchPuts.Count);
+        Assert.Equal(4, restorePuts.Count);
+        Assert.All(restorePuts, r => Assert.Equal("{\"on\":false}", r.Body));
+        Assert.DoesNotContain(puts, r => r.Url.Contains("/lights/5/", StringComparison.Ordinal)
+            || r.Url.Contains("/lights/6/", StringComparison.Ordinal));
+        // The restores went to exactly the lights that were switched.
+        Assert.Equal(
+            switchPuts.Select(r => r.Url).OrderBy(u => u, StringComparer.Ordinal).ToArray(),
+            restorePuts.Select(r => r.Url).OrderBy(u => u, StringComparer.Ordinal).ToArray());
 
         // Honest partial-state reporting: stopped, counts, no false success.
         Assert.StartsWith("⚠️", result);
         Assert.Contains("stopped", result, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("1 of 3", result, StringComparison.Ordinal);
-        Assert.Contains("restored", result, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("4 of 6", result, StringComparison.Ordinal);
+        Assert.Contains("4 restored", result, StringComparison.Ordinal);
         Assert.Contains("2 not attempted", result, StringComparison.Ordinal);
         Assert.DoesNotContain("Lights on.", result, StringComparison.Ordinal);
     }
@@ -232,13 +244,17 @@ public class StreamEffectFollowUp191Tests
 
     /// <summary>
     /// Hue bridge fake: serves a fixed per-light prior state on GETs and
-    /// can hold the first PUT open on a gate so a test can flip the
-    /// provider truly mid-effect. Records every request.
+    /// can hold PUTs open on a gate so a test can flip the provider truly
+    /// mid-effect — either just the first PUT (<paramref name="gateFirstPut"/>)
+    /// or every switch-on PUT (<paramref name="gateAllSwitchPuts"/>, which
+    /// stages a whole bounded parallel wave in flight, issue #403).
+    /// Records every request.
     /// </summary>
-    private sealed class GatedHueHandler(bool gateFirstPut, bool priorOn) : HttpMessageHandler
+    private sealed class GatedHueHandler(bool gateFirstPut, bool priorOn, bool gateAllSwitchPuts = false) : HttpMessageHandler
     {
         public List<(string Url, string Method, string? Body)> Requests { get; } = new();
         public TaskCompletionSource FirstPutStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource FourthPutStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource FirstPutCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseFirstPut { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _puts;
@@ -262,13 +278,19 @@ public class StreamEffectFollowUp191Tests
                 };
             }
 
-            if (Interlocked.Increment(ref _puts) == 1)
-            {
+            var putNo = Interlocked.Increment(ref _puts);
+            if (putNo == 1)
                 FirstPutStarted.TrySetResult();
-                if (gateFirstPut)
-                    await ReleaseFirstPut.Task.ConfigureAwait(false);
+            if (putNo == 4)
+                FourthPutStarted.TrySetResult();
+
+            var gated = gateAllSwitchPuts
+                ? body != null && body.Contains("\"on\":true", StringComparison.Ordinal)
+                : gateFirstPut && putNo == 1;
+            if (gated)
+                await ReleaseFirstPut.Task.ConfigureAwait(false);
+            if (putNo == 1)
                 FirstPutCompleted.TrySetResult();
-            }
 
             return new HttpResponseMessage(HttpStatusCode.OK)
             {

@@ -10,7 +10,7 @@ LIFX cloud style).
 
 ## Source Files
 - `src/VyralBot.Integrations/Lights/ILightsClient.cs` — provider contract; `FlashAsync`/`SetPowerAsync` return a user-facing result string and do not throw for transport/bridge failures (failure strings returned) — except caller cancellation, which propagates as `OperationCanceledException` from the caller's token on the webhook path (issue #309; Hue instead polls the token as its abort check and reports a stopped/failure string); `GetLightsAsync` throws a sanitized `InvalidOperationException` when lights cannot be listed (the webhook provider returns an empty list); also carries the default `CheckGateAsync` guardrail preflight (null = no block) that `LightsManager` overrides for the Discord command path
-- `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power); polls an injected live abort check between flash toggles (and in ≤50ms slices of the inter-cycle delay) so a mid-flash provider kill stops the loop and restores; a mid-SetPower abort/failure likewise restores every already-switched light to its pre-batch power and reports switched/restored/not-attempted counts (issue #191); the pre-batch priors snapshot reads with bounded concurrency (4) under a 5s overall deadline, failure strings never echo raw exception text (issue #216), and dot-segment light ids are refused before any request (issue #260). The pre-flash originals snapshot reads with the same bounded concurrency (4) under the same 5s overall deadline (issues #309/#351): a background poll in 50ms slices cancels the linked snapshot token, so a provider flip mid-snapshot stops promptly — even inside one hanging GET — with the in-flight reads cancelled, queued reads never issued, and no toggles; target order is preserved in the snapshot and a deadline expiry (or any non-abort GET failure) fails the flash with the first failure in target order, like a timed-out snapshot GET did before. Every Hue response body (lights list, per-light state, PUT result) is sent `ResponseHeadersRead` and read through a bounded stream copy with a 1 MiB cap and a 5s whole-body deadline (issue #351, mirroring the webhook error-body bound from #270): an oversized bridge body aborts the read and reports the existing sanitized failure instead of being buffered whole. The flash cycle PUTs and the finally-restores run with the same bounded concurrency (4, `MaxConcurrentPriorReads`) since issue #394: per-index result slots preserve the first failure/abort in target order (an abort recorded inside a cycle wins over a same-cycle PUT failure, and a caller-cancellation OCE still re-probes the abort reason exactly like the snapshot), each PUT task re-probes the abort check after acquiring its semaphore slot so PUTs queued behind the bound never issue after a mid-cycle kill while in-flight PUTs complete, the failure stops further cycles, and every restore is attempted on every path with the exact failure count — so an N-light x 20-cycle flash costs ~N/4 rounds of bridge latency per cycle instead of N sequential RTTs per cycle
+- `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power); polls an injected live abort check between flash toggles (and in ≤50ms slices of the inter-cycle delay) so a mid-flash provider kill stops the loop and restores; a mid-SetPower abort/failure likewise restores every already-switched light to its pre-batch power and reports switched/restored/not-attempted counts (issue #191) — and since issue #403 the batch PUTs themselves run with the same bounded concurrency (4) as the flash writes, each task re-probing the abort check after acquiring its semaphore slot so queued PUTs never issue after a mid-batch kill while in-flight PUTs complete and are then restored/counted, with the reported failure the first in target order (sanitized) and a mid-batch abort winning over same-batch PUT failures exactly like the flash cycle; the pre-batch priors snapshot reads with bounded concurrency (4) under a 5s overall deadline, failure strings never echo raw exception text (issue #216), and dot-segment light ids are refused before any request (issue #260). The pre-flash originals snapshot reads with the same bounded concurrency (4) under the same 5s overall deadline (issues #309/#351): a background poll in 50ms slices cancels the linked snapshot token, so a provider flip mid-snapshot stops promptly — even inside one hanging GET — with the in-flight reads cancelled, queued reads never issued, and no toggles; target order is preserved in the snapshot and a deadline expiry (or any non-abort GET failure) fails the flash with the first failure in target order, like a timed-out snapshot GET did before. Every Hue response body (lights list, per-light state, PUT result) is sent `ResponseHeadersRead` and read through a bounded stream copy with a 1 MiB cap and a 5s whole-body deadline (issue #351, mirroring the webhook error-body bound from #270): an oversized bridge body aborts the read and reports the existing sanitized failure instead of being buffered whole. The flash cycle PUTs and the finally-restores run with the same bounded concurrency (4, `MaxConcurrentPriorReads`) since issue #394: per-index result slots preserve the first failure/abort in target order (an abort recorded inside a cycle wins over a same-cycle PUT failure, and a caller-cancellation OCE still re-probes the abort reason exactly like the snapshot), each PUT task re-probes the abort check after acquiring its semaphore slot so PUTs queued behind the bound never issue after a mid-cycle kill while in-flight PUTs complete, the failure stops further cycles, and every restore is attempted on every path with the exact failure count — so an N-light x 20-cycle flash costs ~N/4 rounds of bridge latency per cycle instead of N sequential RTTs per cycle
 - `src/VyralBot.Integrations/Lights/LightsFailureSanitizer.cs` — shared lights failure-text scrubber (issue #249): `ScrubDescription` (`ReasonPhraseScrubber.Scrub` plus dropping any remaining URL/path-shaped token) and `StripSecrets` (verbatim configured-secret stripping), used by Hue bridge descriptions, webhook body descriptions and the service adapter's unexpected-throw text so all three scrub identically
 - `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token; failures never echo raw exception text (issue #249, mirroring Hue #216): transport failures collapse to a generic reason, a numeric HTTP status is kept, the reason phrase is never read, and a non-2xx body description (JSON `error`/`message`/`description`/`detail`, or plain text) is surfaced only scrubbed. The body read itself is bounded (issue #270): the request is sent with `ResponseHeadersRead` (the default `ResponseContentRead` would buffer the whole body inside `SendAsync`) and the error body is then streamed with a 16384-byte cap (4× the 4096-char cap, aborting past it), decoded and sliced to the first 4096 chars — a huge/hostile webhook response can no longer buffer unboundedly before the cap applies. A body that faults mid-read surfaces the numeric status alone, as before. Caller cancellation propagates as `OperationCanceledException` instead of collapsing into a failure string (issue #309 — the Flash/SetPower catch-alls and the error-body read all rethrow when the caller's token is cancelled, so `LightsServiceAdapter`'s run-cancellation contract holds for the webhook provider too); an HttpClient timeout (token not cancelled) still collapses to the generic failure string
 - `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the one-effect lock (one flash **or** power change at a time — concurrent triggers are dropped, not queued, issue #348); **enforces the device guardrails** (Provider=None kill — including aborting a Hue flash already running, via a live provider check handed to the Hue client that probes the provider only (single-key read) on the hot path, never the full snapshot per ≤50ms delay slice (issue #191) — offline gate, per-action flash cooldown, SetPower debounce, Settings-test exemption — see **Device guardrails** below) for every gated entry point, since they all funnel through this singleton; its `CheckGateAsync` peek is the non-consuming preflight the Discord dispatch runs before audit/publish
@@ -111,12 +111,21 @@ LIFX cloud style).
    single 5s overall deadline, so a dead bridge costs one deadline, not
    one HttpClient timeout per light; a read that fails or misses the
    deadline records an unknown prior exactly as a failed sequential read
-   did. If the kill
-   lands mid-batch (or a PUT fails mid-batch), already-switched lights
-   are restored to their pre-batch power, remaining lights are never
-   attempted, and the result counts honestly — e.g. `⚠️ Hue power switch
+   did. Since issue #403 the toggle PUTs themselves run with the same
+   bounded concurrency (4, `MaxConcurrentPriorReads`) under the same
+   abort semantics as the flash cycle PUTs (#394): each PUT task
+   re-probes the abort check after acquiring its semaphore slot, so if
+   the kill lands mid-batch (or a PUT fails mid-batch), lights already
+   switched are restored to their pre-batch power, PUTs still queued
+   behind the bound are never issued, in-flight PUTs complete and are
+   counted, and the result counts honestly — e.g. `⚠️ Hue power switch
    stopped — provider changed mid-effect. 1 of 3 light(s) switched before
-   the stop; 1 restored to their previous state; 2 not attempted.` Restore
+   the stop; 1 restored to their previous state; 2 not attempted.` The
+   reported failure is the first in target order (sanitized, issues
+   #216/#191); a mid-batch abort wins over same-batch PUT failures, and
+   a caller-cancellation OCE re-probes the abort reason exactly like the
+   flash cycle, while a timeout-shaped OCE with no abort reason falls
+   through to that first failure. Restore
    failures and unknown-prior lights (left as switched) are counted in
    the same message; a partial batch never claims "Lights on/off."
    The Hue bridge answers HTTP 200 with an error array
@@ -483,8 +492,10 @@ never gate-blocked; a throwing gate fails closed), and the
 follow-ups from the PR #183 review: the delay hot path polls the
 provider-only probe and performs zero full-snapshot reads while still
 aborting promptly on the kill; a provider flip gated mid-SetPower batch
-restores the toggled light to its pre-batch power, never attempts the
-remaining lights, and reports switched/restored/not-attempted counts;
+(since issue #403: flipped while the first bounded wave of 4 switch PUTs
+is in flight) restores the switched lights to their pre-batch power,
+never attempts the lights still queued, and reports
+switched/restored/not-attempted counts;
 and a gate check throwing an exception laden with credential/path/URL
 material produces only the generic `Lights gate check failed.` blocked
 reason in chat (no secrets, paths or URLs), with nothing published or
@@ -499,7 +510,9 @@ survives; its embedded URL/path/credential fragments do not); and the
 mid-SetPower priors snapshot against a gated slow fake (300ms GETs × 8
 lights) proves parallel-but-bounded reads (max 4 in flight, total well
 under the sequential ≥2.4s), with a mid-batch failure after slow priors
-restoring the correct per-light prior and reporting honest counts.
+restoring the correct per-light prior and reporting honest counts (since
+issue #403 the concurrently issued third light switches too and is
+restored — the counts report the lights actually switched).
 `tests/VyralBot.UI.Tests/LightsLifecycleIssue309Tests.cs` — issue #309:
 a cancelled webhook flash/power (mid-request, mid-error-body-read, and
 through `LightsServiceAdapter`) surfaces `OperationCanceledException`
@@ -520,6 +533,20 @@ with every restore attempted; and a kill flipped while the first
 bounded wave of 8 is gated in flight stops queued PUTs from ever
 issuing (exactly the in-flight wave sent), reports the stop, and still
 restores every target.
+`tests/VyralBot.UI.Tests/HueIssue403ParallelSetPowerTests.cs` — issue
+#403 (follow-up from the PR #400 review): SetPower batch PUTs against a
+fake delaying each PUT 300ms (8 lights) prove parallel-but-bounded
+writes (max >1 and <=4 in flight, well under the sequential 2.4s) with a
+plain `Lights on.`; mixed success/failure (lights 2 and 4 rejected,
+inverted completion order) reports the first failure in target order
+sanitized with the exact #191 counts (3 switched / 3 restored /
+2 not attempted) and restores exactly the switched lights; a kill
+flipped while the first bounded wave of 8 is gated in flight stops
+queued PUTs from ever issuing (exactly the in-flight wave sent, then
+restored, 4 of 8 / 4 restored / 4 not attempted); caller cancellation
+mid-batch reports the stopped string with 0 switched / 8 not attempted
+and no restores; and an all-fail batch reports the first failure in
+target order with no partial suffix and no restores.
 `tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — the issue
 #249 follow-up from the PR #245 review: webhook flash/power failures from
 a fake throwing a credential-bearing transport exception (and from a
