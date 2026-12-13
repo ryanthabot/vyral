@@ -21,9 +21,6 @@ Complete listing of all service interfaces in the application.
 |---|---|---|
 | `IProfileService` | `src/VyralBot.Core/Services/Profiles/IProfileService.cs` | `GetCurrentProfileName`, `GetCurrentProfileAsync`, `GetProfilesAsync`, `CreateProfileAsync`, `SwitchProfileAsync`, `DeleteProfileAsync`, `ValidatePinAsync`, `UpdateProfilePinAsync`, `ExportProfileAsync`, `ImportProfileAsync` |
 
-| Interface | File | Key Methods |
-|---|---|---|
-
 ### Chat
 | Interface | File | Key Methods |
 |---|---|---|

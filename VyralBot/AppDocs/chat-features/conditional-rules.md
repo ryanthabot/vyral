@@ -74,7 +74,7 @@ Two behaviors to know:
 
 ### TriggerEngine & ActionDispatcher (removed — #255)
 
-The former `TriggerEngine`/`ActionDispatcher`/`ActionContext` stub services were removed (KI-18): their event handler matched nothing, `ActiveTriggerCount` was hard-set to 0, and the dispatcher only simulated work with `Task.Delay(100)`. Trigger→action automation now lives in the Workflows engine (`WorkflowRuntime` via `WorkflowTriggerService`); any future trigger layer should build on that, not on the deleted stubs.
+The former `TriggerEngine`/`ActionDispatcher`/`ActionContext` stub services were removed (KI-18): the `TriggerEngine` event handler matched nothing (log-only TODO), `ActiveTriggerCount` was hard-set to 0, and `ActionDispatcher` only simulated work with `Task.Delay(100)`. Trigger→action automation now lives in the Workflows engine (`WorkflowRuntime` via `WorkflowTriggerService`); any future trigger layer should build on that, not on the deleted stubs.
 
 The `Trigger`/`BotAction` entities below remain as schema scaffolding:
 
@@ -136,5 +136,5 @@ if (rootCondition != null)
 - **Discord rules live on join/boost** — member joins evaluate `Follow` rules and server boosts `Subscribe` rules (Platform `Discord` and `All`); the events themselves are intent-gated (KI-52). — [known issues ledger](../reference/known-issues.md)
 - The condition builder can only produce **AND** combinations; OR requires hand-editing the JSON to `"logicalOperator": "Or"`.
 - Time conditions use the **local** machine clock, not the channel's timezone.
-- **TriggerEngine/ActionDispatcher removed (#255, KI-18)** — the inert stubs (TODO-only handler, `ActiveTriggerCount = 0`, `Task.Delay(100)` simulation) were deleted with their DI/boot wiring; trigger→action automation is the Workflows engine. `Trigger`/`BotAction` entities remain schema scaffolding with no UI and no readers. — [known issues ledger](../reference/known-issues.md)
+- **TriggerEngine/ActionDispatcher removed (#255, KI-18)** — the inert stubs (`TriggerEngine` TODO-only handler with `ActiveTriggerCount = 0`; `ActionDispatcher` `Task.Delay(100)` simulation) were deleted with their DI/boot wiring; trigger→action automation is the Workflows engine. `Trigger`/`BotAction` entities remain schema scaffolding with no UI and no readers. — [known issues ledger](../reference/known-issues.md)
 - The rule-less alternative is plain [Auto-Replies](auto-replies.md); for firing test events see [Event Testing](event-testing.md).
