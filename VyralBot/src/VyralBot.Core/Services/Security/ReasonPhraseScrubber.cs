@@ -46,6 +46,13 @@ namespace VyralBot.Core.Services.Security;
 /// ("token %3D%3D …", "token %253D%253D …", mixed single-/double-/triple-
 /// encoded, or literal) is one separator run, so the spaced value after
 /// it is dropped like the value after a single separator.
+/// Issue #328: a separator run glued to the sensitive name itself is one
+/// separator too ("token== …", "token:= …", "token%3D%3D …",
+/// "token;== …"): finding an assignment consumes the whole run, so a
+/// run-only remainder (or a run before a bare auth scheme) still arms the
+/// skip of the spaced value ("Authorization: Bearer …" shapes from #205
+/// preserved), while a run before a glued value ("token==SECRET",
+/// "Bearer:SECRET") drops only that token and never the following word.
 ///
 /// Shared by <c>HttpRequestNode</c> (workflow error branch) and
 /// <c>DiscordService.ValidateTokenAsync</c> (rejection log warning) so every
@@ -251,6 +258,33 @@ public static class ReasonPhraseScrubber
                 continue;
             }
 
+            // Separator-run segment after a dropped sensitive segment
+            // ("token;== <value>", "Bearer;== <value>", issue #328): the
+            // run is the assignment separator, so when it is the last
+            // non-empty segment the credential is the following spaced
+            // token. Only arms the skip once the token is already being
+            // dropped, so benign runs ("foo;== bar") stay untouched.
+            if (IsSeparatorRun(core))
+            {
+                if (drop && s == lastNonEmpty)
+                    skipValueToken = true;
+                continue;
+            }
+
+            // Separator-wrapped bare auth scheme segment ("token;==Bearer
+            // <value>", "token;Bearer== <value>", issue #328): same as a
+            // bare scheme segment — it still expects its spaced value. A
+            // scheme with a glued value ("Bearer:SECRET") is not bare and
+            // falls through to the assignment check below, so the token
+            // after it is never over-skipped.
+            if (IsBareAuthSchemeToken(segments[s]))
+            {
+                drop = true;
+                if (s == lastNonEmpty)
+                    skipValueToken = true;
+                continue;
+            }
+
             if (TryFindAssignment(segments[s], out var key, out var value))
             {
                 if (IsSensitiveKey(key))
@@ -436,7 +470,12 @@ public static class ReasonPhraseScrubber
     /// literally, or "%3D"/"%3A" percent-encoded (either hex case, the
     /// double-encoded "%253D"/"%253A" forms, issue #234, or the
     /// triple-encoded "%25253D"/"%25253A" forms, issue #250) — and returns
-    /// the normalised key before it and the raw value after it.
+    /// the normalised key before it and the raw value after it. A repeated
+    /// separator run after the earliest separator is consumed whole
+    /// ("token==…", "token:=…", "token%3D%3D…": issue #328), so a run-only
+    /// remainder reports an empty value (the credential is the following
+    /// spaced token) and a run before a bare auth scheme reports the
+    /// scheme itself, while a run before a glued value reports that value.
     /// </summary>
     private static bool TryFindAssignment(string segment, out string normalizedKey, out string value)
     {
@@ -469,8 +508,38 @@ public static class ReasonPhraseScrubber
         }
 
         normalizedKey = ExtractKey(segment[..best]);
-        value = segment[(best + bestLength)..];
+        value = segment[ConsumeSeparatorRun(segment, best + bestLength)..];
         return true;
+    }
+
+    /// <summary>
+    /// End index of the separator run starting at <paramref name="index"/>
+    /// (issue #328): literal "=", ":", ";" or "," units plus their
+    /// single-/double-/triple-encoded punctuation and encoded-whitespace
+    /// forms, mixed freely — the same units <see cref="IsSeparatorRun"/>
+    /// recognises. Returns <paramref name="index"/> unchanged when no
+    /// separator starts there.
+    /// </summary>
+    private static int ConsumeSeparatorRun(string text, int index)
+    {
+        int end = index;
+        while (end < text.Length)
+        {
+            if (text[end] is '=' or ':' or ';' or ',')
+            {
+                end++;
+                continue;
+            }
+
+            int length = EncodedPunctuationSeparatorLengthAt(text, end);
+            if (length == 0)
+                length = EncodedWhitespaceLengthAt(text, end);
+            if (length == 0)
+                break;
+            end += length;
+        }
+
+        return end;
     }
 
     /// <summary>
