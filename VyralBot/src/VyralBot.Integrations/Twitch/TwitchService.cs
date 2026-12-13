@@ -1501,7 +1501,8 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     /// <see cref="CancellationToken"/> — the source is installed as
     /// <see cref="_reconnectCts"/>, cancelling AND disposing any previous
     /// source so disconnects cannot leak undisposed sources — or <c>null</c>
-    /// when a loop is already running (or the service is disposed), in which
+    /// when a loop is already running (or the service is disposed, or an
+    /// intentional disconnect landed after the claim — #235), in which
     /// case the caller must not spawn another loop. The slot is held for the
     /// loop's whole life and released by <see cref="EndReconnectLoop"/> from
     /// the loop wrapper's <c>finally</c>.
@@ -1534,13 +1535,23 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
             previous.Dispose();
         }
 
-        // Dispose may have raced the claim above (it flips _disposed first,
-        // then takes _reconnectCts): if the service is now disposed, hand the
-        // slot straight back instead of running a loop on a dead service.
-        // Either Dispose already cancelled this source via its exchange, or
-        // this check observes _disposed and ends the loop without starting it.
-        if (_disposed)
+        // Dispose or an intentional disconnect may have raced the claim
+        // above (Dispose flips _disposed first, then takes _reconnectCts;
+        // DisconnectAsync sets _intentionalDisconnect, then cancels
+        // whatever _reconnectCts currently holds — which, before the
+        // publish above, was not this fresh source): if either landed,
+        // hand the slot straight back instead of running a loop on a dead
+        // or deliberately disconnected service. The fresh source is
+        // cancelled first (a racing Dispose may already have cancelled
+        // AND disposed it, hence the ObjectDisposedException guard), then
+        // EndReconnectLoop detaches/disposes it and releases the slot.
+        // An intentional disconnect landing AFTER this recheck still
+        // finds the fresh source published in _reconnectCts and cancels
+        // its token via CancelReconnectLoop, so the dispatched loop
+        // observes cancellation at its first token check (#235).
+        if (_disposed || _intentionalDisconnect)
         {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
             EndReconnectLoop(cts);
             return null;
         }
