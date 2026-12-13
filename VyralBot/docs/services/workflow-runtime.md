@@ -186,6 +186,8 @@ the public internet:
   separator — `token=…`, `token:…`, `token;…`, spaced forms (`token = …`),
   quoted values, percent-encoded separators (`token%3A…`, `token%3D…`), or
   an auth-scheme prefix (`Bearer …`, `Basic:…`, `Authorization:Bearer …`) —
+  including the encoded-whitespace (`%20`/`%09`/`%0B`/`%0C`) and
+  double-encoded (`%2520`-style, #204/#234) separator forms —
   whitespace collapsed, and the phrase capped at
   `MaxReasonPhraseLength` = 128 chars. The scrubbing lives in the shared
   `VyralBot.Core/Services/Security/ReasonPhraseScrubber.cs` (also used by
