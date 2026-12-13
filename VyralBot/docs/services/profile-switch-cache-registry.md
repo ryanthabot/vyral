@@ -1,0 +1,48 @@
+# Profile-Switch Cache Registry
+
+## Overview
+Synchronous profile-switch cache invalidation seam (issue #389). Several
+services cache values keyed to the active profile's database (provider
+probe, currency settings, watchtime stamps, chat-event settings).
+`ProfileAwareDataService` re-points every data read at the new profile
+the instant `current_profile.txt` is rewritten, so any such cache still
+holding the previous profile's values is stale on its face. Dropping
+them from a `ProfileSwitchedEvent` bus handler is not prompt enough:
+`EventBus.PublishAsync` only enqueues onto the bounded channel (500 cap,
+DropOldest, single reader capped at 16 in-flight dispatches behind a
+global 4-handler semaphore), so under saturation the handler can lag
+arbitrarily past the switch — and a DropOldest eviction can drop the
+switch event entirely. The registry lets `ProfileService` drop every
+registered cache on the switch thread itself; the bus subscriptions
+remain as belt-and-braces (a second clear is harmless).
+
+## Source Files
+- `src/VyralBot.Core/Services/Profiles/IProfileSwitchCacheRegistry.cs` — the seam and its implementation: `Register(Action)` (duplicate registrations of the same delegate are a no-op) and `InvalidateAll()` (snapshots the callback list under a lock, then invokes each callback on the caller's thread; a throwing callback is logged at Warning and skipped — `InvalidateAll` never throws and never blocks remaining callbacks). No unregister: registration is process-lifetime and every production registrant is a DI singleton (tests construct a fresh registry per test).
+- `src/VyralBot.Core/Services/Profiles/ProfileService.cs` — `SwitchProfileAsync` invokes `InvalidateAll()` after rewriting `current_profile.txt` (and clearing its cached current profile), before publishing `ProfileSwitchedEvent`.
+- `src/VyralBot.UI/App.xaml.cs` — registers the `IProfileSwitchCacheRegistry` singleton next to `IProfileService`; consumers receive it as an optional constructor parameter, so construction without it (tests, tools) keeps the bus-only path.
+
+## Registrants (primary seam + belt-and-braces bus subscription)
+- `StreamEffectsConfigService` (`VyralBot.UI`) — drops the 250ms provider TTL cache via `InvalidateCaches()` (issue #382/#389; pre-fix stale window bounded only by the TTL).
+- `CurrencyService` — settings cache, unified-target/config caches, chat-activity stamps, first-chat-bonus set (pre-fix backstops: 5min / 60s / 30s TTLs).
+- `WatchtimeService` — per-viewer activity stamps (pre-fix: a lagged switch could suppress the new profile's first persist for up to the 1-minute persist interval).
+- `ChatEventSettingsService` — settings dictionary (pre-fix: **no TTL backstop** — a lagged/dropped switch event served previous-profile settings indefinitely; worst case of the pattern).
+
+Deliberately NOT registered: `MainViewModel` (its switch handler is the
+full disconnect/dispose/reload teardown — it must stay on the bus, never
+block the switch thread) and `SoundService` (re-resolves the per-profile
+sounds directory on the event; bus-only).
+
+## Callback contract
+Cheap, synchronous, non-blocking clears only — the switch thread must
+never wait on a handler queue. (ChatEventSettingsService's clear takes
+its cache semaphore briefly, bounded by one in-flight cache load;
+acceptable on the rare user-initiated switch.)
+
+## Tests
+`tests/VyralBot.UI.Tests/StreamEffectsProfileSwitchSaturation389Tests.cs` —
+the saturation reproducer against the production EventBus (deterministic
+semaphore exhaustion, frozen clock, real `ProfileService.SwitchProfileAsync`:
+first post-switch probe already re-reads profile B) plus registry pins
+(throwing-callback isolation, duplicate registration invoked once, null
+guard) and CurrencyService/WatchtimeService synchronous-clear pins. The
+bus-only #382 pins remain in `StreamEffectsProfileSwitch382Tests.cs`.

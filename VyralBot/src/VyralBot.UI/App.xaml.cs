@@ -143,6 +143,13 @@ public partial class App : Application
                 // Profile service - must be registered first
                 services.AddSingleton<IProfileService, ProfileService>();
 
+                // Issue #389: synchronous profile-switch cache invalidation.
+                // ProfileService invokes this on SwitchProfileAsync (after
+                // rewriting current_profile.txt, before publishing
+                // ProfileSwitchedEvent) so profile-scoped TTL caches drop
+                // immediately instead of waiting on the queued EventBus.
+                services.AddSingleton<IProfileSwitchCacheRegistry, ProfileSwitchCacheRegistry>();
+
                 // Database - Profile-aware service that dynamically switches databases
                 services.AddSingleton<IDataService, ProfileAwareDataService>();
 

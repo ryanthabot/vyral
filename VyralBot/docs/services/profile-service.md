@@ -13,7 +13,7 @@ File-based profile management with portable storage at `{projectRoot}/appdata/pr
 - **File:** `src/VyralBot.Core/Services/Profiles/ProfileService.cs` (~688 lines)
 - **Namespace:** `VyralBot.Core.Services.Profiles`
 - **Class:** `ProfileService : IProfileService`
-- **Constructor:** `ILogger<ProfileService>`, `IEventBus?` (optional)
+- **Constructor:** `ILogger<ProfileService>`, `IEventBus?` (optional), `IProfileSwitchCacheRegistry?` (optional, issue #389)
 - **Storage:**
   - `_profilesRootPath` = `{projectRoot}/appdata/profiles/`
   - `_currentProfilePath` = `{projectRoot}/appdata/current_profile.txt`
@@ -23,7 +23,7 @@ File-based profile management with portable storage at `{projectRoot}/appdata/pr
   - `GetCurrentProfileAsync()` — loads profile.json, creates default if missing; a contained `Name` that fails the shared name rule or does not match the current-profile directory name (`current_profile.txt`) is refused (logged) rather than adopted, and a fresh profile named for the directory is regenerated instead (issue #167) — so a planted/mismatched profile.json can never redirect later saves into a sibling profile directory
   - `GetProfilesAsync()` — enumerates profile directories; quarantines (skips + logs) any on-disk profile whose contained `profile.json` name fails the shared `^[a-zA-Z0-9_-]+$` rule or does not match its directory name (issue #125), so a planted traversal name is never handed to switch/delete callers
   - `CreateProfileAsync(string name, string? displayName, string? pinCode)` — validates alphanumeric, creates dir + profile.json, auto-sets as current if first
-  - `SwitchProfileAsync(string name, string? pinCode)` — refuses names failing the shared name rule with `ArgumentException` before any path is built or `current_profile.txt` written (issue #125), validates PIN (PBKDF2 v2, legacy SHA256 auto-migrated), writes current_profile.txt, publishes `ProfileSwitchedEvent`. Live mid-session switch: MainViewModel's event handler stops command timers/workflows/restream, disconnects platforms and reloads.
+  - `SwitchProfileAsync(string name, string? pinCode)` — refuses names failing the shared name rule with `ArgumentException` before any path is built or `current_profile.txt` written (issue #125), validates PIN (PBKDF2 v2, legacy SHA256 auto-migrated), writes current_profile.txt, synchronously drops profile-scoped caches via `IProfileSwitchCacheRegistry.InvalidateAll()` (issue #389 — before the event publish, because the queued bus handler can lag arbitrarily under saturation while `ProfileAwareDataService` already serves the new profile; see `docs/services/profile-switch-cache-registry.md`), publishes `ProfileSwitchedEvent`. Live mid-session switch: MainViewModel's event handler stops command timers/workflows/restream, disconnects platforms and reloads.
   - `DeleteProfileAsync(string name)` — refuses names failing the shared name rule with `ArgumentException` before the recursive delete, so a poisoned name can never delete outside the profiles root (issue #125); otherwise recursive delete (confirm dialog first; the profile-selector delete path prompts for the profile's PIN when one is set — see `docs/ui/profile-selector.md`. The separate Settings → Profiles delete flow in `SettingsViewModel` does not ask for the PIN)
   - `GetProfileDataPath(string)` → `profiles/{name}/data/`
   - `GetProfileCredentialsPath(string)` → `profiles/{name}/`
@@ -53,4 +53,5 @@ File-based profile management with portable storage at `{projectRoot}/appdata/pr
 |------|-------------|
 | `src/VyralBot.Core/Services/Profiles/IProfileService.cs` | Interface |
 | `src/VyralBot.Core/Services/Profiles/ProfileService.cs` | Implementation (688 lines) |
+| `src/VyralBot.Core/Services/Profiles/IProfileSwitchCacheRegistry.cs` | Synchronous profile-switch cache invalidation seam (issue #389) |
 | `src/VyralBot.Core/Models/Profile.cs` | Profile model |

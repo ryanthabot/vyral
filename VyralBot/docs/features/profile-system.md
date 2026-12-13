@@ -23,7 +23,7 @@ File-based profile management with portable storage. Each profile has its own SQ
   - `GetCurrentProfileAsync()` — loads `profile.json`, creates default if missing; a contained name that is invalid or differs from the current-profile directory is refused and regenerated from the directory name (issue #167)
   - `GetProfilesAsync()` — enumerates profile directories
   - `CreateProfileAsync(string name, string? displayName, string? pinCode)` — validates alphanumeric name, creates directory + profile.json, auto-sets as current if first profile
-  - `SwitchProfileAsync(string name, string? pinCode)` — validates PIN (SHA256 hash), writes to `current_profile.txt`, publishes `ProfileSwitchedEvent` via EventBus
+  - `SwitchProfileAsync(string name, string? pinCode)` — validates PIN (SHA256 hash), writes to `current_profile.txt`, synchronously drops profile-scoped caches (`IProfileSwitchCacheRegistry`, issue #389), publishes `ProfileSwitchedEvent` via EventBus
   - `DeleteProfileAsync(string name)` — recursive directory delete, clears current if deleted profile was active
   - `GetProfileDataPath(string name)` → `profiles/{name}/data/`
   - `GetProfileCredentialsPath(string name)` → `profiles/{name}/`
@@ -87,6 +87,7 @@ User selects profile → SettingsViewModel.SwitchProfileCommand
   → ProfileService.SwitchProfileAsync(name, pin)
     → ValidatePinAsync (PBKDF2 v2; legacy SHA256 auto-migrates)
     → Write name to current_profile.txt
+    → IProfileSwitchCacheRegistry.InvalidateAll() (synchronous cache drops, issue #389)
     → EventBus.PublishAsync(ProfileSwitchedEvent)
       ↓
 MainViewModel (subscribed) — DisconnectAllPlatformsAsync:
@@ -95,9 +96,12 @@ MainViewModel (subscribed) — DisconnectAllPlatformsAsync:
   Twitch/Kick/YouTube/Discord + all Discord bots
   → disposes Platforms/Chat/Settings VMs+scopes → OnProfileLoadedAsync()
     (reloads settings, reconnects the new profile's platforms)
-Other ProfileSwitchedEvent subscribers (cache invalidation):
+Profile-scoped cache invalidation (primarily the synchronous registry
+above; the ProfileSwitchedEvent subscriptions remain belt-and-braces):
   ChatEventSettingsService, CurrencyService (settings + unified-target
-  caches), SoundService (re-resolves per-profile sounds directory)
+  caches), WatchtimeService (activity stamps), StreamEffectsConfigService
+  (provider TTL cache), SoundService (re-resolves per-profile sounds
+  directory; bus-only)
       ↓
 ProfileAwareDataService.GetCurrentService() detects profile change
   → Creates new DapperDataService with new DB path

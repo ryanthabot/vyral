@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using VyralBot.Core.Services.EventBus;
 using VyralBot.Core.Services.Linking;
+using VyralBot.Core.Services.Profiles;
 using VyralBot.Core.Services.StreamStatus;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
@@ -56,7 +57,8 @@ public class CurrencyService : ICurrencyService
         IMultiPlatformBonusService? multiPlatformBonus = null,
         IStreamLiveRegistry? streamLiveRegistry = null,
         IEventBus? eventBus = null,
-        Func<DateTime>? utcNow = null)
+        Func<DateTime>? utcNow = null,
+        IProfileSwitchCacheRegistry? switchCacheRegistry = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _dataService = dataService ?? throw new ArgumentNullException(nameof(dataService));
@@ -70,6 +72,14 @@ public class CurrencyService : ICurrencyService
         // keyed by profile, so they must be dropped whenever the active profile
         // changes — otherwise the new profile is served the previous profile's
         // currency settings / link resolutions until the TTLs expire.
+        //
+        // Issue #389 audit: this same bus-only hook lagged under EventBus
+        // saturation exactly like StreamEffectsConfigService's, with looser
+        // backstops (settings 5min / unified-target 60s / unified-config 30s
+        // TTLs). The synchronous registry is now the primary seam; the bus
+        // subscription remains as belt-and-braces (a second clear is a no-op).
+        switchCacheRegistry?.Register(InvalidateProfileScopedCaches);
+
         if (eventBus != null)
         {
             eventBus.SubscribeAsync<ProfileSwitchedEvent>(async e =>
@@ -78,15 +88,25 @@ public class CurrencyService : ICurrencyService
                     "Profile switched ({OldProfile} -> {NewProfile}); invalidating currency caches",
                     e.OldProfileName, e.NewProfileName);
 
-                _cachedSettings = null;
-                _settingsCacheTime = DateTime.MinValue;
-                _unifiedCache.Clear();
-                _unifiedConfigCheckedAtUtc = DateTime.MinValue;
-                _chatActivityStamps.Clear();
-                _firstChatBonusKnown.Clear();
+                InvalidateProfileScopedCaches();
                 await Task.CompletedTask;
             });
         }
+    }
+
+    /// <summary>
+    /// Drops every profile-scoped currency cache (issue #389 seam shared by
+    /// the synchronous profile-switch registry and the belt-and-braces
+    /// ProfileSwitchedEvent handler).
+    /// </summary>
+    private void InvalidateProfileScopedCaches()
+    {
+        _cachedSettings = null;
+        _settingsCacheTime = DateTime.MinValue;
+        _unifiedCache.Clear();
+        _unifiedConfigCheckedAtUtc = DateTime.MinValue;
+        _chatActivityStamps.Clear();
+        _firstChatBonusKnown.Clear();
     }
 
     public async Task<CurrencySetting?> GetSettingsAsync()
