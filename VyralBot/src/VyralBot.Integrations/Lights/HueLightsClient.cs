@@ -21,6 +21,9 @@ public sealed class HueLightsClient(
 {
     public const string UnconfiguredMessage = "⚠️ Hue bridge is not configured (set it in Settings → Stream FX).";
 
+    /// <summary>Fail-fast refusal when the configured bridge address is not a bare host/IP (issue #108).</summary>
+    public const string InvalidBridgeIpMessage = "⚠️ Hue bridge address invalid — set a bare IP or hostname (no http://, path or port) in Settings → Stream FX.";
+
     /// <summary>Allow-list refusal: an empty Hue light selection controls nothing — never every light on the bridge.</summary>
     public const string NoLightsSelectedMessage =
         "⚠️ No lights selected for Stream FX — pick lights in Settings → Stream FX (an empty selection controls nothing).";
@@ -58,7 +61,9 @@ public sealed class HueLightsClient(
     public async Task<string> FlashAsync(string? hexColor, int times, int intervalMs, CancellationToken ct = default, bool settingsManualTest = false)
     {
         var (bridgeIp, appKey, lightIds) = await config().ConfigureAwait(false);
+        bridgeIp = bridgeIp?.Trim();
         if (!IsConfigured(bridgeIp, appKey)) return UnconfiguredMessage;
+        if (!IsValidBridgeIp(bridgeIp)) return InvalidBridgeIpMessage;
         try
         {
             // Validate before touching the network so bad colors never flash halfway.
@@ -163,7 +168,9 @@ public sealed class HueLightsClient(
     public async Task<string> SetPowerAsync(bool on, CancellationToken ct = default, bool settingsManualTest = false)
     {
         var (bridgeIp, appKey, lightIds) = await config().ConfigureAwait(false);
+        bridgeIp = bridgeIp?.Trim();
         if (!IsConfigured(bridgeIp, appKey)) return UnconfiguredMessage;
+        if (!IsValidBridgeIp(bridgeIp)) return InvalidBridgeIpMessage;
 
         // Partial-state tracking (issue #191): every light actually
         // switched is recorded with its pre-batch power so a mid-batch
@@ -356,8 +363,11 @@ public sealed class HueLightsClient(
     public async Task<List<LightInfo>> GetLightsAsync(CancellationToken ct = default)
     {
         var (bridgeIp, appKey, _) = await config().ConfigureAwait(false);
+        bridgeIp = bridgeIp?.Trim();
         if (!IsConfigured(bridgeIp, appKey))
             throw new InvalidOperationException(UnconfiguredMessage);
+        if (!IsValidBridgeIp(bridgeIp))
+            throw new InvalidOperationException(InvalidBridgeIpMessage);
         try
         {
             return await GetLightsCoreAsync(bridgeIp!, appKey!, ct).ConfigureAwait(false);
@@ -375,6 +385,26 @@ public sealed class HueLightsClient(
 
     private static bool IsConfigured(string? bridgeIp, string? appKey) =>
         !string.IsNullOrWhiteSpace(bridgeIp) && !string.IsNullOrWhiteSpace(appKey);
+
+    /// <summary>
+    /// Bare-host/IP validation (issue #108): every Hue URL is built as
+    /// <c>http://{bridgeIp}/api/…</c>, so a scheme, path, query, fragment,
+    /// user-info (<c>@</c>) or port (<c>:</c>) in the configured value would
+    /// steer credentialed requests off the intended bridge. Anything but a
+    /// single host/IP token — one that round-trips as the URI host — is
+    /// rejected before any request is sent. Surrounding whitespace is
+    /// trimmed by callers first.
+    /// </summary>
+    internal static bool IsValidBridgeIp(string? bridgeIp)
+    {
+        var host = bridgeIp?.Trim();
+        if (string.IsNullOrEmpty(host)) return false;
+        if (host.IndexOfAny(['/','?','#','@',':','\\','%','[',']']) >= 0) return false;
+        if (host.Any(char.IsWhiteSpace) || host.Any(char.IsControl)) return false;
+        return Uri.TryCreate($"http://{host}", UriKind.Absolute, out var uri)
+            && uri.Host.Length > 0
+            && string.Equals(uri.Host, host, StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>
     /// Mid-effect abort check (issue #139): null means keep going; otherwise
@@ -449,7 +479,7 @@ public sealed class HueLightsClient(
 
     private async Task<List<LightInfo>> GetLightsCoreAsync(string bridgeIp, string appKey, CancellationToken ct)
     {
-        using var response = await _http.GetAsync($"http://{bridgeIp}/api/{appKey}/lights", ct).ConfigureAwait(false);
+        using var response = await _http.GetAsync($"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights", ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
 
@@ -481,7 +511,7 @@ public sealed class HueLightsClient(
 
     private async Task<JsonElement> GetStateAsync(string bridgeIp, string appKey, string id, CancellationToken ct)
     {
-        using var response = await _http.GetAsync($"http://{bridgeIp}/api/{appKey}/lights/{id}", ct).ConfigureAwait(false);
+        using var response = await _http.GetAsync($"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights/{Uri.EscapeDataString(id)}", ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(json);
@@ -495,7 +525,7 @@ public sealed class HueLightsClient(
     private async Task PutStateAsync(string bridgeIp, string appKey, string id, string body, CancellationToken ct)
     {
         using var content = new StringContent(body, Encoding.UTF8, "application/json");
-        using var response = await _http.PutAsync($"http://{bridgeIp}/api/{appKey}/lights/{id}/state", content, ct)
+        using var response = await _http.PutAsync($"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights/{Uri.EscapeDataString(id)}/state", content, ct)
             .ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         // HTTP 200 is not success on the Hue bridge: a wrong app key or a
