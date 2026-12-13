@@ -34,7 +34,7 @@ Twitch and YouTube do **not** use this stack — Twitch receives events over an 
 
 1. **Port pre-check** (requested ports only) — binds a loopback socket to the port and releases it (`IsPortAvailable`); refuses to start if taken. Port `0` skips the probe: the listener assigns a free ephemeral port atomically at bind time (issue #194 — probe-and-release left a claim race).
 2. `WebApplication.CreateBuilder()` with `ConfigureKestrel(options => options.ListenLocalhost(port, Http1AndHttp2))` — the server is reachable only from localhost (plus whatever ngrok exposes). For port `0`, `ListenLocalhost` is rejected by Kestrel (its v4/v6 pair could get two different ephemeral ports), so it binds IPv4 loopback explicitly (`Listen(IPAddress.Loopback, 0, …)`); `Port` then reports the listener-bound port read back from `IServerAddressesFeature`.
-3. **Shared DI pull-through**: the parent WPF container's `IEventBus` and `ILoggerFactory` are registered into the child container (`WebServerService.cs:62-63`). This is the one line that makes webhook events and WebSocket chat events converge on the same handlers.
+3. **Shared DI pull-through**: the parent WPF container's `IEventBus` and `ILoggerFactory` are registered into the child container (`WebServerService.cs:90-91`). This is the one line that makes webhook events and WebSocket chat events converge on the same handlers.
 4. **Middleware order** (order matters):
 
 ```csharp
