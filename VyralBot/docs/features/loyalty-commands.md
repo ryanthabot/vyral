@@ -57,7 +57,10 @@ path with no cooldown.
 publishes onto the event bus:
 
 - **Charge only on the gates.** Insufficient balance, cooldown, per-user
-  limit, disabled or missing reward: no charge, no redemption row, no event.
+  limit, disabled or missing reward, or a negative `Cost` (corrupt
+  legacy/imported row — `CanRedeemAsync` rejects it explicitly with a
+  "negative cost" reason, issue #312, so chat shows that reason instead of
+  only the generic redeem failure): no charge, no redemption row, no event.
 - **Refund on save failure.** The cost is deducted first; if saving the
   redemption row or the reward counter then throws, the cost is refunded
   exactly once (`Refund` transaction) and any partially-saved row is deleted
@@ -72,7 +75,9 @@ publishes onto the event bus:
   callers — and the redeem proceeds to its saves and publish normally; a
   *negative* `Cost` is rejected explicitly (warning logged) before any
   charge or save instead of relying on that guard incidentally blocking
-  it. Both refund paths likewise short-circuit for `Cost <= 0` as a no-op
+  it — and `CanRedeemAsync` applies the same rejection up front (#312),
+  with the charge-step guard kept as defence-in-depth. Both refund paths
+  likewise short-circuit for `Cost <= 0` as a no-op
   success before calling `AddCurrencyAsync`, and a failed zero-cost redeem
   cleans up its partial row silently.
 - **`rewardredeemed` fan-out.** Only after the charge and both saves are

@@ -27,6 +27,14 @@ namespace VyralBot.UI.Tests;
 /// the fake below mirror the production guards exactly, and the charge
 /// must short-circuit the same way (Cost == 0 proceeds as a no-op charge;
 /// Cost &lt; 0 is rejected explicitly) instead of calling Remove at all.
+///
+/// Issue #312 is the CanRedeem-side twin of the negative-cost half:
+/// <c>CanRedeemAsync</c> had no Cost &lt; 0 guard, so a corrupt negative-cost
+/// row passed the balance check (balance &lt; Cost is always false) and
+/// returned true, while <c>RedeemRewardAsync</c> rejected it — chat only
+/// ever showed the generic redeem failure. CanRedeemAsync now returns
+/// false with an explicit negative-cost reason; Cost == 0 still returns
+/// true (#253 production behaviour).
 /// </summary>
 public class CurrencyZeroCostRedemptionTests
 {
@@ -318,6 +326,64 @@ public class CurrencyZeroCostRedemptionTests
         Assert.Contains(logger.Entries,
             e => e.Level == LogLevel.Warning && e.Message.Contains("negative cost"));
         AssertNoCritical(logger);
+    }
+
+    // ===== issue #312: CanRedeemAsync must agree with RedeemRewardAsync =====
+    // RedeemRewardAsync rejects Cost < 0 explicitly (#253, lines 274-280),
+    // but CanRedeemAsync had no such guard: balance (500) < Cost (-5) is
+    // false, so it returned true and chat (!redeem via
+    // CurrencyCommandService) only ever surfaced the generic
+    // "Failed to redeem reward." after Redeem rejected it. Zero cost must
+    // stay redeemable (#253 production behaviour).
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(-5)]
+    [InlineData(-100)]
+    public async Task CanRedeem_NegativeCost_ReturnsFalseWithExplicitReason(int cost)
+    {
+        var eventBus = new CapturingEventBus();
+        var (service, data, currency, reward, _) = CreateFixture(cost, eventBus);
+
+        var (canRedeem, reason) = await service.CanRedeemAsync(reward.Id, "alice", "Twitch");
+
+        Assert.False(canRedeem,
+            $"negative-cost reward (Cost={cost}) must not be redeemable — RedeemRewardAsync rejects it explicitly");
+        Assert.False(string.IsNullOrWhiteSpace(reason), "rejection must carry an explicit reason");
+        Assert.Contains("negative", reason!, StringComparison.OrdinalIgnoreCase);
+        // CanRedeem is read-only: no charge/save/publish side effects.
+        Assert.Empty(currency.RemoveAttempts);
+        Assert.Empty(currency.AddAttempts);
+        Assert.Empty(data.Stored);
+        Assert.Empty(eventBus.RedeemedEvents);
+    }
+
+    [Fact]
+    public async Task CanRedeem_NegativeCost_ReturnsFalse_EvenWithZeroBalance()
+    {
+        var (service, _, currency, reward, _) = CreateFixture(cost: -5);
+        currency.Balances["alice|Twitch"] = 0;
+
+        var (canRedeem, reason) = await service.CanRedeemAsync(reward.Id, "alice", "Twitch");
+
+        Assert.False(canRedeem);
+        Assert.Contains("negative", reason!, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(500)]
+    [InlineData(0)]
+    public async Task CanRedeem_ZeroCost_ReturnsTrue(int balance)
+    {
+        // #253 production behaviour: Cost == 0 passes CanRedeemAsync (the
+        // charge step is a no-op success) at any balance, including zero.
+        var (service, _, currency, reward, _) = CreateFixture(cost: 0);
+        currency.Balances["alice|Twitch"] = balance;
+
+        var (canRedeem, reason) = await service.CanRedeemAsync(reward.Id, "alice", "Twitch");
+
+        Assert.True(canRedeem, $"zero-cost reward must stay redeemable (reason: {reason})");
+        Assert.Null(reason);
     }
 
     [Fact]

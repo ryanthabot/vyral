@@ -721,6 +721,18 @@ public class CurrencyRewardsService : ICurrencyRewardsService
             return (false, "Reward is currently disabled");
         }
 
+        // A negative cost is corrupt data (legacy/imported row): reject
+        // explicitly here, mirroring RedeemRewardAsync's charge-step guard
+        // (issue #253), instead of letting it pass the balance check below
+        // (balance < negative Cost is always false). Without this,
+        // CanRedeemAsync returned true and chat surfaced only the generic
+        // redeem failure after RedeemRewardAsync rejected it (issue #312).
+        // Zero cost stays redeemable: its charge step is a no-op success.
+        if (reward.Cost < 0)
+        {
+            return (false, $"Reward has a negative cost ({reward.Cost})");
+        }
+
         // Check time-limited availability
         var now = DateTime.UtcNow;
         if (reward.AvailableFrom.HasValue && now < reward.AvailableFrom.Value)
