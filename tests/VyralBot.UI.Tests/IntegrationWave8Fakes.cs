@@ -89,9 +89,47 @@ public class IntegrationWave8DataService : IDataService
                 .Take(limit)
                 .ToList());
 
+    // #317 item 2: execution-count signal for the Wave17 sentinel.
+    // The runtime persists each execution row via SaveWorkflowExecutionAsync
+    // on its Task.Run thread; waiters complete under the same lock that
+    // guards the Add, so waking on the signal happens-after the row is
+    // visible — no timed poll on the reader side.
+    private readonly object _executionGate = new();
+    private readonly List<(int Target, TaskCompletionSource Signal)> _executionWaiters = new();
+
+    /// <summary>
+    /// Completes when at least <paramref name="target"/> execution rows
+    /// have been persisted (immediately if already there). Signal-gated
+    /// on this fake's own Save lock; pair with a WaitAsync backstop.
+    /// </summary>
+    public Task WaitForExecutionCountAsync(int target)
+    {
+        lock (_executionGate)
+        {
+            if (WorkflowExecutions.Count >= target)
+                return Task.CompletedTask;
+
+            var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _executionWaiters.Add((target, signal));
+            return signal.Task;
+        }
+    }
+
     public Task SaveWorkflowExecutionAsync(WorkflowExecution execution)
     {
-        WorkflowExecutions.Add(execution);
+        lock (_executionGate)
+        {
+            WorkflowExecutions.Add(execution);
+            for (var i = _executionWaiters.Count - 1; i >= 0; i--)
+            {
+                if (WorkflowExecutions.Count < _executionWaiters[i].Target)
+                    continue;
+                var waiter = _executionWaiters[i];
+                _executionWaiters.RemoveAt(i);
+                waiter.Signal.TrySetResult();
+            }
+        }
+
         return Task.CompletedTask;
     }
 

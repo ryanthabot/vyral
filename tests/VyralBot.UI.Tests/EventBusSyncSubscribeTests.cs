@@ -332,19 +332,47 @@ public class EventBusSyncSubscribeTests
     /// </summary>
     private sealed class FaultingAfterAwaitFakeBus : IEventBus
     {
-        /// <summary>Completes just before the in-flight SubscribeAsync faults (#228 signal).</summary>
+        /// <summary>
+        /// #317 item 4: recorded in a <c>finally</c> during the fault
+        /// unwind — AFTER the throw, mirroring
+        /// <see cref="SpeculativeFakeBus"/>'s <c>_settled</c> flag
+        /// (CompleteAfterGateAsync). The pre-#317 placement signalled
+        /// BEFORE the throw, so a test waking on this signal could
+        /// observe the fake before its task had faulted and before the
+        /// default Subscribe's ExecuteSynchronously roll-back
+        /// continuation had observed the exception — the opposite of
+        /// the production fault ordering (throw → task faults →
+        /// continuation runs). Tests therefore gate on
+        /// <see cref="SubscribeTask"/> settlement; this signal is the
+        /// finally-recorded marker only.
+        /// </summary>
         public TaskCompletionSource FaultSignal { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>The in-flight SubscribeAsync task, kept so tests can await its deterministic fault settlement (#165/#317 pattern).</summary>
+        public Task<Guid>? SubscribeTask { get; private set; }
 
         public Task PublishAsync<TEvent>(TEvent @event, CancellationToken cancellationToken = default)
             where TEvent : IEvent => Task.CompletedTask;
 
-        public async Task<Guid> SubscribeAsync<TEvent>(Func<TEvent, Task> handler, CancellationToken cancellationToken = default)
+        public Task<Guid> SubscribeAsync<TEvent>(Func<TEvent, Task> handler, CancellationToken cancellationToken = default)
             where TEvent : IEvent
         {
+            SubscribeTask = FaultAfterDelayAsync(cancellationToken);
+            return SubscribeTask;
+        }
+
+        private async Task<Guid> FaultAfterDelayAsync(CancellationToken cancellationToken)
+        {
             await Task.Delay(50, cancellationToken);
-            FaultSignal.TrySetResult();
-            throw new InvalidOperationException("registration blew up after the await");
+            try
+            {
+                throw new InvalidOperationException("registration blew up after the await");
+            }
+            finally
+            {
+                FaultSignal.TrySetResult();
+            }
         }
 
         public void Unsubscribe(Guid subscriptionId) { }
@@ -361,12 +389,52 @@ public class EventBusSyncSubscribeTests
         Assert.Throws<NotSupportedException>(
             () => fake.Subscribe<TestEvent>(_ => Task.CompletedTask));
 
-        // Signal-wait for the in-flight task to reach its fault (#228):
-        // the roll-back continuation is attached ExecuteSynchronously, so
-        // by the time the faulting thread has thrown and unwound, the
-        // exception has been observed; nothing may escape or crash.
-        await fakeImpl.FaultSignal.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        // #317 item 4: gate on the fake's own task settlement, not on
+        // FaultSignal alone. FaultSignal is set in a finally during
+        // unwind (before the async builder faults the task), whereas
+        // the roll-back continuation is attached ExecuteSynchronously
+        // and runs inline as the task transitions to Faulted — so
+        // awaiting SubscribeTask to its fault guarantees the exception
+        // has been observed by the continuation (the #165 speculative-
+        // fake pattern); nothing may escape or crash.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => fakeImpl.SubscribeTask!);
+        Assert.True(fakeImpl.FaultSignal.Task.IsCompleted,
+            "finally-recorded FaultSignal must be complete once the task has faulted");
         Assert.Equal(0, fake.SubscriptionCount);
+    }
+
+    /// <summary>
+    /// #317 item 4 source-order pin: FaultSignal is recorded after the
+    /// throw, in the finally (throw &lt; finally &lt; signal), matching
+    /// the production fault ordering the behavioural test above gates
+    /// on. A regression to the pre-#317 pre-throw signal fails here
+    /// even on a run where the race happens not to bite.
+    /// </summary>
+    [Fact]
+    public void FaultingAfterAwaitFake_SignalsInFinallyAfterThrow()
+    {
+        var root = FindRepoRoot()
+            ?? throw new InvalidOperationException("Could not locate the repo root from " + AppContext.BaseDirectory);
+        var source = File.ReadAllText(Path.Combine(
+            root, "tests", "VyralBot.UI.Tests", "EventBusSyncSubscribeTests.cs"));
+
+        var fakeStart = source.IndexOf("class FaultingAfterAwaitFakeBus", StringComparison.Ordinal);
+        Assert.True(fakeStart >= 0, "FaultingAfterAwaitFakeBus not found");
+        var sectionEnd = source.IndexOf(
+            "LegacyFake_FaultingAfterAwait_SubscribeFailsFastAndFaultIsContained",
+            fakeStart, StringComparison.Ordinal);
+        Assert.True(sectionEnd > fakeStart, "faulting-fake test not found after the fake");
+        var section = source[fakeStart..sectionEnd];
+
+        var throwIdx = section.IndexOf(
+            "throw new InvalidOperationException(\"registration blew up after the await\")",
+            StringComparison.Ordinal);
+        var finallyIdx = section.IndexOf("finally", throwIdx, StringComparison.Ordinal);
+        var signalIdx = section.IndexOf("FaultSignal.TrySetResult()", throwIdx, StringComparison.Ordinal);
+        Assert.True(throwIdx >= 0, "fault throw not found in fake");
+        Assert.True(finallyIdx > throwIdx && signalIdx > finallyIdx,
+            $"FaultSignal must be recorded in a finally after the throw (throw@{throwIdx}, finally@{finallyIdx}, signal@{signalIdx})");
+        Assert.Contains("SubscribeTask = FaultAfterDelayAsync", section);
     }
 
     // ------------------------------------------------------------------
