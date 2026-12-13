@@ -24,10 +24,12 @@ public sealed record StreamEffectsSnapshot(
 
 /// <summary>
 /// Wraps the IDataService config KV for the stream-effect feature (lights
-/// providers, flash defaults, Stream Deck actions). Reads are by key only
-/// (GetConfigValueAsync has no category parameter); the "StreamEffects"
-/// category is stored alongside each write so the Settings page can enumerate
-/// the feature's keys via GetConfigsByCategoryAsync.
+/// providers, flash defaults, Stream Deck actions). The snapshot reads the
+/// whole "StreamEffects" category in ONE GetConfigsByCategoryAsync query
+/// and maps keys in memory (issue #368) — never twelve sequential
+/// single-key reads. The mid-flash provider probe
+/// (<see cref="GetProviderAsync"/>) is a single-key read served from a
+/// short-TTL cache (see its remarks).
 /// </summary>
 /// <remarks>
 /// Secrets at rest: <see cref="HueAppKeyKey"/> and <see cref="WebhookTokenKey"/>
@@ -61,11 +63,38 @@ public sealed class StreamEffectsConfigService
     public const int DefaultFlashCooldownSeconds = 3;
     public const int DefaultPowerDebounceMs = 1000;
 
+    // Issue #368: the provider probe polls every ≤50ms during a flash
+    // (inter-cycle delay slices, per-PUT checks, the 5s snapshot poll).
+    // Serving those polls from a 250ms-TTL single-key cache collapses
+    // hundreds of SQLite connection opens per long flash into a handful,
+    // while SetAsync(LightsProviderKey, ...) invalidates immediately so
+    // the mid-flash kill switch still lands on the next poll. Only this
+    // service writes Lights.Provider (scout-verified: SetAsync /
+    // SaveSnapshotCoreSettingsAsync are the sole writers), so the cache
+    // can never go stale behind a write that bypasses it — the worst
+    // case for any other hypothetical writer is one TTL window.
+    private static readonly TimeSpan ProviderCacheTtl = TimeSpan.FromMilliseconds(250);
+
     private readonly IDataService _data;
+    private readonly Func<DateTimeOffset> _utcNow;
+    private readonly object _providerCacheLock = new();
+    private string? _cachedProvider;
+    private DateTimeOffset _providerCacheExpiresAt;
+    // Bumped on every invalidation; a probe read that started before a
+    // concurrent kill-switch write must not store its (pre-write) value
+    // into the cache after the invalidation has already run.
+    private long _providerCacheGeneration;
 
     public StreamEffectsConfigService(IDataService data)
+        : this(data, () => DateTimeOffset.UtcNow)
+    {
+    }
+
+    /// <summary>Clock-seam ctor for tests (TTL expiry without wall-clock sleeps).</summary>
+    internal StreamEffectsConfigService(IDataService data, Func<DateTimeOffset> utcNow)
     {
         _data = data ?? throw new ArgumentNullException(nameof(data));
+        _utcNow = utcNow ?? throw new ArgumentNullException(nameof(utcNow));
     }
 
     // Secrets at rest: exactly these two config keys round-trip through
@@ -81,6 +110,16 @@ public sealed class StreamEffectsConfigService
     public async Task<string> GetAsync(string key, string fallback = "")
     {
         var value = await _data.GetConfigValueAsync(key).ConfigureAwait(false);
+        return MapRawValue(key, value, fallback);
+    }
+
+    /// <summary>
+    /// The one read-semantics mapper shared by the single-key read and the
+    /// snapshot's in-memory mapping: secret keys unwrap exactly once
+    /// (legacy plaintext passes through), empty/missing falls back.
+    /// </summary>
+    private static string MapRawValue(string key, string? value, string fallback)
+    {
         if (IsSecretKey(key))
         {
             value = SecretProtector.Unprotect(value);
@@ -92,15 +131,26 @@ public sealed class StreamEffectsConfigService
     /// Writes one config value under the StreamEffects category. The Hue app
     /// key and webhook token are DPAPI-wrapped before they hit SQLite;
     /// Protect is idempotent so an already-wrapped value is never double-wrapped.
+    /// A provider write invalidates the probe cache on success (issue
+    /// #368) so the next <see cref="GetProviderAsync"/> poll re-reads.
     /// </summary>
-    public Task SetAsync(string key, string value)
+    public async Task SetAsync(string key, string value)
     {
         if (IsSecretKey(key))
         {
             value = SecretProtector.Protect(value) ?? string.Empty;
         }
 
-        return _data.SetConfigValueAsync(key, value, Category);
+        await _data.SetConfigValueAsync(key, value, Category).ConfigureAwait(false);
+
+        if (key == LightsProviderKey)
+        {
+            lock (_providerCacheLock)
+            {
+                _cachedProvider = null;
+                _providerCacheGeneration++;
+            }
+        }
     }
 
     /// <summary>
@@ -111,26 +161,76 @@ public sealed class StreamEffectsConfigService
     /// long delays; callers needing anything beyond provider==Hue must
     /// use <see cref="GetSnapshotAsync"/> instead.
     /// </summary>
-    public Task<string> GetProviderAsync() => GetAsync(LightsProviderKey, DefaultProvider);
+    /// <remarks>
+    /// Issue #368: repeated polls are served from a short-TTL cache — at
+    /// most one store read per TTL window, and the first call after
+    /// expiry re-reads. <see cref="SetAsync"/> for the provider key
+    /// invalidates immediately (every production provider write funnels
+    /// through it), so the kill switch still bites on the very next poll.
+    /// A faulting read propagates and is never cached: the cache is only
+    /// written after a successful read, preserving the fail-closed
+    /// abort-check semantics of #139/#191.
+    /// </remarks>
+    public async Task<string> GetProviderAsync()
+    {
+        long generation;
+        lock (_providerCacheLock)
+        {
+            if (_cachedProvider is not null && _utcNow() < _providerCacheExpiresAt)
+                return _cachedProvider;
+            generation = _providerCacheGeneration;
+        }
+
+        var value = await GetAsync(LightsProviderKey, DefaultProvider).ConfigureAwait(false);
+
+        lock (_providerCacheLock)
+        {
+            // A kill-switch write landed while the read was in flight:
+            // its value predates the write, so don't cache it past the
+            // invalidation — the next poll re-reads and sees the new
+            // provider. (This poll still returns the raced value once;
+            // that is the read/write overlap itself, not cache staleness.)
+            if (generation == _providerCacheGeneration)
+            {
+                _cachedProvider = value;
+                _providerCacheExpiresAt = _utcNow() + ProviderCacheTtl;
+            }
+        }
+
+        return value;
+    }
 
     /// <summary>
     /// Reads all Stream FX settings with defaults applied (unparseable ints
     /// fall back to their defaults, LightIds are a trimmed CSV).
+    /// Issue #368: ONE category query mapped in memory (secret keys still
+    /// unwrap exactly once each); a key missing from the category result
+    /// keeps today's default.
     /// </summary>
     public async Task<StreamEffectsSnapshot> GetSnapshotAsync()
     {
-        var provider = await GetAsync(LightsProviderKey, DefaultProvider).ConfigureAwait(false);
-        var bridgeIp = NullIfEmpty(await GetAsync(HueBridgeIpKey).ConfigureAwait(false));
-        var appKey = NullIfEmpty(await GetAsync(HueAppKeyKey).ConfigureAwait(false));
-        var lightIds = ParseLightIds(await GetAsync(HueLightIdsKey).ConfigureAwait(false));
-        var webhookUrl = await GetAsync(WebhookUrlKey).ConfigureAwait(false);
-        var webhookToken = NullIfEmpty(await GetAsync(WebhookTokenKey).ConfigureAwait(false));
-        var flashTimes = ParseInt(await GetAsync(FlashTimesKey).ConfigureAwait(false), DefaultFlashTimes);
-        var flashIntervalMs = ParseInt(await GetAsync(FlashIntervalMsKey).ConfigureAwait(false), DefaultFlashIntervalMs);
-        var flashColor = await GetAsync(FlashColorKey, DefaultFlashColor).ConfigureAwait(false);
-        var deckActionsJson = await GetAsync(DeckActionsKey, "[]").ConfigureAwait(false);
-        var flashCooldownSeconds = ParseInt(await GetAsync(FlashCooldownSecondsKey).ConfigureAwait(false), DefaultFlashCooldownSeconds);
-        var powerDebounceMs = ParseInt(await GetAsync(PowerDebounceMsKey).ConfigureAwait(false), DefaultPowerDebounceMs);
+        var rows = await _data.GetConfigsByCategoryAsync(Category).ConfigureAwait(false);
+        var values = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var row in rows)
+        {
+            values[row.Key] = row.Value;
+        }
+
+        string Value(string key, string fallback = "") =>
+            MapRawValue(key, values.TryGetValue(key, out var raw) ? raw : null, fallback);
+
+        var provider = Value(LightsProviderKey, DefaultProvider);
+        var bridgeIp = NullIfEmpty(Value(HueBridgeIpKey));
+        var appKey = NullIfEmpty(Value(HueAppKeyKey));
+        var lightIds = ParseLightIds(Value(HueLightIdsKey));
+        var webhookUrl = Value(WebhookUrlKey);
+        var webhookToken = NullIfEmpty(Value(WebhookTokenKey));
+        var flashTimes = ParseInt(Value(FlashTimesKey), DefaultFlashTimes);
+        var flashIntervalMs = ParseInt(Value(FlashIntervalMsKey), DefaultFlashIntervalMs);
+        var flashColor = Value(FlashColorKey, DefaultFlashColor);
+        var deckActionsJson = Value(DeckActionsKey, "[]");
+        var flashCooldownSeconds = ParseInt(Value(FlashCooldownSecondsKey), DefaultFlashCooldownSeconds);
+        var powerDebounceMs = ParseInt(Value(PowerDebounceMsKey), DefaultPowerDebounceMs);
 
         return new StreamEffectsSnapshot(
             provider, bridgeIp, appKey, lightIds, webhookUrl, webhookToken,

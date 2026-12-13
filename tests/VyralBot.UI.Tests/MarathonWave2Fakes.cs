@@ -41,6 +41,9 @@ public class Wave2TestDataService : IDataService
     /// <summary>(key, value, category) tuples in the order SetConfigValueAsync wrote them.</summary>
     public List<(string Key, string Value, string? Category)> ConfigWrites { get; } = new();
 
+    /// <summary>Last category written per key (issue #368 category-read fake semantics).</summary>
+    public Dictionary<string, string?> ConfigCategories { get; } = new(StringComparer.Ordinal);
+
     public virtual Task<string?> GetConfigValueAsync(string key)
         => Task.FromResult(ConfigValues.TryGetValue(key, out var value) ? value : null);
 
@@ -48,11 +51,36 @@ public class Wave2TestDataService : IDataService
     {
         ConfigValues[key] = value;
         ConfigWrites.Add((key, value, category));
+        ConfigCategories[key] = category;
         return Task.CompletedTask;
     }
 
     public Task<bool> DeleteConfigValueAsync(string key, string? category = null)
-        => Task.FromResult(ConfigValues.Remove(key));
+    {
+        ConfigCategories.Remove(key);
+        return Task.FromResult(ConfigValues.Remove(key));
+    }
+
+    /// <summary>
+    /// Issue #368: real category read (was NotImplemented). Rows seeded
+    /// directly into ConfigValues (the style existing tests use) carry no
+    /// tracked category and are included in any category query; rows
+    /// written via SetConfigValueAsync match only their written category.
+    /// </summary>
+    public virtual Task<IEnumerable<Config>> GetConfigsByCategoryAsync(string category)
+    {
+        var rows = ConfigValues
+            .Where(kv => !ConfigCategories.TryGetValue(kv.Key, out var tracked)
+                || string.Equals(tracked, category, StringComparison.Ordinal))
+            .Select(kv => new Config
+            {
+                Key = kv.Key,
+                Value = kv.Value,
+                Category = ConfigCategories.TryGetValue(kv.Key, out var tracked) ? tracked : category,
+            })
+            .ToList();
+        return Task.FromResult<IEnumerable<Config>>(rows);
+    }
 
     // ----- Mod system (real behavior) -----
 
@@ -146,7 +174,6 @@ public class Wave2TestDataService : IDataService
     public Task DeleteWorkflowAsync(string id) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<WorkflowExecution>> GetWorkflowExecutionsAsync(string? workflowId = null, int limit = 50) => throw new NotImplementedException(NotImplemented);
     public Task SaveWorkflowExecutionAsync(WorkflowExecution execution) => throw new NotImplementedException(NotImplemented);
-    public Task<IEnumerable<Config>> GetConfigsByCategoryAsync(string category) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<Trigger>> GetTriggersAsync(bool? enabledOnly = null) => throw new NotImplementedException(NotImplemented);
     public Task<Trigger?> GetTriggerByIdAsync(Guid id) => throw new NotImplementedException(NotImplemented);
     public Task SaveTriggerAsync(Trigger trigger) => throw new NotImplementedException(NotImplemented);
