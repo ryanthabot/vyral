@@ -79,6 +79,12 @@ namespace VyralBot.Core.Services.Security;
 /// only, so benign encoded text stays untouched and quintuple-encoded
 /// name/scheme letters stay past the accepted-risk bound (pinned in
 /// ReasonPhraseScrubbing350Tests).
+/// Issue #339 pins the probed continuation shapes of that fix: a
+/// multi-segment credential token consumed as an empty assignment's spaced
+/// value ("Authorization: token;== …", "token: token;==Bearer …") or after a
+/// bare sensitive key ("token :token;== …") still expects its own spaced
+/// value when it ends in a separator run or a wrapped bare scheme, so the
+/// skip continues through it exactly as it does through a bare scheme.
 ///
 /// Shared by <c>HttpRequestNode</c> (workflow error branch) and
 /// <c>DiscordService.ValidateTokenAsync</c> (rejection log warning) so every
@@ -201,8 +207,15 @@ public static class ReasonPhraseScrubber
                 // Likewise an auth scheme consumed as an empty assignment's
                 // value ("Authorization: Bearer <value>", "token: Bearer
                 // <value>", issue #205) still expects its own spaced value,
-                // so keep skipping through it to the real credential.
-                if (IsStandaloneSeparator(rawToken) || IsBareAuthSchemeToken(rawToken))
+                // so keep skipping through it to the real credential. A
+                // multi-segment credential token consumed as that value
+                // ("Authorization: token;== <value>", "token: token;==Bearer
+                // <value>", issue #339) does the same when its last segment
+                // still expects a spaced value (separator run or wrapped
+                // scheme at the end); a glued value ("token==SECRET") does
+                // not re-arm, so the following benign word survives.
+                if (IsStandaloneSeparator(rawToken) || IsBareAuthSchemeToken(rawToken) ||
+                    (IsCredentialToken(rawToken, out var continuationSkip) && continuationSkip))
                     skipNext = true;
                 continue;
             }
@@ -224,10 +237,13 @@ public static class ReasonPhraseScrubber
                 if (TryStripLeadingSeparator(next, out var gluedValue))
                 {
                     i++; // consume the separator+value token
-                    // Empty remainder, or a bare auth scheme ("token :Bearer
-                    // <value>"), means the credential is the following token.
+                    // Empty remainder, a bare auth scheme ("token :Bearer
+                    // <value>"), or a multi-segment credential still
+                    // expecting its spaced value ("token :token;== <value>",
+                    // issue #339) means the credential is the following token.
                     skipNext = TrimWrappers(gluedValue).Length == 0 ||
-                               IsBareAuthSchemeToken(gluedValue);
+                               IsBareAuthSchemeToken(gluedValue) ||
+                               (IsCredentialToken(gluedValue, out var gluedSkip) && gluedSkip);
                     continue;
                 }
             }

@@ -6,8 +6,8 @@ added by issue #204; `%0B`/`%0C` and double-encoded separators added by
 issue #234; repeated separator runs and triple-encoded separators added
 by issue #250; quadruple-encoded separators and the pinned
 quintuple-and-beyond accepted-risk bound added by issue #307; glued
-separator runs added by issue #328; shared lights failure-text
-scrubbing built on it by issues
+separator runs added by issue #328, continuation shapes fixed and pinned
+by issue #339; shared lights failure-text scrubbing built on it by issues
 #216/#249; source-audit bypass hardening — raw-string holes and
 whitespace-split member access — by issue #293; all-separators segment
 scan added by issue #308; bounded repeated decoding of encoded
@@ -166,6 +166,17 @@ byte-identical, and quintuple-encoded name/scheme letters stay past
 the bounded quadruple cap (accepted risk, pinned from both sides in
 `ReasonPhraseScrubbing350Tests`).
 
+Issue #339 pins the continuation shapes probed during the #328 review and
+closes the two remaining leak sites of the same family: a multi-segment
+credential token consumed as an empty assignment's spaced value
+(`Authorization: token;== …`, `token: token;==Bearer …`) or glued after a
+bare sensitive key (`token :token;== …`, `token =token;==Bearer …`) still
+expects its own spaced value when it ends in a separator run or a wrapped
+bare scheme, so the skip continues through it exactly as through a bare
+scheme — while a glued value inside that token (`Authorization:
+token==SECRET trailing`) does not re-arm the skip, so the following benign
+word survives.
+
 ## Callers
 
 | Caller | Echo |
@@ -260,7 +271,13 @@ while literal raw text mentioning the property is not.
   segment delimiters (`token;== …`) redacted, trailing benign words
   preserved (including the glued-value counterexample `Bearer:SECRET …`),
   benign phrases unchanged, plus the webhook plain-text body fallback
-  shape driven through `WebhookLightsClient`.
+  shape driven through `WebhookLightsClient`. Issue #339 extends the same
+  file with the probed continuation shapes: multi-segment runs
+  (`token;;== …`, `token;==;== …`, `token&== …`, encoded delimiters/runs),
+  separator-wrapped scheme segments (`token;==Bearer== …`,
+  `token;Bearer== …`, spaced-key `token ==Bearer …`), the empty-assignment
+  and spaced-key continuations that leaked before the #339 fix, and their
+  glued-value counterexamples.
 - `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing308Tests.cs` — #308 direct
   helper tests: a sensitive key behind an earlier non-sensitive separator
   (`foo:token=…`, `a=b&token=…`, encoded and quoted/JSON-ish variants,

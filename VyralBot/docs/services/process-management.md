@@ -24,7 +24,8 @@ and the post-exit drain polls stdout-buffer progress once the process has
 exited — stopping when stable after observed growth (issue #224's short
 grace), but extending while the buffer is still growing or nothing has been
 captured yet up to a 3 s hard cap, so a version line delayed by thread-pool
-starvation is not missed and a silent pipe still terminates at the cap
+starvation is not missed and a silent or continuously growing pipe still
+terminates at the cap (pinned by issue #339)
 (issue #315) — so a pipe held open by a grandchild cannot stretch the probe
 to ~7 s; a hung probe still
 gets the full 5 s exit budget, is killed via the manager, and owes its 2 s
