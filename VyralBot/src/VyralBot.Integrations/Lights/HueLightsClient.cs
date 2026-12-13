@@ -10,7 +10,10 @@ namespace VyralBot.Integrations.Lights;
 /// settings changes apply without a restart. The optional
 /// <c>shouldAbort</c> check is polled between flash toggles (and in ≤50ms
 /// slices of the inter-cycle delay) so a mid-flash provider kill aborts the
-/// loop promptly and restores the pre-flash state (issue #139).
+/// loop promptly and restores the pre-flash state (issue #139); the
+/// pre-flash snapshot GETs are likewise abort-polled (in-flight GETs are
+/// cancelled when the check fires) under the same overall deadline as the
+/// mid-SetPower priors snapshot (issue #309).
 /// </summary>
 public sealed class HueLightsClient(
     Func<Task<(string? BridgeIp, string? AppKey, IReadOnlyList<string> LightIds)>> config,
@@ -54,8 +57,10 @@ public sealed class HueLightsClient(
     internal const int MaxConcurrentPriorReads = 4;
 
     /// <summary>
-    /// Overall deadline for the whole priors snapshot (issue #216): one
-    /// dead-bridge timeout's worth of waiting, never one per light.
+    /// Overall deadline for a whole snapshot (issues #216/#309): one
+    /// dead-bridge timeout's worth of waiting, never one per light. Bounds
+    /// both the mid-SetPower priors snapshot and the pre-flash originals
+    /// snapshot in <see cref="FlashAsync"/>.
     /// </summary>
     internal static readonly TimeSpan PriorSnapshotDeadline = TimeSpan.FromSeconds(5);
 
@@ -89,9 +94,15 @@ public sealed class HueLightsClient(
             intervalMs = Math.Clamp(intervalMs < 50 ? 250 : intervalMs, 50, 5000);
 
             // Snapshot each target's raw state so the original look can be restored.
-            var originals = new List<(string Id, JsonElement State)>();
-            foreach (var id in targets)
-                originals.Add((id, await GetStateAsync(bridgeIp!, appKey!, id, ct).ConfigureAwait(false)));
+            // Abort-polled under an overall deadline (issue #309), like the
+            // mid-SetPower priors snapshot: a provider flip mid-snapshot
+            // cancels the in-flight GET instead of sitting out the rest of
+            // the sequential reads. Nothing has been toggled yet at this
+            // point, so an abort here needs no restore PUTs.
+            var (originals, snapshotAbortReason) =
+                await SnapshotOriginalsForFlashAsync(bridgeIp!, appKey!, targets, ct).ConfigureAwait(false);
+            if (snapshotAbortReason is not null)
+                return $"⚠️ Hue flash stopped — {snapshotAbortReason}; no lights were toggled.";
 
             var restoreFailureCount = 0;
             // Mid-flash kill (issue #139): the abort check is polled between
@@ -242,6 +253,99 @@ public sealed class HueLightsClient(
                 message += PartialCountsSuffix(toggled.Count, total, restored, restoreFailures, unknownPriors);
             }
             return message;
+        }
+    }
+
+    /// <summary>
+    /// Pre-flash originals snapshot (issue #309): sequential per-light GETs
+    /// under one overall deadline (<see cref="PriorSnapshotDeadline"/>), the
+    /// same bound as the mid-SetPower priors snapshot, so a dead/slow bridge
+    /// costs a single deadline instead of one HttpClient timeout per light.
+    /// A background poll of the abort check (50ms slices, the same cadence
+    /// as the inter-cycle delay poll) cancels the linked snapshot token, so
+    /// a provider flip mid-snapshot stops promptly — even inside a single
+    /// hanging GET — instead of after the remaining reads. Target order is
+    /// preserved and a non-abort GET failure (bridge error, deadline)
+    /// throws exactly as the plain sequential snapshot did, keeping the
+    /// flash failure reporting (issues #73/#216) unchanged. An abort is
+    /// returned rather than thrown: nothing has been toggled yet, so the
+    /// caller needs no restore.
+    /// </summary>
+    private async Task<(List<(string Id, JsonElement State)> Originals, string? AbortReason)>
+        SnapshotOriginalsForFlashAsync(
+            string bridgeIp, string appKey, IReadOnlyList<string> targets, CancellationToken ct)
+    {
+        using var snapshotCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        snapshotCts.CancelAfter(PriorSnapshotDeadline);
+        var abortPoll = PollAbortIntoSnapshotAsync(snapshotCts, ct);
+        try
+        {
+            var originals = new List<(string Id, JsonElement State)>();
+            foreach (var id in targets)
+            {
+                if (await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } abortReason)
+                    return (originals, abortReason);
+                originals.Add((id, await GetStateAsync(bridgeIp, appKey, id, snapshotCts.Token)
+                    .ConfigureAwait(false)));
+            }
+
+            return (originals, null);
+        }
+        catch (OperationCanceledException)
+        {
+            // The snapshot token fired: either the abort poll cancelled it
+            // (provider flip / caller cancellation — rechecked here so the
+            // reason is read from the probe, not from poll-shared state) or
+            // the deadline expired, which rethrows to FlashAsync's failure
+            // string exactly like a timed-out GET did before.
+            if (await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } abortReason)
+                return ([], abortReason);
+            throw;
+        }
+        finally
+        {
+            // Stop the poll before the token source is disposed at scope
+            // exit. The poll is fully guarded, so awaiting it cannot mask
+            // the snapshot outcome.
+            snapshotCts.Cancel();
+            try { await abortPoll.ConfigureAwait(false); }
+            catch (Exception) { /* the poll never faults out */ }
+        }
+    }
+
+    /// <summary>
+    /// Snapshot abort poll (issue #309): probes the abort check in 50ms
+    /// slices and cancels the snapshot token when it fires, interrupting
+    /// an in-flight snapshot GET. The probe itself is the same single
+    /// provider-only check the flash loop uses (issue #191) — never the
+    /// full settings snapshot. All token touches stay inside the try so a
+    /// dispose race ends the poll quietly instead of faulting it.
+    /// </summary>
+    private async Task PollAbortIntoSnapshotAsync(CancellationTokenSource snapshotCts, CancellationToken ct)
+    {
+        try
+        {
+            while (!snapshotCts.IsCancellationRequested)
+            {
+                if (await GetAbortReasonAsync(ct).ConfigureAwait(false) is not null)
+                {
+                    snapshotCts.Cancel();
+                    return;
+                }
+
+                await Task.Delay(50, snapshotCts.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Snapshot token fired (deadline, caller cancellation, or the
+            // finally-Cancel after a completed snapshot) while delaying.
+        }
+        catch (Exception)
+        {
+            // GetAbortReasonAsync already fail-closes probe faults into an
+            // abort reason; anything reaching here (e.g. a disposed token)
+            // simply stops the poll.
         }
     }
 

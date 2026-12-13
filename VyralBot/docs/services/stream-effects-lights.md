@@ -10,9 +10,9 @@ LIFX cloud style).
 
 ## Source Files
 - `src/VyralBot.Integrations/Lights/ILightsClient.cs` — provider contract; every method returns a user-facing result string and never throws; also carries the default `CheckGateAsync` guardrail preflight (null = no block) that `LightsManager` overrides for the Discord command path
-- `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power); polls an injected live abort check between flash toggles (and in ≤50ms slices of the inter-cycle delay) so a mid-flash provider kill stops the loop and restores; a mid-SetPower abort/failure likewise restores every already-switched light to its pre-batch power and reports switched/restored/not-attempted counts (issue #191); the pre-batch priors snapshot reads with bounded concurrency (4) under a 5s overall deadline, failure strings never echo raw exception text (issue #216), and dot-segment light ids are refused before any request (issue #260)
+- `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power); polls an injected live abort check between flash toggles (and in ≤50ms slices of the inter-cycle delay) so a mid-flash provider kill stops the loop and restores; a mid-SetPower abort/failure likewise restores every already-switched light to its pre-batch power and reports switched/restored/not-attempted counts (issue #191); the pre-batch priors snapshot reads with bounded concurrency (4) under a 5s overall deadline, failure strings never echo raw exception text (issue #216), and dot-segment light ids are refused before any request (issue #260). The pre-flash originals snapshot is abort-polled under the same 5s overall deadline (issue #309): a background poll in 50ms slices cancels the linked snapshot token, so a provider flip mid-snapshot stops promptly — even inside one hanging GET — with no further GETs or toggles, and a deadline expiry fails the flash like a timed-out snapshot GET did before
 - `src/VyralBot.Integrations/Lights/LightsFailureSanitizer.cs` — shared lights failure-text scrubber (issue #249): `ScrubDescription` (`ReasonPhraseScrubber.Scrub` plus dropping any remaining URL/path-shaped token) and `StripSecrets` (verbatim configured-secret stripping), used by Hue bridge descriptions, webhook body descriptions and the service adapter's unexpected-throw text so all three scrub identically
-- `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token; failures never echo raw exception text (issue #249, mirroring Hue #216): transport failures collapse to a generic reason, a numeric HTTP status is kept, the reason phrase is never read, and a non-2xx body description (JSON `error`/`message`/`description`/`detail`, or plain text) is surfaced only scrubbed. The body read itself is bounded (issue #270): the request is sent with `ResponseHeadersRead` (the default `ResponseContentRead` would buffer the whole body inside `SendAsync`) and the error body is then streamed with a 16384-byte cap (4× the 4096-char cap, aborting past it), decoded and sliced to the first 4096 chars — a huge/hostile webhook response can no longer buffer unboundedly before the cap applies. A body that faults mid-read surfaces the numeric status alone, as before
+- `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token; failures never echo raw exception text (issue #249, mirroring Hue #216): transport failures collapse to a generic reason, a numeric HTTP status is kept, the reason phrase is never read, and a non-2xx body description (JSON `error`/`message`/`description`/`detail`, or plain text) is surfaced only scrubbed. The body read itself is bounded (issue #270): the request is sent with `ResponseHeadersRead` (the default `ResponseContentRead` would buffer the whole body inside `SendAsync`) and the error body is then streamed with a 16384-byte cap (4× the 4096-char cap, aborting past it), decoded and sliced to the first 4096 chars — a huge/hostile webhook response can no longer buffer unboundedly before the cap applies. A body that faults mid-read surfaces the numeric status alone, as before. Caller cancellation propagates as `OperationCanceledException` instead of collapsing into a failure string (issue #309 — the Flash/SetPower catch-alls and the error-body read all rethrow when the caller's token is cancelled, so `LightsServiceAdapter`'s run-cancellation contract holds for the webhook provider too); an HttpClient timeout (token not cancelled) still collapses to the generic failure string
 - `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the flash debounce lock (one flash loop at a time — concurrent triggers are dropped, not queued); **enforces the device guardrails** (Provider=None kill — including aborting a Hue flash already running, via a live provider check handed to the Hue client that probes the provider only (single-key read) on the hot path, never the full snapshot per ≤50ms delay slice (issue #191) — offline gate, per-action flash cooldown, SetPower debounce, Settings-test exemption — see **Device guardrails** below) for every gated entry point, since they all funnel through this singleton; its `CheckGateAsync` peek is the non-consuming preflight the Discord dispatch runs before audit/publish
 - `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`
 - `src/VyralBot.UI/Services/StreamEffectSubscriber.cs` — EventBus subscriber: `StreamEffectEvent` → `ILightsClient` / `IStreamDeckService`; started once at app startup, never throws
@@ -95,7 +95,13 @@ LIFX cloud style).
    A flash aborted mid-effect by the provider kill switch (issue #139)
    reports `⚠️ Hue flash stopped — provider changed mid-effect; previous
    light state restored.` and issues no further flash toggles (the webhook
-   provider is a single POST, so there is no loop to abort there).
+   provider is a single POST, so there is no loop to abort there). A kill
+   landing during the pre-flash snapshot (issue #309) stops the snapshot
+   itself promptly — the in-flight GET is cancelled by the abort poll, no
+   further GETs are issued — and reports `⚠️ Hue flash stopped — provider
+   changed mid-effect; no lights were toggled.` (nothing had been toggled,
+   so there is nothing to restore); a snapshot that misses the 5s overall
+   deadline fails the flash with the usual sanitized failure string.
    **Mid-SetPower partial state (issue #191)**: the batch snapshots each
    light's pre-batch power (best-effort) before toggling — since issue
    #216 those reads run with bounded concurrency (4 in flight) under a
@@ -161,7 +167,11 @@ Defaults are the PM-decided #89 values (2026-12-12).
   flash cycle, each individual PUT, and in ≤50ms slices of the
   inter-cycle delay), so saving None mid-flash stops further toggles
   promptly, restores the pre-flash state, and reports the stop instead
-  of "Flashed". A failed abort check fails closed (aborts + restores).
+  of "Flashed". The pre-flash snapshot GETs are polled the same way
+  (issue #309 — background poll cancelling the linked snapshot token
+  under the 5s snapshot deadline), so a kill landing mid-snapshot also
+  stops promptly with no post-kill GETs or toggles. A failed abort check
+  fails closed (aborts + restores).
   Since issue #191 the poll itself is a **provider-only probe** (the
   composition root wires `StreamEffectsConfigService.GetProviderAsync`,
   one KV key): the full snapshot — 12 reads including DPAPI secret
@@ -438,6 +448,14 @@ mid-SetPower priors snapshot against a gated slow fake (300ms GETs × 8
 lights) proves parallel-but-bounded reads (max 4 in flight, total well
 under the sequential ≥2.4s), with a mid-batch failure after slow priors
 restoring the correct per-light prior and reporting honest counts.
+`tests/VyralBot.UI.Tests/LightsLifecycleIssue309Tests.cs` — issue #309:
+a cancelled webhook flash/power (mid-request, mid-error-body-read, and
+through `LightsServiceAdapter`) surfaces `OperationCanceledException`
+instead of a failure string, while a timeout-shaped OCE with the caller
+token not cancelled still returns the generic failure string; and a Hue
+provider flip gated mid-snapshot aborts the flash promptly with no
+further GETs or PUTs, while slow snapshot GETs that miss the 5s deadline
+fail the flash without toggles.
 `tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — the issue
 #249 follow-up from the PR #245 review: webhook flash/power failures from
 a fake throwing a credential-bearing transport exception (and from a
