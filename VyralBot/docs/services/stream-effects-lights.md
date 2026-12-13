@@ -10,7 +10,7 @@ LIFX cloud style).
 
 ## Source Files
 - `src/VyralBot.Integrations/Lights/ILightsClient.cs` — provider contract; every method returns a user-facing result string and never throws; also carries the default `CheckGateAsync` guardrail preflight (null = no block) that `LightsManager` overrides for the Discord command path
-- `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power); polls an injected live abort check between flash toggles (and in ≤50ms slices of the inter-cycle delay) so a mid-flash provider kill stops the loop and restores; a mid-SetPower abort/failure likewise restores every already-switched light to its pre-batch power and reports switched/restored/not-attempted counts (issue #191); the pre-batch priors snapshot reads with bounded concurrency (4) under a 5s overall deadline, and failure strings never echo raw exception text (issue #216)
+- `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power); polls an injected live abort check between flash toggles (and in ≤50ms slices of the inter-cycle delay) so a mid-flash provider kill stops the loop and restores; a mid-SetPower abort/failure likewise restores every already-switched light to its pre-batch power and reports switched/restored/not-attempted counts (issue #191); the pre-batch priors snapshot reads with bounded concurrency (4) under a 5s overall deadline, failure strings never echo raw exception text (issue #216), and dot-segment light ids are refused before any request (issue #260)
 - `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token
 - `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the flash debounce lock (one flash loop at a time — concurrent triggers are dropped, not queued); **enforces the device guardrails** (Provider=None kill — including aborting a Hue flash already running, via a live provider check handed to the Hue client that probes the provider only (single-key read) on the hot path, never the full snapshot per ≤50ms delay slice (issue #191) — offline gate, per-action flash cooldown, SetPower debounce, Settings-test exemption — see **Device guardrails** below) for every gated entry point, since they all funnel through this singleton; its `CheckGateAsync` peek is the non-consuming preflight the Discord dispatch runs before audit/publish
 - `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`
@@ -232,7 +232,8 @@ TrialMod may run none of these four verbs):
   where `<reason>` is the gate's own message, per block cause: provider
   not configured (kill switch None/unrecognised), offline, flash cooldown
   (`wait Ns`), power debounced, effect already running, `No lights
-  selected…` (empty Hue allow-list), Hue/webhook not configured, or
+  selected…` (empty Hue allow-list), `Hue light id invalid…` (dot-segment
+  Hue id, issue #260), Hue/webhook not configured, or
   `Lights gate check failed.` when the check itself faults (fail-closed;
   since issue #191 the raw exception text is never echoed into chat — it
   may embed credential/path/URL material, including a Hue app key in a
@@ -327,6 +328,18 @@ itself (`StreamEffectCommandRouter.TryHandleAsync` checks no channel):
   state PUT). Light ids are remote-controlled strings (bridge JSON entry
   names via `ResolveTargetsAsync`), so an id containing `/`, `?`, `#` or
   spaces can no longer steer a credentialed request off-path.
+  **Dot-segment ids are refused, not escaped-through (issue #260):** dots are
+  unreserved, so escaping leaves `.`/`..` untouched and the bridge path would
+  normalize them away (`/lights/../state` → `/state`). `HueLightsClient`
+  therefore rejects any target id that — raw or after repeated
+  percent-decoding (`%2e%2e`, `.%2e`, double-encoded `%252e%252e`) — contains
+  an all-dots path segment when split on `/` or `\` (`.`, `..`, `...`,
+  `....//`, `a/../b`, …) with `InvalidLightIdMessage`, before any per-light
+  HTTP call (whole batch: a mixed valid/dot selection flashes nothing;
+  bridge-JSON dot ids discovered by the Settings-manual-test fallback are
+  refused the same way, and `GetStateAsync`/`PutStateAsync` re-check as
+  defense in depth). Dotted normal ids are unaffected — segments that merely
+  contain dots (`my.light.1`, `.hidden`) still escape and work.
   `LightsManager.CheckGateAsync` mirrors both refusals in its preflight so
   the Discord blocked-reply path names the real reason.
 
@@ -344,7 +357,16 @@ no Bearer; valid https still sends), Hue bare-host bridgeIp validation
 still works), appKey/light-id `Uri.EscapeDataString` escaping (configured
 ids and bridge-JSON-returned ids, incl. spaces) at the list/snapshot/PUT
 sites, and the `LightsManager.CheckGateAsync` preflight mirroring both
-invalid-config refusals.
+invalid-config refusals. (Its SetPower escaping case now uses a
+non-dot-segment traversal-char id; dot-segment ids are refused per #260.)
+`tests/VyralBot.UI.Tests/LightsDotSegmentIssue260Tests.cs` — issue #260:
+dot-segment light ids (`.`, `..`, `...`, `%2e%2e`/mixed-case/double-encoded
+forms, `....//`, `./`, `../`, `..\`, `a/../b`) are refused on flash and
+power (and through `LightsManager` execution) before any HTTP call,
+including a mixed valid+dot batch and a bridge-JSON `..` id from the
+Settings-manual-test fallback; the `CheckGateAsync` preflight mirrors the
+refusal; normal/dotted ids (`1`, `my.light.1`, `1.2`, `.hidden`) still work,
+and `IsDotSegmentLightId` classification is pinned directly.
 `tests/VyralBot.UI.Tests/WorkflowLightsNodesTests.cs` — `lights_flash` /
 `lights_power` catalog/registry, substitution, defaults/clamping, power
 parsing, missing-service and failure routing, and the

@@ -29,6 +29,16 @@ public sealed class HueLightsClient(
         "⚠️ No lights selected for Stream FX — pick lights in Settings → Stream FX (an empty selection controls nothing).";
 
     /// <summary>
+    /// Dot-segment refusal (issue #260): a light id that is — or decodes to —
+    /// a "." / ".." (all-dots) path segment must never reach the bridge path,
+    /// where it would be normalized away and steer the credentialed request
+    /// off <c>/lights/{id}</c>. Escaping alone cannot stop this: dots are
+    /// unreserved, so <c>Uri.EscapeDataString(".")</c> is still ".".
+    /// </summary>
+    public const string InvalidLightIdMessage =
+        "⚠️ Hue light id invalid — dot-segment light ids ('.', '..') are refused; pick lights in Settings → Stream FX.";
+
+    /// <summary>
     /// Generic failure reason for transport/parse failures (issue #216):
     /// the raw exception message is never echoed into a result string (and
     /// from there into chat or logs) because it routinely embeds the
@@ -71,6 +81,10 @@ public sealed class HueLightsClient(
 
             var targets = await ResolveTargetsAsync(bridgeIp!, appKey!, lightIds, ct, settingsManualTest).ConfigureAwait(false);
             if (targets.Count == 0) return NoLightsSelectedMessage;
+            // Dot-segment ids are refused before any per-light HTTP call
+            // (issue #260) — the whole batch, so a mixed selection never
+            // flashes the valid lights first and then hits the bad id.
+            if (targets.Any(IsDotSegmentLightId)) return InvalidLightIdMessage;
 
             times = Math.Clamp(times <= 0 ? (defaultFlashTimes ?? (() => 5))() : times, 1, 20);
             intervalMs = Math.Clamp(intervalMs < 50 ? 250 : intervalMs, 50, 5000);
@@ -183,6 +197,9 @@ public sealed class HueLightsClient(
         {
             var targets = await ResolveTargetsAsync(bridgeIp!, appKey!, lightIds, ct, settingsManualTest).ConfigureAwait(false);
             if (targets.Count == 0) return NoLightsSelectedMessage;
+            // Same dot-segment refusal as flash (issue #260): before any
+            // snapshot GET or power PUT touches the bridge.
+            if (targets.Any(IsDotSegmentLightId)) return InvalidLightIdMessage;
             total = targets.Count;
 
             // Snapshot each target's pre-batch power BEFORE any toggle
@@ -407,6 +424,61 @@ public sealed class HueLightsClient(
     }
 
     /// <summary>
+    /// Dot-segment light-id check (issue #260): true when the id — at the raw
+    /// form or after repeatedly percent-decoding it (so "%2e%2e",
+    /// ".%2e" and double-encoded "%252e%252e" all count) — contains a path
+    /// segment made only of dots (".", "..", "...", "....", …) when split on
+    /// '/' or '\'. That covers pure dot-segments ("." / "..") and
+    /// traversal-style ids ("....//", "a/../b", "%2e%2e%2f…") that could
+    /// alter bridge path resolution if a server or intermediary decoded or
+    /// normalized them. Normal ids are unaffected: real Hue ids are numeric,
+    /// and dotted ids whose segments merely contain dots alongside other
+    /// characters ("my.light.1", ".hidden", "1.2") are not dot-segments and
+    /// keep escaping through as before (issue #108).
+    /// </summary>
+    internal static bool IsDotSegmentLightId(string? lightId)
+    {
+        if (string.IsNullOrEmpty(lightId)) return false;
+
+        var decoded = lightId;
+        for (var depth = 0; depth < 5; depth++)
+        {
+            if (ContainsDotSegment(decoded)) return true;
+
+            string next;
+            try
+            {
+                next = Uri.UnescapeDataString(decoded);
+            }
+            catch (UriFormatException)
+            {
+                return false;
+            }
+
+            if (string.Equals(next, decoded, StringComparison.Ordinal)) return false;
+            decoded = next;
+        }
+
+        return ContainsDotSegment(decoded);
+    }
+
+    private static bool ContainsDotSegment(string value) =>
+        value.Split('/', '\\')
+            .Any(segment => segment.Length > 0 && segment.All(static c => c == '.'));
+
+    /// <summary>
+    /// Defense in depth at the per-light URL sites (issue #260): targets are
+    /// validated before any snapshot/PUT, but an id must never be
+    /// interpolated into a bridge path if it somehow reaches these helpers
+    /// unchecked (e.g. a dot-segment id returned in bridge JSON).
+    /// </summary>
+    private static void ThrowIfDotSegmentLightId(string id)
+    {
+        if (IsDotSegmentLightId(id))
+            throw new InvalidOperationException(InvalidLightIdMessage);
+    }
+
+    /// <summary>
     /// Mid-effect abort check (issue #139): null means keep going; otherwise
     /// the returned phrase completes "stopped — …". Caller cancellation wins
     /// first. The injected <c>shouldAbort</c> check (LightsManager re-reads
@@ -511,6 +583,7 @@ public sealed class HueLightsClient(
 
     private async Task<JsonElement> GetStateAsync(string bridgeIp, string appKey, string id, CancellationToken ct)
     {
+        ThrowIfDotSegmentLightId(id);
         using var response = await _http.GetAsync($"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights/{Uri.EscapeDataString(id)}", ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -524,6 +597,7 @@ public sealed class HueLightsClient(
 
     private async Task PutStateAsync(string bridgeIp, string appKey, string id, string body, CancellationToken ct)
     {
+        ThrowIfDotSegmentLightId(id);
         using var content = new StringContent(body, Encoding.UTF8, "application/json");
         using var response = await _http.PutAsync($"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights/{Uri.EscapeDataString(id)}/state", content, ct)
             .ConfigureAwait(false);
