@@ -138,6 +138,14 @@ KickWebhookValidationMiddleware → controllers → `/audio-ws` map.
   connecting to `ws://localhost:<port>/audio-ws`.
 - Max 16 concurrent clients (503 beyond) — one-way broadcast only
   (`AudioWebSocketBroadcaster`); incoming frames are read and discarded.
+- Broadcast-delegate lifecycle (issue #257): start installs the static
+  `AudioWebSocketBroadcaster.BroadcastAsync` delegate over this instance's
+  client set; stopping (or a failed start that got as far as installing it)
+  uninstalls it via `ClearBroadcast(...)` alongside `ResetClientCount()`, so
+  `SoundService` takes its null-delegate warning path instead of awaiting a
+  stale closure over the disposed app instance's sockets. The clear only
+  applies if the slot still holds this instance's delegate, and the next
+  successful start installs a fresh delegate over the new client set.
 - No per-profile scoping: the host serves the active profile's sounds; profiles
   are isolated at process level (one profile per running app instance).
 
