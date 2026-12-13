@@ -160,10 +160,10 @@ Both widgets need the embedded web server running (same prerequisite as the audi
 
 One in-process ASP.NET Core (Kestrel) app, [WebServerService.cs](../../src/VyralBot.Api/Services/WebServerService.cs), hosts everything browser-facing:
 
-- `StartAsync(port = 5000)` builds a `WebApplication` bound to **localhost only** via `ListenLocalhost` (WebServerService.cs:55) — the server is never directly reachable from the network.
-- It pulls shared services (`IEventBus`, `ILoggerFactory`) from the parent WPF DI container (WebServerService.cs:62-63) so web and UI see the same event stream.
-- `UseStaticFiles()` serves everything under `wwwroot` — that is `audio.html`, `deathcounter.html`, `leaderboard.html` and the `/sounds/*` directory (WebServerService.cs:84).
-- A minimal-API endpoint maps `/audio-ws` (WebServerService.cs:91-122): it accepts WebSocket upgrades, tracks connected pages in a `ConcurrentDictionary`, and parks each socket in a receive loop until it closes. Nothing is ever read from the client.
+- `StartAsync(port = 5000)` builds a `WebApplication` bound to **localhost only** via `ListenLocalhost` (WebServerService.cs:82-86) — the server is never directly reachable from the network.
+- It pulls shared services (`IEventBus`, `ILoggerFactory`) from the parent WPF DI container (WebServerService.cs:90-91) so web and UI see the same event stream.
+- `UseStaticFiles()` serves everything under `wwwroot` — that is `audio.html`, `deathcounter.html`, `leaderboard.html` and the `/sounds/*` directory (WebServerService.cs:184-194).
+- A minimal-API endpoint maps `/audio-ws` (WebServerService.cs:206-269): it accepts WebSocket upgrades, tracks connected pages in a `ConcurrentDictionary`, and parks each socket in a receive loop until it closes. Nothing is ever read from the client.
 - The server is started by `WebhookCoordinatorService` (and the ngrok setup wizards) using the port from `WebServerSettings` (default 5000). See [Web Server architecture](../architecture/web-server.md).
 
 The overlay widgets' read endpoints are MVC controllers on the same host, all loopback-only and read-only (hence outside the Bearer-gated Control API):
@@ -186,7 +186,7 @@ public static class AudioWebSocketBroadcaster
 }
 ```
 
-When Kestrel starts, `WebServerService` assigns that delegate a lambda that sends the string as a text frame to every connected `/audio-ws` socket (WebServerService.cs:125-135). When `SoundService.PlaySoundFileAsync` wants to play a sound browser-side, it serializes an `AudioEvent` to JSON and invokes the delegate (SoundService.cs:162-180). If the web server is not running, the delegate is null and a warning is logged.
+When Kestrel starts, `WebServerService` assigns that delegate a lambda that sends the string as a text frame to every connected `/audio-ws` socket (WebServerService.cs:272-282). When `SoundService.PlaySoundFileAsync` wants to play a sound browser-side, it serializes an `AudioEvent` to JSON and invokes the delegate (SoundService.cs:162-180). If the web server is not running, the delegate is null and a warning is logged.
 
 ### The page itself
 
@@ -299,7 +299,7 @@ var payload = new
 ### How Kestrel wires the broadcast
 
 ```csharp
-// src/VyralBot.Api/Services/WebServerService.cs:90-135 (excerpt)
+// src/VyralBot.Api/Services/WebServerService.cs:204-282 (excerpt)
 var audioClients = new ConcurrentDictionary<System.Net.WebSockets.WebSocket, bool>();
 _app.Map("/audio-ws", async context =>
 {
