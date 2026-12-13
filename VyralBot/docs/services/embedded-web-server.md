@@ -9,7 +9,17 @@ off by default, PIN-paired device tokens).
 
 **Starting**: `WebServerService.StartAsync(port)` waits for the host's
 `ApplicationStarted` signal (listening; 15 s bound, no timed sleep) before
-returning, and a failed start tears the host down. Port `0` binds an
+returning, and a failed start tears the host down. The whole lifecycle
+(start/stop) is serialized behind one gate with a per-generation stamp
+(issue #311): overlapping starts coalesce onto the winner, a stop issued
+mid-start waits for it to settle, and a start issued mid-stop waits for
+the old teardown — teardown paths act only on their own generation's
+captured app/CTS/run-task/delegate and clear the shared fields only
+while that generation is current, so a loser's teardown can never
+dispose the winner's host (previously: silent loss of browser-source
+sounds, or an orphaned listener after stop). A host that exits between
+`ApplicationStarted` and the start returning is re-checked and torn
+down, never reported running. Port `0` binds an
 ephemeral IPv4-loopback port atomically (`ListenLocalhost` rejects dynamic
 ports) and `Port` reports the bound port — callers must not probe-and-release
 a guessed free port instead (issue #194).
@@ -153,7 +163,10 @@ KickWebhookValidationMiddleware → controllers → `/audio-ws` map.
   `_isRunning` flips false), `StopAsync` — including its not-running path,
   which now only bails when there is nothing left to tear down — and a
   failed start. The next successful start installs a fresh delegate over
-  the new client set.
+  the new client set. Lifecycle operations themselves are serialized
+  (issue #311), so these clears can no longer race a concurrent
+  start/stop generation at all; the identity compare-exchange remains
+  the guard for the gate-free run-task exit.
 - No per-profile scoping: the host serves the active profile's sounds; profiles
   are isolated at process level (one profile per running app instance).
 

@@ -27,6 +27,21 @@ public class WebServerService : IDisposable
     // instead of leaving a stale closure over this instance's audioClients
     // set installed after the app instance is gone (issue #257).
     private Func<string, Task>? _audioBroadcast;
+    // Lifecycle serialization (issue #311): StartAsync/StopAsync run under
+    // this gate so overlapping calls cannot interleave on the shared
+    // _app/_cts/_runTask/_audioBroadcast fields (the previous guard only
+    // checked _isRunning, which flips true at the END of a successful
+    // start, so a second start overlapping the readiness await overwrote
+    // the first generation and the loser's teardown killed the winner).
+    // _generation stamps the installed generation: teardown and finally
+    // paths act only on locals they captured for their own generation and
+    // clear the shared fields only while that generation is still
+    // current. _stateLock guards _isRunning transitions against the
+    // run-task finally, which runs outside the gate (a crashed host must
+    // still be able to report not-running).
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private readonly object _stateLock = new();
+    private int _generation;
 
     public bool IsRunning => _isRunning;
     public int Port => _currentPort;
@@ -50,6 +65,90 @@ public class WebServerService : IDisposable
     /// </summary>
     public async Task<bool> StartAsync(int port = 5000)
     {
+        // Serialize the whole lifecycle (issue #311): an overlapping start
+        // waits here, then either sees the winner's running server below
+        // (coalesced, returns true) or starts cleanly if it stopped in
+        // the meantime. It can never build/install a second generation
+        // over the first's shared fields.
+        await _lifecycleGate.WaitAsync();
+        try
+        {
+            return await StartAsyncCore(port);
+        }
+        finally
+        {
+            ReleaseLifecycleGate();
+        }
+    }
+
+    private void ReleaseLifecycleGate()
+    {
+        // Dispose may race an in-flight lifecycle operation through its
+        // synchronous stop; a racing Release on the disposed gate must
+        // not mask that operation's own outcome.
+        try { _lifecycleGate.Release(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    // Generation-guarded _isRunning transitions (issue #311): check and
+    // write happen atomically under _stateLock, so a stale generation's
+    // exit can never clobber a newer generation's running flag (and vice
+    // versa) no matter how the threads interleave.
+    private void FlipNotRunningIfCurrent(int generation)
+    {
+        lock (_stateLock)
+        {
+            if (_generation == generation)
+            {
+                _isRunning = false;
+            }
+        }
+    }
+
+    private void FlipRunningIfCurrent(int generation)
+    {
+        lock (_stateLock)
+        {
+            if (_generation == generation)
+            {
+                _isRunning = true;
+            }
+        }
+    }
+
+    // Shared-field clearing is likewise generation-guarded: a teardown
+    // may null the fields only while its own generation is still the
+    // installed one. (Under the lifecycle gate a Stop/start cannot
+    // interleave anyway; this keeps the invariant true even for the
+    // gate-free run-task exit and for reflection-staged states in tests.)
+    private void ClearFieldsIfCurrent(int generation)
+    {
+        lock (_stateLock)
+        {
+            if (_generation == generation)
+            {
+                _isRunning = false;
+                _cts = null;
+                _runTask = null;
+                _app = null;
+                _appLifetime = null;
+                _audioBroadcast = null;
+            }
+        }
+    }
+
+    private async Task<bool> StartAsyncCore(int port)
+    {
+        // This generation's own handles, captured locally and used for
+        // every teardown step: the shared fields are published for
+        // observers/tests, but a failed start must dispose exactly what
+        // it installed — never whatever the fields may point at later.
+        var generation = 0;
+        WebApplication? app = null;
+        CancellationTokenSource? cts = null;
+        Task? runTask = null;
+        Func<string, Task>? broadcast = null;
+
         if (_isRunning)
         {
             _logger.LogWarning("Web server is already running on port {Port}", _currentPort);
@@ -66,6 +165,11 @@ public class WebServerService : IDisposable
 
         try
         {
+            // Stamp this generation before installing anything (the
+            // early returns above must not bump it: an occupied-port
+            // refusal is not a generation).
+            generation = ++_generation;
+
             _logger.LogInformation("Starting embedded web server on port {Port}...", port);
 
             var builder = WebApplication.CreateBuilder();
@@ -138,7 +242,8 @@ public class WebServerService : IDisposable
 
             // Add static files and WebSockets
 
-            _app = builder.Build();
+            app = builder.Build();
+            _app = app;
 
             // Store lifetime for clean shutdown
             _appLifetime = _app.Services.GetService<IHostApplicationLifetime>();
@@ -278,7 +383,7 @@ public class WebServerService : IDisposable
             // Kept in _audioBroadcast so StopAsync / a failed start can
             // uninstall this exact delegate (issue #257); a successful
             // restart overwrites it with a delegate over the new client set.
-            _audioBroadcast = async (string message) =>
+            broadcast = async (string message) =>
             {
                 var tasks = audioClients.Keys
                     .Where(ws => ws.State == System.Net.WebSockets.WebSocketState.Open)
@@ -289,10 +394,16 @@ public class WebServerService : IDisposable
                         System.Threading.CancellationToken.None));
                 await Task.WhenAll(tasks);
             };
-            VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.BroadcastAsync = _audioBroadcast;
+            _audioBroadcast = broadcast;
+            VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.BroadcastAsync = broadcast;
 
-            _cts = new CancellationTokenSource();
+            cts = new CancellationTokenSource();
+            _cts = cts;
             _currentPort = port;
+            // Captured synchronously before dispatch (issue #276): the run
+            // task must observe this generation's token even if a later
+            // Stop disposes/replaces the CTS field.
+            var runToken = cts.Token;
 
             // Start the server in background, but do not call this "started"
             // on a guess: wait for the host's ApplicationStarted signal (the
@@ -307,12 +418,16 @@ public class WebServerService : IDisposable
             // task's finally must uninstall exactly the delegate this start
             // installed, never whatever _audioBroadcast may point at by the
             // time the finally runs (a racing restart's delegate).
-            var installedBroadcast = _audioBroadcast;
-            _runTask = Task.Run(async () =>
+            var installedBroadcast = broadcast;
+            runTask = Task.Run(async () =>
             {
                 try
                 {
-                    await _app.RunAsync(_cts.Token);
+                    // Captured locals only (issue #311): this generation's
+                    // app/token, never the shared fields, which a later
+                    // Stop/start may already have replaced or nulled by
+                    // the time this delegate gets scheduled.
+                    await app.RunAsync(runToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -340,21 +455,24 @@ public class WebServerService : IDisposable
                         VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ResetClientCount();
                     }
 
-                    _isRunning = false;
+                    // Generation-guarded (issue #311): a stale generation's
+                    // exit must never flip a newer generation's flag.
+                    FlipNotRunningIfCurrent(generation);
                 }
-            }, _cts.Token);
+            }, runToken);
+            _runTask = runTask;
 
             var startup = await Task.WhenAny(
                 started.Task,
-                _runTask,
+                runTask,
                 Task.Delay(TimeSpan.FromSeconds(15)));
-            if (startup == _runTask && !started.Task.IsCompletedSuccessfully)
+            if (startup == runTask && !started.Task.IsCompletedSuccessfully)
             {
                 throw new InvalidOperationException(
                     "Web server exited before it started listening (see the logged bind/start failure).");
             }
 
-            if (startup != started.Task && startup != _runTask)
+            if (startup != started.Task && startup != runTask)
             {
                 throw new TimeoutException(
                     $"Web server did not start listening within 15s on port {port}.");
@@ -363,34 +481,45 @@ public class WebServerService : IDisposable
             // Propagates a bind/start failure recorded by the run task.
             await started.Task;
 
-            _currentPort = ResolveBoundPort(port);
-            _isRunning = true;
+            // Generation-aware recheck (issue #311): the host may have
+            // exited between ApplicationStarted and this continuation
+            // (crash-during-start). Never report a dead generation as
+            // running (stuck-true); fall into the teardown below instead.
+            if (runTask.IsCompleted)
+            {
+                throw new InvalidOperationException(
+                    "Web server exited during startup before it could be reported running.");
+            }
+
+            _currentPort = ResolveBoundPort(port, app);
+            FlipRunningIfCurrent(generation);
             _logger.LogInformation("Web server started successfully on http://localhost:{Port}", _currentPort);
             return true;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to start web server on port {Port}", port);
-            _isRunning = false;
+            FlipNotRunningIfCurrent(generation);
 
             // Best-effort teardown so a failed/timeout start cannot leak a
             // listening host (or its socket) into a retry or the next start.
-            try { _cts?.Cancel(); } catch { }
-            if (_runTask != null)
+            // Operates ONLY on this generation's captured locals
+            // (issue #311): cancelling/disposing whatever the shared
+            // fields point at is what let a loser's teardown kill the
+            // winning generation under overlapping starts.
+            try { cts?.Cancel(); } catch { }
+            if (runTask != null)
             {
-                try { await _runTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+                try { await runTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
             }
 
-            if (_app != null)
+            if (app != null)
             {
-                try { await _app.DisposeAsync(); } catch { }
+                try { await app.DisposeAsync(); } catch { }
             }
 
-            _cts?.Dispose();
-            _cts = null;
-            _runTask = null;
-            _app = null;
-            _appLifetime = null;
+            try { cts?.Dispose(); } catch { }
+            ClearFieldsIfCurrent(generation);
 
             // A start that got as far as installing the audio broadcast
             // delegate must not leave its stale closure (over the now-disposed
@@ -399,13 +528,12 @@ public class WebServerService : IDisposable
             // clear: a newer start may already have replaced the delegate
             // and counted its own clients, and a losing clearer must leave
             // that count untouched (issue #289).
-            if (_audioBroadcast != null)
+            if (broadcast != null)
             {
-                if (VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClearBroadcast(_audioBroadcast))
+                if (VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClearBroadcast(broadcast))
                 {
                     VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ResetClientCount();
                 }
-                _audioBroadcast = null;
             }
 
             return false;
@@ -417,14 +545,14 @@ public class WebServerService : IDisposable
     /// request itself; for port 0 (ephemeral) it is read back from the
     /// server's bound addresses, which Kestrel populates once listening.
     /// </summary>
-    private int ResolveBoundPort(int requestedPort)
+    private int ResolveBoundPort(int requestedPort, WebApplication? app)
     {
         if (requestedPort != 0)
         {
             return requestedPort;
         }
 
-        var server = _app?.Services.GetService<IServer>();
+        var server = app?.Services.GetService<IServer>();
         var addresses = server?.Features.Get<IServerAddressesFeature>()?.Addresses;
         if (addresses != null)
         {
@@ -443,13 +571,43 @@ public class WebServerService : IDisposable
 
     public async Task StopAsync()
     {
+        // Serialize against Start/stop (issue #311): a stop issued while a
+        // start is in flight waits for that start to settle, and a start
+        // issued while this stop runs waits until the teardown below has
+        // fully released the old generation — so this finally can never
+        // dispose/null a newer generation's fields. Callers that abandon
+        // the returned task on a timeout (WebhookCoordinatorService) only
+        // abandon their await; the gate is still released when this stop
+        // finishes its own bounded teardown in the background.
+        await _lifecycleGate.WaitAsync();
+        try
+        {
+            await StopAsyncCore();
+        }
+        finally
+        {
+            ReleaseLifecycleGate();
+        }
+    }
+
+    private async Task StopAsyncCore()
+    {
+        // Capture this generation's handles up front (issue #311) and act
+        // only on them: every await below is a point where the shared
+        // fields used to be re-read — and replaced under us.
+        var generation = _generation;
+        var cts = _cts;
+        var app = _app;
+        var runTask = _runTask;
+        var broadcast = _audioBroadcast;
+
         // Only bail out when there is genuinely nothing to tear down
         // (issue #276). A crashed host flips _isRunning to false in the run
         // task's finally while _cts/_app/_audioBroadcast are still
         // installed, and the old early return on !_isRunning then skipped
         // the teardown — including the broadcast-delegate clear in the
         // finally below — leaving the stale closure in the static slot.
-        if (!_isRunning && _cts == null && _app == null && _audioBroadcast == null)
+        if (!_isRunning && cts == null && app == null && broadcast == null)
         {
             return;
         }
@@ -457,17 +615,17 @@ public class WebServerService : IDisposable
         try
         {
             _logger.LogInformation("Stopping web server...");
-            _isRunning = false;
+            FlipNotRunningIfCurrent(generation);
 
             // Cancel the token — RunAsync internally calls Host.StopAsync when its
-            // token fires, so we must NOT call _app.StopAsync() ourselves or it
+            // token fires, so we must NOT call app.StopAsync() ourselves or it
             // deadlocks (Host.StopAsync is not re-entrant).
-            try { _cts?.Cancel(); } catch { }
+            try { cts?.Cancel(); } catch { }
 
             // Wait for RunAsync to finish its internal shutdown
-            if (_runTask != null)
+            if (runTask != null)
             {
-                try { await _runTask.WaitAsync(TimeSpan.FromSeconds(5)); }
+                try { await runTask.WaitAsync(TimeSpan.FromSeconds(5)); }
                 catch (TimeoutException)
                 {
                     _logger.LogWarning("Web server RunAsync did not complete within timeout");
@@ -476,9 +634,9 @@ public class WebServerService : IDisposable
             }
 
             // Dispose releases Kestrel listeners. Safe to call after RunAsync completes.
-            if (_app != null)
+            if (app != null)
             {
-                try { await _app.DisposeAsync(); }
+                try { await app.DisposeAsync(); }
                 catch { }
             }
 
@@ -490,11 +648,10 @@ public class WebServerService : IDisposable
         }
         finally
         {
-            _cts?.Dispose();
-            _cts = null;
-            _runTask = null;
-            _app = null;
-            _appLifetime = null;
+            try { cts?.Dispose(); } catch { }
+            // Generation-guarded (issue #311): only the still-current
+            // generation's slot in the shared fields is cleared.
+            ClearFieldsIfCurrent(generation);
 
             // The audio client set died with the app instance; uninstall the
             // broadcast delegate this instance installed (issue #257).
@@ -510,11 +667,10 @@ public class WebServerService : IDisposable
             // a losing clearer must leave that count untouched (issue
             // #289). The next successful Start installs a fresh delegate
             // bound to the new client set.
-            if (VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClearBroadcast(_audioBroadcast))
+            if (VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClearBroadcast(broadcast))
             {
                 VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ResetClientCount();
             }
-            _audioBroadcast = null;
         }
     }
 
@@ -534,15 +690,17 @@ public class WebServerService : IDisposable
 
     public void Dispose()
     {
-        // A crashed instance already flipped _isRunning to false but still
-        // holds its installed delegate in _audioBroadcast (the run-task
-        // finally cleared the static slot; the field is dropped by
-        // StopAsync's finally) — route it through StopAsync's teardown
-        // instead of leaking the app/CTS (issue #276).
-        if (_isRunning || _audioBroadcast != null)
-        {
-            StopAsync().GetAwaiter().GetResult();
-        }
+        // Route through StopAsync's teardown instead of leaking the
+        // app/CTS (issue #276): a crashed instance already flipped
+        // _isRunning to false but still holds its installed delegate in
+        // _audioBroadcast, and an in-flight start has neither flag yet —
+        // the stop waits on the lifecycle gate for any in-flight start
+        // to settle, then tears that generation down (issue #311).
+        // The gate is disposed only after that stop has completed.
+        try { StopAsync().GetAwaiter().GetResult(); }
+        catch { }
+        try { _lifecycleGate.Dispose(); }
+        catch { }
         GC.SuppressFinalize(this);
     }
 }

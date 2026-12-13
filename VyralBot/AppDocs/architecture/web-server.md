@@ -34,7 +34,7 @@ Twitch and YouTube do **not** use this stack — Twitch receives events over an 
 
 1. **Port pre-check** (requested ports only) — binds a loopback socket to the port and releases it (`IsPortAvailable`); refuses to start if taken. Port `0` skips the probe: the listener assigns a free ephemeral port atomically at bind time (issue #194 — probe-and-release left a claim race).
 2. `WebApplication.CreateBuilder()` with `ConfigureKestrel(options => options.ListenLocalhost(port, Http1AndHttp2))` — the server is reachable only from localhost (plus whatever ngrok exposes). For port `0`, `ListenLocalhost` is rejected by Kestrel (its v4/v6 pair could get two different ephemeral ports), so it binds IPv4 loopback explicitly (`Listen(IPAddress.Loopback, 0, …)`); `Port` then reports the listener-bound port read back from `IServerAddressesFeature`.
-3. **Shared DI pull-through**: the parent WPF container's `IEventBus` and `ILoggerFactory` are registered into the child container (`WebServerService.cs:96-97`). This is the one line that makes webhook events and WebSocket chat events converge on the same handlers.
+3. **Shared DI pull-through**: the parent WPF container's `IEventBus` and `ILoggerFactory` are registered into the child container (`WebServerService.cs:200-201`). This is the one line that makes webhook events and WebSocket chat events converge on the same handlers.
 4. **Middleware order** (order matters):
 
 ```csharp
@@ -51,7 +51,7 @@ The `TunnelHostGateMiddleware` entry is the ngrok containment gate (issue #86): 
 
 The `ControlApiAuthMiddleware` entry gates the **Control API** (`ApiController`: `GET /api/status`, `GET /api/stats/today`, `GET /api/version`, `POST /api/events/test`) — every `/api` request must carry `Authorization: Bearer <webhook token>` (the ngrok auth token via `NgrokService`; fixed-time SHA-256 compare, 16 KB body cap, `503 api_disabled` when no token is configured). Because it is a path-prefix middleware, any future `/api` route is gated by construction. User-facing documentation: [API, Web Server & ngrok → The Control API](../settings/web-server-ngrok.md#the-control-api).
 
-5. The server runs via `Task.Run(() => _app.RunAsync(cts.Token))`, but `StartAsync` no longer guesses with a fixed 500 ms sleep: it waits for the host's `ApplicationStarted` signal (listening), the run task exiting, or a 15 s bound, and a failed/timed-out start tears the host down so no socket leaks into a retry. `StopAsync` cancels with a timeout.
+5. The server runs via `Task.Run(() => _app.RunAsync(cts.Token))`, but `StartAsync` no longer guesses with a fixed 500 ms sleep: it waits for the host's `ApplicationStarted` signal (listening), the run task exiting, or a 15 s bound, and a failed/timed-out start tears the host down so no socket leaks into a retry. `StopAsync` cancels with a timeout. Since issue #311 the whole start/stop lifecycle is serialized behind one gate (a generation stamp guards every field clear and every `IsRunning` transition): overlapping starts coalesce onto the winner instead of overwriting its app/CTS/run-task fields, a stop issued mid-start waits for the start to settle, and a start issued mid-stop waits for the old generation's teardown — so a loser's teardown can never dispose or null the winner's fields, and a host that exits during startup is never reported running.
 
 ### `/audio-ws` and the static broadcaster bridge
 
@@ -59,19 +59,20 @@ A minimal-API endpoint at `/audio-ws` keeps a `ConcurrentDictionary<WebSocket, b
 
 ```csharp
 // WebServerService.cs — bridging Core's SoundService to the Kestrel client set
-_audioBroadcast = async (string message) =>
+broadcast = async (string message) =>
 {
     var tasks = audioClients.Keys
         .Where(ws => ws.State == WebSocketState.Open)
         .Select(ws => ws.SendAsync(/* ... message as text frame ... */));
     await Task.WhenAll(tasks);
 };
-VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.BroadcastAsync = _audioBroadcast;
+_audioBroadcast = broadcast;
+VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.BroadcastAsync = broadcast;
 ```
 
 `AudioWebSocketBroadcaster` itself is a static class in Core (`Func<string, Task>? BroadcastAsync`, plus a `ConnectedClientCount` the Audio settings page polls for its live client counter). It is a deliberate compile-time seam. Since the 2026-08-15 fix, `SoundService` broadcasts camelCase `{"type":"play","sound":"...","volume":0..1}` — exactly the shape `audio.html` understands — and the page honors `volume` and derives its WebSocket/sounds URLs from `window.location` (port-agnostic), so browser-source sounds work ([Browser Sources](../stream-tools/browser-sources.md)).
 
-Stopping the server (or a failed start that got as far as installing the delegate) uninstalls it via `AudioWebSocketBroadcaster.ClearBroadcast(...)` (issue #257) — otherwise `SoundService` would keep awaiting a stale closure over the disposed app instance's client set instead of its null-delegate warning path, and dead socket references would stay rooted until the next start installs a fresh delegate over the new client set. The clear only applies if the static slot still holds this instance's delegate, and since issue #276 it is a single atomic compare-exchange, so a concurrent restart's newer delegate can never be cleared by a losing clearer. Every exit path uninstalls and resets the connected-client count only when its own clear owned the slot (issue #289) — a losing clearer leaves a newer instance's count untouched: the run task's own finally (crash/fault/lifetime stop, before `IsRunning` flips false), `StopAsync` — including its not-running path, which only bails when there is nothing left to tear down — and a failed start.
+Stopping the server (or a failed start that got as far as installing the delegate) uninstalls it via `AudioWebSocketBroadcaster.ClearBroadcast(...)` (issue #257) — otherwise `SoundService` would keep awaiting a stale closure over the disposed app instance's client set instead of its null-delegate warning path, and dead socket references would stay rooted until the next start installs a fresh delegate over the new client set. The clear only applies if the static slot still holds this instance's delegate, and since issue #276 it is a single atomic compare-exchange, so a concurrent restart's newer delegate can never be cleared by a losing clearer. Every exit path uninstalls and resets the connected-client count only when its own clear owned the slot (issue #289) — a losing clearer leaves a newer instance's count untouched: the run task's own finally (crash/fault/lifetime stop, before `IsRunning` flips false), `StopAsync` — including its not-running path, which only bails when there is nothing left to tear down — and a failed start. Since issue #311 the start/stop lifecycle itself is also serialized behind one gate with generation-guarded `IsRunning`/field transitions, so these paths no longer race a concurrent generation; the identity compare-exchange remains the guard for the gate-free run-task exit.
 
 ### `WebhooksController` — event mapping
 
