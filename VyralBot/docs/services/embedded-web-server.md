@@ -31,7 +31,20 @@ not fault them), so queued callers drain through it, observe the flag,
 and fail cleanly; the semaphore is left for GC (the async wait path
 materialises no wait handle). A host that exits between
 `ApplicationStarted` and the start returning is re-checked and torn
-down, never reported running. Port `0` binds an
+down, never reported running. Termination is hardened further
+(issue #347): every await in the file uses `ConfigureAwait(false)` —
+`Dispose` sync-blocks on its teardown stop, so a lifecycle continuation
+that captured the caller's `SynchronizationContext` (e.g. the WPF UI
+thread that began a profile-load auto-start) would deadlock it — the
+success path rechecks the disposed flag and its own run token
+immediately before reporting running (a start that was suspended at
+readiness while `Dispose` flipped the flag, or whose token was
+cancelled after `ApplicationStarted`, falls into the teardown/false
+path instead of returning true), and both host disposals
+(failed-start teardown and stop) are bounded to 5 s with a warning
+log, matching the run-task waits, so a hung host disposal cannot
+hold the lifecycle gate and block every queued Start/Stop/Dispose
+forever. Port `0` binds an
 ephemeral IPv4-loopback port atomically (`ListenLocalhost` rejects dynamic
 ports) and `Port` reports the bound port — callers must not probe-and-release
 a guessed free port instead (issue #194).

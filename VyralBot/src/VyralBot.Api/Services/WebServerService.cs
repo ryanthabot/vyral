@@ -53,7 +53,7 @@ public class WebServerService : IDisposable
     // gate itself is deliberately never disposed (see Dispose):
     // SemaphoreSlim.Dispose does not fault async waiters already queued
     // on it, it strands them forever, so queued callers instead drain
-    // through the gate, observe _disposed, and complete cleanly.
+    // through the gate, observe _disposed, and complete cleanly. Issue #347: ConfigureAwait(false) throughout (Dispose sync-blocks below).
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly object _stateLock = new();
     private int _generation;
@@ -98,7 +98,7 @@ public class WebServerService : IDisposable
         // over the first's shared fields.
         // The gate is never disposed (see Dispose), so a queued start
         // always acquires it eventually, drains, and rechecks below.
-        await _lifecycleGate.WaitAsync();
+        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
         try
         {
             // Recheck under the gate (issue #333): Dispose flips _disposed
@@ -108,7 +108,7 @@ public class WebServerService : IDisposable
             // check is settled by Dispose's queued stop, as before.)
             if (Volatile.Read(ref _disposed))
                 return false;
-            return await StartAsyncCore(port);
+            return await StartAsyncCore(port).ConfigureAwait(false);
         }
         finally
         {
@@ -310,7 +310,7 @@ public class WebServerService : IDisposable
                 _metrics?.Increment("WebServer", "requests");
                 try
                 {
-                    await next();
+                    await next().ConfigureAwait(false);
                     if (context.Response.StatusCode >= 400)
                     {
                         _metrics?.Increment("WebServer", "errors");
@@ -404,7 +404,7 @@ public class WebServerService : IDisposable
                         return;
                     }
 
-                    var ws = await context.WebSockets.AcceptWebSocketAsync();
+                    var ws = await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
                     audioClients[ws] = true;
                     VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClientConnected();
                     _logger.LogInformation("Audio WebSocket client connected. Total: {Count}", audioClients.Count);
@@ -413,7 +413,7 @@ public class WebServerService : IDisposable
                     {
                         while (ws.State == System.Net.WebSockets.WebSocketState.Open)
                         {
-                            var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), context.RequestAborted);
+                            var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), context.RequestAborted).ConfigureAwait(false);
                             if (result.MessageType == System.Net.WebSockets.WebSocketMessageType.Close)
                                 break;
                             // No incoming messages expected from client
@@ -425,7 +425,7 @@ public class WebServerService : IDisposable
                     {
                         audioClients.TryRemove(ws, out _);
                         VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClientDisconnected();
-                        await ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "Closing", context.RequestAborted);
+                        await ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "Closing", context.RequestAborted).ConfigureAwait(false);
                         _logger.LogInformation("Audio WebSocket client disconnected. Total: {Count}", audioClients.Count);
                     }
                 }
@@ -448,7 +448,7 @@ public class WebServerService : IDisposable
                         System.Net.WebSockets.WebSocketMessageType.Text,
                         true,
                         System.Threading.CancellationToken.None));
-                await Task.WhenAll(tasks);
+                await Task.WhenAll(tasks).ConfigureAwait(false);
             };
             _audioBroadcast = broadcast;
             VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.BroadcastAsync = broadcast;
@@ -483,7 +483,7 @@ public class WebServerService : IDisposable
                     // app/token, never the shared fields, which a later
                     // Stop/start may already have replaced or nulled by
                     // the time this delegate gets scheduled.
-                    await app.RunAsync(runToken);
+                    await app.RunAsync(runToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -521,7 +521,7 @@ public class WebServerService : IDisposable
             var startup = await Task.WhenAny(
                 started.Task,
                 runTask,
-                Task.Delay(TimeSpan.FromSeconds(15)));
+                Task.Delay(TimeSpan.FromSeconds(15))).ConfigureAwait(false);
             if (startup == runTask && !started.Task.IsCompletedSuccessfully)
             {
                 throw new InvalidOperationException(
@@ -535,7 +535,7 @@ public class WebServerService : IDisposable
             }
 
             // Propagates a bind/start failure recorded by the run task.
-            await started.Task;
+            await started.Task.ConfigureAwait(false);
 
             // Generation-aware recheck (issue #311): the host may have
             // exited between ApplicationStarted and this continuation
@@ -545,6 +545,22 @@ public class WebServerService : IDisposable
             {
                 throw new InvalidOperationException(
                     "Web server exited during startup before it could be reported running.");
+            }
+
+            // Disposed/cancelled recheck (issue #347): Dispose flips
+            // _disposed FIRST and only then queues behind the gate this
+            // start holds, so the entry/under-gate checks above cannot
+            // see a disposal that began while this start was suspended
+            // at readiness — and the run token can likewise have been
+            // cancelled (ApplicationStarted callback, stop racing in
+            // from another thread) while runTask has not yet completed
+            // its shutdown. Reporting true here would install running
+            // state on a condemning instance; fall into the same
+            // teardown/false path as any other failed start instead.
+            if (Volatile.Read(ref _disposed) || runToken.IsCancellationRequested)
+            {
+                throw new InvalidOperationException(
+                    "Web server start aborted because the service was disposed or its run token was cancelled during startup.");
             }
 
             _currentPort = ResolveBoundPort(port, app);
@@ -566,12 +582,23 @@ public class WebServerService : IDisposable
             try { cts?.Cancel(); } catch { }
             if (runTask != null)
             {
-                try { await runTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+                try { await runTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
             }
 
             if (app != null)
             {
-                try { await app.DisposeAsync(); } catch { }
+                // Bounded (issue #347): this teardown runs under the
+                // lifecycle gate, so an unbounded host disposal would
+                // block every queued Start/Stop/Dispose forever. The 5s
+                // bound matches the run-task waits above/below; on
+                // timeout we log and move on (the abandoned disposal
+                // continues without holding the gate).
+                try { await app.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+                catch (TimeoutException)
+                {
+                    _logger.LogWarning("Web server host disposal did not complete within timeout during failed-start teardown");
+                }
+                catch { }
             }
 
             try { cts?.Dispose(); } catch { }
@@ -640,7 +667,7 @@ public class WebServerService : IDisposable
         // matching the existing nothing-running contract.
         if (Volatile.Read(ref _disposed))
             return;
-        await StopAsyncViaGate();
+        await StopAsyncViaGate().ConfigureAwait(false);
     }
 
     // Gate-serialized stop WITHOUT the public disposed guard: Dispose
@@ -651,10 +678,10 @@ public class WebServerService : IDisposable
     {
         // The gate is never disposed (see Dispose), so this wait always
         // completes once the waiters queued ahead have drained.
-        await _lifecycleGate.WaitAsync();
+        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            await StopAsyncCore();
+            await StopAsyncCore().ConfigureAwait(false);
         }
         finally
         {
@@ -699,7 +726,7 @@ public class WebServerService : IDisposable
             // Wait for RunAsync to finish its internal shutdown
             if (runTask != null)
             {
-                try { await runTask.WaitAsync(TimeSpan.FromSeconds(5)); }
+                try { await runTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
                 catch (TimeoutException)
                 {
                     _logger.LogWarning("Web server RunAsync did not complete within timeout");
@@ -708,9 +735,18 @@ public class WebServerService : IDisposable
             }
 
             // Dispose releases Kestrel listeners. Safe to call after RunAsync completes.
+            // Bounded (issue #347): this stop runs under the lifecycle
+            // gate, so an unbounded host disposal would block every
+            // queued Start/Stop/Dispose forever. The 5s bound matches
+            // the run-task wait above; on timeout we log and move on
+            // (the abandoned disposal continues without holding the gate).
             if (app != null)
             {
-                try { await app.DisposeAsync(); }
+                try { await app.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+                catch (TimeoutException)
+                {
+                    _logger.LogWarning("Web server host disposal did not complete within timeout");
+                }
                 catch { }
             }
 
