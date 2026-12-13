@@ -1,0 +1,37 @@
+Issue #222 — redemption/reward gate eviction: test evidence summary
+
+BEFORE FIX (reproduction, tests written first, production code untouched):
+  dotnet test tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj --filter "FullyQualifiedName~Issue222RedemptionGateEvictionTests"
+  Failed: 5, Passed: 0, Skipped: 0, Total: 5
+  Key failures:
+  - RedemptionGateMap_AfterManyDistinctIds_SweepEvictsIdleAndMapShrinksBelowThreshold:
+    "redemption gate map did not shrink on sweep: before=10052 after=10053 (issue #222: unbounded growth)"
+  - RewardGateMap_AfterManyDistinctIds_SweepEvictsIdleAndMapShrinksBelowThreshold:
+    "reward gate map did not shrink on sweep: before=10051 after=10052 (issue #222 audit)"
+  - ConcurrentApproveAndReject_UnderEvictionPressure_ExactlyOneOutcomeWins +
+    GatePinsBalanced_AfterApproveRejectCompleteAndFaultExits:
+    "gate holder SemaphoreSlim has no RefCount pin field — the #222 holder pattern is missing"
+  - AcquireRedemptionGate_WhenWaitThrows_PinIsDropped:
+    "AcquireRedemptionGateAsync seam not found — the pinned Acquire/Release pair (issue #222) is missing"
+
+AFTER FIX (same filter):
+  Passed! - Failed: 0, Passed: 5, Skipped: 0, Total: 5, Duration: 2 s
+
+RELATED SUITES (post-fix, --no-build):
+  Issue222 + CurrencyRedeemAtomicity + CurrencyRefundFault + CurrencyZeroCostRedemption
+  + Issue130GateAndAuctionRefund + Issue162BankWithdrawPlaceBidAndGatePin:
+  Passed! - Failed: 0, Passed: 45, Total: 45
+
+FULL SUITE (dotnet build VyralBot.sln: succeeded, 0 errors; dotnet test VyralBot.sln):
+  Two full runs post-fix: 2720 passed, 3 skipped, 2 failed each run — DIFFERENT
+  timing-sensitive failures per run (run 1: TwitchCounterDisposeRaceTests;
+  run 2: Wave17bStreamLiveTriggerTests + TwitchReconnectSingleFlightTests).
+  All of those classes pass isolated (31/31 for the run-2 pair; TwitchCounter
+  class passed in the 47-test related run).
+  Baseline check with the fix stashed (2720 total, i.e. without the 5 new tests):
+  2713 passed, 4 failed — again different timing tests
+  (TwitchReconnectSingleFlight, ObsWebSocketClient auto-reconnect,
+  DiscordChatStoreBoundedChannel order, RestreamWave4 engine).
+  Conclusion: pre-existing full-suite parallel-load flakiness in this
+  environment, unrelated to this change; no currency/rewards test failed
+  in any full run.
