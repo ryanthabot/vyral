@@ -8,7 +8,7 @@ Vyral runs a small ASP.NET Core (Kestrel) web server inside the desktop process,
 
 - **Kick webhooks** — channel events (follows, subscriptions, moderation, stream metadata) delivered from Kick's servers to `{public-url}/webhooks/kick`. This is the only platform that needs inbound webhooks: Twitch uses an outbound EventSub WebSocket and YouTube polls the API.
 - **Browser-source audio** — the server hosts `audio.html` and the `/sounds/*` files plus a `/audio-ws` WebSocket, so OBS (or any browser) can play event sounds on the stream. See [Browser Sources](../stream-tools/browser-sources.md).
-- **Health endpoint** — `GET /webhooks/health` returns a simple JSON status payload; it is loopback-only (the TEST HEALTH button opens the loopback URL, and the public tunnel hostname intentionally cannot reach it — see the tunnel host gate under [What you get once it runs](#what-you-get-once-it-runs)).
+- **Health endpoint** — `GET /webhooks/health` returns a simple JSON status payload; it is loopback-only (the TEST HEALTH button opens the loopback URL whenever the local server is running, tunnel up or not — it is not gated on a tunnel URL existing (issue #166) — and tunneled/forwarded requests intentionally cannot reach it; see the tunnel host gate under [What you get once it runs](#what-you-get-once-it-runs)).
 - **Control API** — a minimal, read-mostly JSON API under `/api` for community tools and streamer dashboards: live status, today's event counts, the app version, and a way to fire a test event over HTTP. Token-gated (see [The Control API](#the-control-api)).
 
 The whole stack is managed from **Settings → API & Webhooks** and one prerequisite: the 4-step **Ngrok Setup Wizard**.
@@ -35,7 +35,7 @@ Three cards (plus a static "About Webhook Infrastructure" card):
 **Webhook Server.** START / STOP buttons, a status dot and text, the current public URL, and two helpers:
 
 - **COPY URL** — copies the tunnel URL to the clipboard.
-- **TEST HEALTH** — opens `http://localhost:{port}/webhooks/health` in your browser to verify the local server (the health endpoint is loopback-only; the tunnel hostname intentionally gets a 403 there).
+- **TEST HEALTH** — opens `http://localhost:{port}/webhooks/health` in your browser to verify the local server (the health endpoint is loopback-only; tunneled/forwarded requests intentionally get a 403 there).
 - **STOP is blocked while features depend on the server.** If Kick webhooks are enabled, stopping is refused and the card lists the active dependencies. Disable the webhooks first (in the [Kick settings](overview.md)), then stop.
 
 **Server Configuration.**
@@ -53,7 +53,7 @@ Edits to the Authentication Token here **persist** (fixed 2026-08-15): Save call
 
 - **Kick webhook events** start arriving. Enable the webhooks toggle in the Kick settings page (Settings → Platforms → Kick); it requires the server to be running, a stored Kick access token, and your Kick user ID. Once enabled, the server cannot be stopped until you disable them again.
 - **Browser-source audio** — `http://localhost:5000/audio.html` becomes usable as an OBS browser source for event sounds (volume honored); see [Audio Settings](../stream-tools/audio.md) and [Sounds](../stream-tools/sounds.md).
-- **A contained tunnel** — ngrok forwards the whole local port, but a tunnel-host gate in the embedded server only lets the public hostname reach the two authenticated branches: `/webhooks/kick` (RSA signature) and `/api` (Bearer token). Everything else — the health endpoint, overlay pages, `/sounds/*`, `/audio-ws`, `/chatfeed/data`, `/songs/*` — answers 403 to tunnel-host requests and keeps working normally from `localhost`.
+- **A contained tunnel** — ngrok forwards the whole local port, but a tunnel-host gate in the embedded server treats any request carrying a non-empty `X-Forwarded-For`/`X-Forwarded-Host`/`X-Forwarded-Proto` header as tunneled **regardless of Host** (issue #166: ngrok appends `X-Forwarded-For` to every tunneled request, so forwarding headers can only demote a request, never upgrade it to loopback — a spoofed `Host: localhost` arriving through the tunnel is still gated, and a direct loopback client sending such a header merely fails closed). Tunneled requests may therefore only reach the two authenticated branches: `/webhooks/kick` (RSA signature) and `/api` (Bearer token). Everything else — the health endpoint, overlay pages, `/sounds/*`, `/audio-ws`, `/chatfeed/data`, `/songs/*` — answers 403 to tunneled requests and keeps working normally from `localhost` (plain loopback requests without forwarding headers pass untouched).
 - **Auto-reconnect on launch** — with Auto-start on Launch enabled, each start of Vyral brings the whole stack up automatically during profile load.
 - **Automatic Kick webhook healing on URL rotation** — if the free-plan tunnel URL changes, the coordinator refreshes the Kick token if needed and resubscribes the webhooks to the new URL (fixed 2026-08-15); the manual off/on toggle is only the fallback if that fails.
 
@@ -124,7 +124,7 @@ The full internals — middleware order, signature validation, subscription orch
 | [WebServerService.cs](../../src/VyralBot.Api/Services/WebServerService.cs) | The embedded Kestrel host: controllers, validation middleware, static files, `/audio-ws` |
 | [ApiController.cs](../../src/VyralBot.Api/Controllers/ApiController.cs) | Control API routes: `/api/status`, `/api/stats/today`, `/api/version`, `POST /api/events/test` |
 | [ControlApiAuthMiddleware.cs](../../src/VyralBot.Api/Middleware/ControlApiAuthMiddleware.cs) | Fail-closed Bearer gate for every `/api` path (token = webhook token, fixed-time compare, 16 KB body cap) |
-| [TunnelHostGateMiddleware.cs](../../src/VyralBot.Api/Middleware/TunnelHostGateMiddleware.cs) | Tunnel-host containment: non-loopback Host reaches only `/webhooks/kick` + `/api`, 403 everything else (issue #86) |
+| [TunnelHostGateMiddleware.cs](../../src/VyralBot.Api/Middleware/TunnelHostGateMiddleware.cs) | Tunnel-host containment: any request carrying a non-empty `X-Forwarded-For`/`X-Forwarded-Host`/`X-Forwarded-Proto` header is treated as tunneled regardless of `Host` (forwarding headers can only demote, never upgrade to loopback; a direct loopback client sending such a header fails closed) and may only reach `/webhooks/kick` + `/api`, 403 everything else; plain loopback `Host` without forwarding headers passes untouched (issues #86, #166) |
 | [ControlApiStatusService.cs](../../src/VyralBot.Api/Services/ControlApiStatusService.cs) | Builds the `/api/status` payload: uptime, platform/OBS/restream state, viewer counts |
 | [TestEventPublisher.cs](../../src/VyralBot.Integrations/Testing/TestEventPublisher.cs) | The 17 canned test-event payloads — shared by the Event Testing page and the control API |
 
