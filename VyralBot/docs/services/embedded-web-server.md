@@ -138,20 +138,22 @@ KickWebhookValidationMiddleware → controllers → `/audio-ws` map.
   connecting to `ws://localhost:<port>/audio-ws`.
 - Max 16 concurrent clients (503 beyond) — one-way broadcast only
   (`AudioWebSocketBroadcaster`); incoming frames are read and discarded.
-- Broadcast-delegate lifecycle (issues #257/#276): start installs the static
+- Broadcast-delegate lifecycle (issues #257/#276/#289): start installs the static
   `AudioWebSocketBroadcaster.BroadcastAsync` delegate over this instance's
   client set; stopping (or a failed start that got as far as installing it)
-  uninstalls it via `ClearBroadcast(...)` alongside `ResetClientCount()`, so
+  uninstalls it via `ClearBroadcast(...)`, so
   `SoundService` takes its null-delegate warning path instead of awaiting a
   stale closure over the disposed app instance's sockets. The clear only
   applies if the slot still holds this instance's delegate, and it is a
   single atomic compare-exchange (#276), so a concurrent restart's newer
   delegate can never be cleared by a losing clearer. Every exit path
-  uninstalls: the run task's own finally (crash/fault/lifetime stop, before
-  `_isRunning` flips false, resetting the count only when its clear owned
-  the slot), `StopAsync` — including its not-running path, which now only
-  bails when there is nothing left to tear down — and a failed start. The
-  next successful start installs a fresh delegate over the new client set.
+  uninstalls and resets the client count only when its own clear owned the
+  slot (#289) — a losing clearer leaves a newer instance's count untouched:
+  the run task's own finally (crash/fault/lifetime stop, before
+  `_isRunning` flips false), `StopAsync` — including its not-running path,
+  which now only bails when there is nothing left to tear down — and a
+  failed start. The next successful start installs a fresh delegate over
+  the new client set.
 - No per-profile scoping: the host serves the active profile's sounds; profiles
   are isolated at process level (one profile per running app instance).
 
