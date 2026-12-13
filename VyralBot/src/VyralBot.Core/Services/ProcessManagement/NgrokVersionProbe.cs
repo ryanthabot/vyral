@@ -20,18 +20,21 @@ namespace VyralBot.Core.Services.ProcessManagement;
 ///   ("ngrok version"); mere non-empty output from a broken binary is not
 ///   enough. <see cref="IsInstalled"/> additionally honours a readable
 ///   ExitCode when available (NgrokService's original precedence).
-/// - All waits are bounded: 5s for process exit (shared deadline), the
-///   remainder of that deadline for the post-exit drain, and a 2s
-///   teardown observation after a kill.
+/// - All waits are bounded: 5s for process exit (shared deadline), a
+///   short grace for the post-exit drain, and a 2s teardown observation
+///   after killing a hung probe.
 ///
-/// Latency fix (#152 item 1): once the process has exited AND the version
-/// line has been captured, the post-exit drain no longer waits out the
-/// whole remaining deadline — a grandchild holding the inherited pipe
-/// open would otherwise stretch every probe to ~7s (5s drain + 2s
-/// teardown). The drain gets a short grace instead; hang protection is
-/// unchanged because the exit wait itself is still bounded by the 5s
-/// budget and a probe that never printed the version line still waits
-/// the full drain deadline.
+/// Latency fix (#152 item 1, completed by #224): once the process has
+/// exited, the post-exit drain no longer waits out the whole remaining
+/// deadline — a grandchild holding the inherited pipe open would
+/// otherwise stretch every probe to ~7s (5s drain + 2s teardown). The
+/// drain gets a short grace instead, whether or not the version line
+/// was captured: anything the exited process wrote before exiting
+/// flushes into the buffer during the grace, and more bytes cannot turn
+/// a non-version stdout into the installed signal (stderr is never a
+/// signal). Hang protection is unchanged because the exit wait itself
+/// is still bounded by the 5s budget, and a probe that never exits is
+/// still killed via the manager and owes its teardown observation.
 /// </summary>
 public static class NgrokVersionProbe
 {
@@ -42,22 +45,30 @@ public static class NgrokVersionProbe
     private static readonly TimeSpan ProbeBudget = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Poll interval for the post-exit drain: the version-line check
-    /// re-runs between slices, so a pump continuation delayed by load
-    /// cannot miss the early exit the way a single fixed settle window
-    /// could. A healthy probe reaches EOF inside the first slice.
+    /// First post-exit drain slice: a healthy probe reaches EOF inside
+    /// it (the pipe closes on exit), so no grace is spent at all. If the
+    /// pumps are still open after the slice the pipe is being held by a
+    /// grandchild, and the drain stops after
+    /// <see cref="DrainGraceAfterExit"/> instead of polling to the deadline.
     /// </summary>
     private static readonly TimeSpan DrainPollInterval = TimeSpan.FromMilliseconds(100);
 
     /// <summary>
-    /// Post-exit drain grace once the version line has been captured: long
-    /// enough for trailing pipe data written before exit to flush into the
-    /// buffer, short enough that a grandchild holding the pipe open cannot
-    /// stretch the probe toward the old ~7s wall-clock.
+    /// Post-exit drain grace once the process has exited but a grandchild
+    /// still holds the inherited pipe open: long enough for trailing pipe
+    /// data written before exit to flush into the buffer, short enough
+    /// that the held pipe cannot stretch the probe toward the old ~7s
+    /// wall-clock. Applies whether or not the version line was captured
+    /// (#224): the process has exited, so no later byte can change the
+    /// verdict.
     /// </summary>
-    private static readonly TimeSpan DrainGraceAfterVersionSeen = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan DrainGraceAfterExit = TimeSpan.FromMilliseconds(500);
 
-    /// <summary>Bounded observation of the pumps after a kill (teardown grace).</summary>
+    /// <summary>
+    /// Bounded observation of the pumps after killing a HUNG probe
+    /// (teardown grace). The post-exit path does not owe this: the
+    /// process already exited, so the short drain grace applies instead.
+    /// </summary>
     private static readonly TimeSpan TeardownGrace = TimeSpan.FromSeconds(2);
 
     /// <summary>
@@ -156,40 +167,34 @@ public static class NgrokVersionProbe
         // Bound the post-exit drain. EOF normally arrives with process
         // exit, but a grandchild that inherited the pipe and outlives
         // ngrok would otherwise hold the reads open — the old code waited
-        // out the full remaining deadline plus teardown (~7s total) even
-        // when the version line was already captured (#152). So poll in
-        // short slices: a healthy probe EOFs inside the first slice; once
-        // a slice expires with the version line in hand (the pipe is being
-        // held, not merely slow), stop waiting after a short grace instead
-        // of burning the whole deadline. A probe that produced no version
-        // line keeps polling until the shared deadline, preserving the
-        // #104 bound exactly. Polling (rather than one fixed settle) keeps
-        // the early exit reliable when pump continuations are delayed by
-        // load, since the exit notification can win the race against them.
+        // out the full remaining deadline plus teardown (~7s total).
+        // #152 shortened this only once the version line had been
+        // captured; #224 bounds the no-version case the same way: the
+        // process has exited, so after one short slice the still-open
+        // pumps mean the pipe is being held, not merely slow. Trailing
+        // data written before exit flushes into the buffer during the
+        // grace below (the snapshot after this block picks it up), and
+        // no later byte can change the verdict — a non-version stdout
+        // never becomes the installed signal and stderr is never one.
+        // The exit wait above keeps the full 5s budget for a genuinely
+        // hung probe (killed via the manager, with its teardown
+        // observation), so hang protection is unchanged.
         var pumps = Task.WhenAll(outputPump, errorPump);
-        while (!pumps.IsCompleted)
+        if (!pumps.IsCompleted)
         {
             var remaining = deadline - DateTime.UtcNow;
-            if (remaining <= TimeSpan.Zero)
+            var drained = false;
+            if (remaining > TimeSpan.Zero)
+            {
+                var slice = remaining < DrainPollInterval ? remaining : DrainPollInterval;
+                drained = await DrainWaitAsync(pumps, slice).ConfigureAwait(false);
+            }
+
+            if (!drained)
             {
                 await KillQuietlyAsync(processManager, pid).ConfigureAwait(false);
                 await ObserveQuietlyAsync(
-                    TeardownGrace, outputPump, errorPump).ConfigureAwait(false);
-                break;
-            }
-
-            var slice = remaining < DrainPollInterval ? remaining : DrainPollInterval;
-            if (await DrainWaitAsync(pumps, slice).ConfigureAwait(false))
-            {
-                break;
-            }
-
-            if (ContainsVersionSignal(Snapshot(stdoutBuffer, bufferLock)))
-            {
-                await KillQuietlyAsync(processManager, pid).ConfigureAwait(false);
-                await ObserveQuietlyAsync(
-                    DrainGraceAfterVersionSeen, outputPump, errorPump).ConfigureAwait(false);
-                break;
+                    DrainGraceAfterExit, outputPump, errorPump).ConfigureAwait(false);
             }
         }
 
