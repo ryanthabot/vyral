@@ -71,6 +71,15 @@ public sealed class WebhookLightsClient(
             }, ct).ConfigureAwait(false);
             return "Webhook light flash triggered.";
         }
+        // Caller cancellation propagates (issue #309): collapsing it into a
+        // failure string would break LightsServiceAdapter's documented
+        // run-cancellation propagation. An HttpClient timeout surfaces as
+        // OCE with the caller's token NOT cancelled, so it still falls
+        // through to the generic failure string below.
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             return $"❌ Webhook light flash failed: {SafeFailureReason(ex, url, token)}";
@@ -88,6 +97,11 @@ public sealed class WebhookLightsClient(
             await PostAsync(uri, token, new Dictionary<string, object?> { ["action"] = on ? "on" : "off" }, ct)
                 .ConfigureAwait(false);
             return on ? "💡 Lights on." : "💡 Lights off.";
+        }
+        // Caller cancellation propagates (issue #309) — see FlashAsync.
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -186,10 +200,17 @@ public sealed class WebhookLightsClient(
             var text = encoding.GetString(bytes, offset, bytes.Length - offset);
             return text.Length > MaxErrorBodyChars ? text[..MaxErrorBodyChars] : text;
         }
+        // Caller cancellation propagates (issue #309): returning null here
+        // would turn a cancelled run into a "500 alone" failure string two
+        // frames up, breaking the adapter's cancellation contract.
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception)
         {
-            // A body that cannot be read (handler fault, cancellation)
-            // must not mask the numeric status: surface the status alone.
+            // A body that cannot be read (handler fault) must not mask the
+            // numeric status: surface the status alone.
             return null;
         }
     }
