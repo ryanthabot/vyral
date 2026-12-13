@@ -3,7 +3,8 @@
 File: `VyralBot/src/VyralBot.Core/Services/Security/ReasonPhraseScrubber.cs`
 (issue #189, follow-up to #178/#161; percent-encoded-space separators
 added by issue #204; `%0B`/`%0C` and double-encoded separators added by
-issue #234).
+issue #234; repeated separator runs and triple-encoded separators added
+by issue #250).
 
 ## Overview
 
@@ -39,7 +40,8 @@ with **any** separator — `=`, `:`, `;`, `,` glued to the value or spaced
 around it (`token = …`, `token: …`), the percent-encoded forms (`%3D`,
 `%3A`, `%3B`, `%2C`, either hex case, including percent-encoded characters in
 the name itself, e.g. `access%5Ftoken`), their double-encoded forms
-(`%253D`, `%253A`, `%253B`, `%252C`, #234), segment-glued forms
+(`%253D`, `%253A`, `%253B`, `%252C`, #234) and triple-encoded forms
+(`%25253D`, `%25253A`, `%25253B`, `%25252C`, #250), segment-glued forms
 (`token;VALUE`), and quoted values (`token:"…"`, `"token":"…"`). A bare
 sensitive word with no separator is **not** dropped (`Token Expired`,
 `Key Not Found` pass through), and neither is a benign colon
@@ -67,11 +69,24 @@ Issue #234 extends the encoded-whitespace set with `%0B` (vertical tab) and
 level of percent-decoding for separator detection: the double-encoded
 forms (`%2520`/`%2509`/`%250B`/`%250C` for whitespace, `%253D`/`%253A`/
 `%253B`/`%252C` for punctuation) delimit, stand alone, lead a value, and
-wrap a bare auth scheme exactly like their single-encoded forms. The
-decode step is bounded (recognised escape lengths are 3 or 5 chars; there
-is no decode loop), so triple-encoded forms stay untouched, and encoded
+wrap a bare auth scheme exactly like their single-encoded forms. Encoded
 separators between non-sensitive words (`Bad%0BRequest`, `Bad%2520Request`)
 are left unchanged.
+
+Issue #250 extends the bound by one more level — two extra re-encoding
+layers in total — and treats repeated separator runs as one separator. The
+triple-encoded forms (`%252520`/`%252509`/`%25250B`/`%25250C` for
+whitespace, `%25253D`/`%25253A`/`%25253B`/`%25252C` for punctuation)
+delimit, stand alone, lead a
+value, and wrap a bare auth scheme like their single-/double-encoded
+forms. A repeated standalone separator run (`token %3D%3D …`,
+`token %253D%253D …`, mixed single-/double-/triple-encoded or literal,
+after a bare sensitive key, after an auth scheme, or in the #205
+empty-assignment skip continuation) is one separator, so the spaced value
+after it is dropped. The decode step stays bounded (recognised escape
+lengths are 3, 5 or 7 chars; there is no decode loop), so quadruple-encoded
+forms stay untouched, and encoded separators between non-sensitive words
+(`Bad%252520Request`, `Bad%3D%3DRequest`) are left unchanged.
 
 ## Callers
 
@@ -107,6 +122,14 @@ raw echo cannot creep in.
   double-encoded (`%2520`-style, plus `%253D`-style punctuation) credential
   variant redacted (including the #205 empty-assignment continuation and
   trailing-word preservation), benign phrases unchanged.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing250Tests.cs` — #250 direct
+  helper tests: repeated standalone encoded punctuation runs
+  (`token %3D%3D …`, `token %253D%253D …`, mixed runs, after a bare key /
+  auth scheme / in the #205 continuation) and triple-encoded separators
+  (`%252520`-style whitespace, `%25253D`-style punctuation; glued, spaced,
+  standalone, leading, #205 continuation) redacted with trailing-word
+  preservation; benign repeated/triple-encoded and quadruple-encoded
+  (beyond the bound) phrases between non-sensitive words unchanged.
 
 Note: this is deliberately distinct from `CrashReport.Scrub`
 (`VyralBot.UI/Services/CrashReport.cs`), which redacts secrets from exception
