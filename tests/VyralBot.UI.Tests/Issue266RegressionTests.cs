@@ -1,4 +1,6 @@
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.RegularExpressions;
 using Xunit;
 
@@ -19,6 +21,13 @@ namespace VyralBot.UI.Tests;
 ///     <c>PlaySoundFileAsync</c>, not the pre-fix <c>AudioEvent</c> lines —
 ///     and in <c>audio.md</c> / <c>sounds.md</c> (#300), the same stale-range
 ///     follow-up for the rest of the shipped audio docs.
+///  4. (#310) Semantic pins for the <c>WebServerService.cs</c> refs: every
+///     cited range's first/last lines must contain the block-start/end code
+///     its sentence describes, and — by symbol-name search over
+///     <c>WebServerService.cs</c> rather than raw line numbers — every
+///     described symbol line must be covered by some AppDocs cited range
+///     while every cited range must contain a described symbol, so a future
+///     shift fails by name instead of silently pointing at unrelated code.
 ///
 /// The parallel-start cleanup half of #266 is pinned in
 /// <see cref="TunnelHostGateFlakeProbeTests"/>
@@ -58,6 +67,105 @@ public class Issue266RegressionTests
             docRelativePath, anchor, WebServerServiceRelativePath, "WebServerService.cs", expectedJoined);
     }
 
+    // (#310) Boundary pins: the substring-in-range checks above pass even if
+    // a cited range drifts within a wide block. These rows pin the first
+    // and last cited lines themselves to the block-start/end code each
+    // sentence describes (verified line-by-line against WebServerService.cs).
+    [Theory]
+    [InlineData("VyralBot/AppDocs/architecture/web-server.md", "Shared DI pull-through", "IEventBus", "ILoggerFactory")]
+    [InlineData("VyralBot/AppDocs/architecture/event-bus.md", "pulled into the embedded Kestrel container", "IEventBus", "IEventBus")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "via `ListenLocalhost`", "options.ListenLocalhost(port", "});")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "pulls shared services", "IEventBus", "ILoggerFactory")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "`UseStaticFiles()` serves everything", "_app.UseStaticFiles(new StaticFileOptions", "});")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "endpoint maps `/audio-ws`", "var audioClients = ", "});")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "installs its `_audioBroadcast` fan-out lambda", "_audioBroadcast = async (string message) =>", "BroadcastAsync = _audioBroadcast;")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "// src/VyralBot.Api/Services/WebServerService.cs:", "var audioClients = ", "BroadcastAsync = _audioBroadcast;")]
+    public void AppDocsWebServerServiceLineRefs_BoundariesPointAtDescribedCode(string docRelativePath, string anchor, string firstLineExpected, string lastLineExpected)
+    {
+        var doc = ReadRepoFile(docRelativePath);
+        var sourceLines = ReadRepoFile(WebServerServiceRelativePath).Split('\n');
+        var (from, to) = FindCitedRange(doc, anchor, "WebServerService.cs", docRelativePath, sourceLines.Length);
+
+        var firstLine = sourceLines[from - 1];
+        var lastLine = sourceLines[to - 1];
+        Assert.True(firstLine.Contains(firstLineExpected, StringComparison.Ordinal),
+            $"{docRelativePath} ('{anchor}') cites WebServerService.cs:{from}-{to}; first cited line does not contain '{firstLineExpected}': {firstLine.Trim()}");
+        Assert.True(lastLine.Contains(lastLineExpected, StringComparison.Ordinal),
+            $"{docRelativePath} ('{anchor}') cites WebServerService.cs:{from}-{to}; last cited line does not contain '{lastLineExpected}': {lastLine.Trim()}");
+    }
+
+    // (#310) Semantic pins, found by symbol-name search instead of trusting
+    // raw numbers: enumerate EVERY WebServerService.cs:NN ref in AppDocs,
+    // locate each described symbol's current line(s) in WebServerService.cs,
+    // and require a two-way cover — every symbol occurrence lies inside
+    // some cited range, and every cited range contains a described symbol.
+    // A future code shift therefore fails here (symbol no longer covered /
+    // stale range pointing at unrelated code) instead of drifting silently.
+    [Fact]
+    public void AppDocsWebServerServiceRefs_SemanticallyCoverDescribedSymbols()
+    {
+        var root = FindRepoRoot()
+            ?? throw new InvalidOperationException(
+                "Could not locate the repo root from " + AppContext.BaseDirectory);
+        var sourceLines = ReadRepoFile(WebServerServiceRelativePath).Split('\n');
+        var appDocsDir = Path.Combine(root, "VyralBot", "AppDocs");
+
+        var refs = new List<(string Doc, int From, int To)>();
+        foreach (var file in Directory.EnumerateFiles(appDocsDir, "*.md", SearchOption.AllDirectories))
+        {
+            var doc = File.ReadAllText(file);
+            foreach (Match match in Regex.Matches(doc, @"WebServerService\.cs:(\d+)(?:-(\d+))?"))
+            {
+                var from = int.Parse(match.Groups[1].Value);
+                var to = match.Groups[2].Success ? int.Parse(match.Groups[2].Value) : from;
+                var relative = Path.GetRelativePath(root, file);
+                Assert.True(from >= 1 && to >= from && to <= sourceLines.Length,
+                    $"{relative} cites WebServerService.cs:{from}-{to} but the file has {sourceLines.Length} lines");
+                refs.Add((relative, from, to));
+            }
+        }
+
+        Assert.True(refs.Count >= 8,
+            $"Expected at least the 8 known AppDocs WebServerService.cs refs, found {refs.Count} — enumeration must not pass vacuously (#310).");
+
+        string[] describedSymbols =
+        {
+            "options.ListenLocalhost(port",
+            "GetRequiredService<VyralBot.Core.Services.EventBus.IEventBus>()",
+            "GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>()",
+            "_app.UseStaticFiles(new StaticFileOptions",
+            "_app.Map(\"/audio-ws\"",
+            "var audioClients = ",
+            "_audioBroadcast = async (string message) =>",
+            "AudioWebSocketBroadcaster.BroadcastAsync = _audioBroadcast;",
+        };
+
+        var symbolLines = new HashSet<int>();
+        foreach (var symbol in describedSymbols)
+        {
+            var lines = sourceLines
+                .Select((line, index) => (line, index: index + 1))
+                .Where(x => x.line.Contains(symbol, StringComparison.Ordinal))
+                .Select(x => x.index)
+                .ToList();
+            Assert.True(lines.Count > 0,
+                $"Described WebServerService symbol '{symbol}' not found by name search in WebServerService.cs — docs describing it are stale (#310).");
+            foreach (var line in lines)
+            {
+                symbolLines.Add(line);
+                Assert.True(refs.Any(r => line >= r.From && line <= r.To),
+                    $"Symbol '{symbol}' is now at WebServerService.cs:{line}, which no AppDocs cited range covers — re-pin the AppDocs refs (#310 semantic pin). Cited ranges: " +
+                    string.Join(", ", refs.Select(r => $"{r.Doc}:{r.From}-{r.To}")));
+            }
+        }
+
+        foreach (var (doc, from, to) in refs)
+        {
+            Assert.True(symbolLines.Any(line => line >= from && line <= to),
+                $"{doc} cites WebServerService.cs:{from}-{to}, which contains no described WebServerService symbol — stale pin (#310).");
+        }
+    }
+
     [Theory]
     // #285: the SoundService.cs refs in browser-sources.md described the
     // pre-fix AudioEvent broadcast (lines 162-180 / 287-293 in the old file);
@@ -92,7 +200,19 @@ public class Issue266RegressionTests
     {
         var doc = ReadRepoFile(docRelativePath);
         var sourceLines = ReadRepoFile(sourceRelativePath).Split('\n');
+        var (from, to) = FindCitedRange(doc, anchor, sourceFileName, docRelativePath, sourceLines.Length);
 
+        var referenced = string.Join("\n", sourceLines[(from - 1)..to]);
+        foreach (var expected in expectedJoined.Split('|'))
+        {
+            Assert.True(referenced.Contains(expected, StringComparison.Ordinal),
+                $"{docRelativePath} ('{anchor}') cites {sourceFileName}:{from}-{to}, which does not contain '{expected}'; referenced text: {referenced}");
+        }
+    }
+
+    private static (int From, int To) FindCitedRange(
+        string doc, string anchor, string sourceFileName, string docRelativePath, int sourceLineCount)
+    {
         var anchorIndex = doc.IndexOf(anchor, StringComparison.Ordinal);
         Assert.True(anchorIndex >= 0, $"anchor '{anchor}' not found in {docRelativePath}");
 
@@ -101,15 +221,9 @@ public class Issue266RegressionTests
 
         var from = int.Parse(match.Groups[1].Value);
         var to = match.Groups[2].Success ? int.Parse(match.Groups[2].Value) : from;
-        Assert.True(from >= 1 && to >= from && to <= sourceLines.Length,
-            $"{docRelativePath} cites {sourceFileName}:{from}-{to} but the file has {sourceLines.Length} lines");
-
-        var referenced = string.Join("\n", sourceLines[(from - 1)..to]);
-        foreach (var expected in expectedJoined.Split('|'))
-        {
-            Assert.True(referenced.Contains(expected, StringComparison.Ordinal),
-                $"{docRelativePath} ('{anchor}') cites {sourceFileName}:{from}-{to}, which does not contain '{expected}'; referenced text: {referenced}");
-        }
+        Assert.True(from >= 1 && to >= from && to <= sourceLineCount,
+            $"{docRelativePath} cites {sourceFileName}:{from}-{to} but the file has {sourceLineCount} lines");
+        return (from, to);
     }
 
     private static string ReadRepoFile(string relative)
