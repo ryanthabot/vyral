@@ -196,7 +196,7 @@ public class TwitchReconnectIntentional235Tests
     // ------------------------------------------------------------------
 
     [Fact]
-    public async Task OnDisconnected_IntentionalDisconnectRacingLoopStart_NoReconnectLoopRuns()
+    public void OnDisconnected_IntentionalDisconnectRacingLoopStart_NoReconnectLoopRuns()
     {
         var logger = new CapturingLogger235<TwitchService>();
         var service = CreateService(logger);
@@ -232,8 +232,17 @@ public class TwitchReconnectIntentional235Tests
             Assert.Equal(0, GetLoopRunning(service));
 
             // No loop was dispatched: no "attempting" line, no attempt.
+            // No settle wait needed (#228/#322): the caller thread has been
+            // joined, so OnDisconnected has returned and its dispatch
+            // decision is final. "Attempting to reconnect" is logged
+            // synchronously on that thread immediately after a successful
+            // TryBeginReconnectLoop, before the Task.Run dispatch — so its
+            // absence (with the fresh source cancelled/disposed and the
+            // slot released above) proves no loop was ever dispatched, and
+            // "Reconnection attempt" (only logged inside ReconnectAsync)
+            // cannot appear later. Same synchronous-final shape as
+            // TwitchReconnectSingleFlightTests (#294).
             Assert.Equal(0, logger.CountContaining("Attempting to reconnect"));
-            await Task.Delay(300);
             Assert.Equal(0, logger.CountContaining("Reconnection attempt"));
         }
         finally
@@ -281,8 +290,14 @@ public class TwitchReconnectIntentional235Tests
 
             // TryBegin returned null, so the caller took the single-flight
             // early-out instead of dispatching a refresh loop.
+            // No settle wait needed (#228/#322): the caller thread has been
+            // joined, so OnAuthenticationFailed has returned and the
+            // "already in progress" line above is only logged on the
+            // begin==null branch — proof, synchronous with the return, that
+            // no refresh Task.Run was dispatched. "Refreshing Twitch access
+            // token" is only logged at the top of RefreshAndReconnectAsync,
+            // which runs solely when dispatched, so it cannot appear later.
             Assert.Equal(1, logger.CountContaining("already in progress - ignoring authentication failure"));
-            await Task.Delay(300);
             Assert.Equal(0, logger.CountContaining("Refreshing Twitch access token"));
         }
         finally
