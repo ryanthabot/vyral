@@ -41,10 +41,19 @@ immediately before reporting running (a start that was suspended at
 readiness while `Dispose` flipped the flag, or whose token was
 cancelled after `ApplicationStarted`, falls into the teardown/false
 path instead of returning true), and both host disposals
-(failed-start teardown and stop) are bounded to 5 s with a warning
-log, matching the run-task waits, so a hung host disposal cannot
-hold the lifecycle gate and block every queued Start/Stop/Dispose
-forever. Start/stop honesty round (issue #366): the already-running
+(failed-start teardown and stop) are bounded with a warning
+log, so a hung host disposal cannot hold the lifecycle gate and
+block every queued Start/Stop/Dispose forever. Gate-hold cap
+(issue #396): `Dispose` completes a shutdown signal before queueing
+behind the gate, so a start parked in the readiness race before
+`ApplicationStarted` wakes promptly (returns `false` through the
+normal teardown) instead of out-waiting the tokenless 15 s delay
+while holding the gate; and each teardown site (failed-start and
+stop) runs its run-task wait and host disposal against ONE shared
+5 s deadline rather than stacking two sequential 5 s bounds,
+abandoning whatever has not settled by the deadline to the
+pending-disposal tracking below — worst-case gate hold drops from
+~25 s to one teardown budget. Start/stop honesty round (issue #366): the already-running
 coalesce is port-aware — the same explicit port (or `0`, any port)
 still coalesces `true`, but a different explicit port returns honest
 `false` instead of true over the wrong port; out-of-range ports

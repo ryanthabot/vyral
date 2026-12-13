@@ -69,6 +69,20 @@ public class WebServerService : IDisposable
     // pending disposal (or a start) on port B — the former single global
     // slot lost A's tracking the moment B timed out too.
     private readonly Dictionary<int, Task> _pendingDisposals = new();
+    // Shutdown signal (issue #396): Dispose completes this FIRST (with the
+    // _disposed flip, before queueing its teardown behind the gate), so a
+    // start parked in the readiness race before ApplicationStarted wakes
+    // promptly instead of out-waiting the tokenless 15s delay while holding
+    // the gate. RunContinuationsAsynchronously: signalling never runs the
+    // parked start's continuation inline on the disposing thread.
+    private readonly TaskCompletionSource _shutdownSignal =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // Single total teardown budget (issue #396): the run-task wait and the
+    // host disposal at BOTH teardown sites (failed-start and stop) share
+    // this one deadline instead of each spending its own 5s bound
+    // sequentially under the lifecycle gate. Whatever remains unsettled at
+    // the deadline is abandoned to the pending-disposal tracking above.
+    private static readonly TimeSpan TeardownBudget = TimeSpan.FromSeconds(5);
 
     public bool IsRunning => _isRunning;
     public int Port => _currentPort;
@@ -688,10 +702,22 @@ public class WebServerService : IDisposable
             }, runToken);
             _runTask = runTask;
 
+            // The shutdown signal races alongside (issue #396): Dispose
+            // flips _disposed and completes _shutdownSignal BEFORE queueing
+            // its teardown behind this gate, so a start parked here before
+            // ApplicationStarted wakes promptly and falls into the same
+            // teardown/false path below instead of holding the gate for the
+            // full 15s delay (queued Stop/Dispose wait behind it).
             var startup = await Task.WhenAny(
                 started.Task,
                 runTask,
+                _shutdownSignal.Task,
                 Task.Delay(TimeSpan.FromSeconds(15))).ConfigureAwait(false);
+            if (startup == _shutdownSignal.Task)
+            {
+                throw new InvalidOperationException(
+                    "Web server start aborted because the service was disposed while waiting for the host to start listening.");
+            }
             if (startup == runTask && !started.Task.IsCompletedSuccessfully)
             {
                 throw new InvalidOperationException(
@@ -750,20 +776,26 @@ public class WebServerService : IDisposable
             // fields point at is what let a loser's teardown kill the
             // winning generation under overlapping starts.
             try { cts?.Cancel(); } catch { }
+            // One total teardown budget (issue #396): the run-task wait and
+            // the host disposal share this single deadline instead of
+            // stacking two 5s bounds sequentially under the gate (the gate
+            // was held up to ~25s worst case with the readiness park).
+            var teardownDeadline = DateTime.UtcNow + TeardownBudget;
             if (runTask != null)
             {
-                try { await runTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
+                try { await runTask.WaitAsync(RemainingTeardownBudget(teardownDeadline)).ConfigureAwait(false); } catch { }
             }
 
             if (app != null)
             {
-                // Bounded (issue #347) and pending-tracked (issue #366):
-                // this teardown runs under the lifecycle gate, so a hung
-                // host disposal must not hold it forever; on timeout the
-                // abandoned disposal is tracked instead of vanishing —
-                // its eventual fault is observed/logged and a same-port
-                // restart is refused while it may still hold the listener.
-                await DisposeAppBoundedAsync(app, port, "failed-start teardown").ConfigureAwait(false);
+                // Bounded (issue #347) against the shared deadline and
+                // pending-tracked (issue #366): this teardown runs under
+                // the lifecycle gate, so a hung host disposal must not hold
+                // it forever; on timeout the abandoned disposal is tracked
+                // instead of vanishing — its eventual fault is
+                // observed/logged and a same-port restart is refused while
+                // it may still hold the listener.
+                await DisposeAppBoundedUntilAsync(app, port, "failed-start teardown", teardownDeadline).ConfigureAwait(false);
             }
 
             try { cts?.Dispose(); } catch { }
@@ -970,10 +1002,17 @@ public class WebServerService : IDisposable
             // deadlocks (Host.StopAsync is not re-entrant).
             try { cts?.Cancel(); } catch { }
 
+            // One total teardown budget (issue #396): the run-task wait and
+            // the host disposal below share this single deadline instead of
+            // stacking two 5s bounds sequentially under the gate (~10s),
+            // even though a timed-out disposal can be abandoned safely to
+            // the pending-disposal machinery (issue #366).
+            var teardownDeadline = DateTime.UtcNow + TeardownBudget;
+
             // Wait for RunAsync to finish its internal shutdown
             if (runTask != null)
             {
-                try { await runTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+                try { await runTask.WaitAsync(RemainingTeardownBudget(teardownDeadline)).ConfigureAwait(false); }
                 catch (TimeoutException)
                 {
                     _logger.LogWarning("Web server RunAsync did not complete within timeout");
@@ -982,16 +1021,17 @@ public class WebServerService : IDisposable
             }
 
             // Dispose releases Kestrel listeners. Safe to call after RunAsync completes.
-            // Bounded (issue #347) and pending-tracked (issue #366): this
-            // stop runs under the lifecycle gate, so a hung host disposal
-            // must not hold it forever; on timeout the abandoned disposal
-            // is tracked (fault observed, same-port restart refused) and
-            // does NOT get the clean unconditional 'Web server stopped'
-            // below — the listener may still be held.
+            // Bounded (issue #347) against the shared deadline and
+            // pending-tracked (issue #366): this stop runs under the
+            // lifecycle gate, so a hung host disposal must not hold it
+            // forever; on timeout the abandoned disposal is tracked (fault
+            // observed, same-port restart refused) and does NOT get the
+            // clean unconditional 'Web server stopped' below — the listener
+            // may still be held.
             var disposalSettled = true;
             if (app != null)
             {
-                disposalSettled = await DisposeAppBoundedAsync(app, currentPort, "stop").ConfigureAwait(false);
+                disposalSettled = await DisposeAppBoundedUntilAsync(app, currentPort, "stop", teardownDeadline).ConfigureAwait(false);
             }
 
             if (disposalSettled)
@@ -1050,6 +1090,25 @@ public class WebServerService : IDisposable
     // faulted — a fault is logged), false when it is still pending.
     private async Task<bool> DisposeAppBoundedAsync(WebApplication app, int port, string context)
     {
+        // Standalone bounded disposal (one full teardown budget); the two
+        // under-gate teardown sites call the deadline variant so their
+        // run-task wait and this disposal share ONE budget (issue #396).
+        return await DisposeAppBoundedUntilAsync(
+            app, port, context, DateTime.UtcNow + TeardownBudget).ConfigureAwait(false);
+    }
+
+    // Time left until a teardown deadline, clamped at zero: WaitAsync
+    // throws for negative spans other than the infinite sentinel, and an
+    // expired deadline must mean "time out immediately" (the disposal is
+    // then abandoned to pending tracking), never an exception (issue #396).
+    private static TimeSpan RemainingTeardownBudget(DateTime teardownDeadline)
+    {
+        var remaining = teardownDeadline - DateTime.UtcNow;
+        return remaining < TimeSpan.Zero ? TimeSpan.Zero : remaining;
+    }
+
+    private async Task<bool> DisposeAppBoundedUntilAsync(WebApplication app, int port, string context, DateTime teardownDeadline)
+    {
         // Key pending tracking (and the logs below) by the port actually
         // bound, not the requested one: an ephemeral start requested 0
         // but holds its bound listener port (issue #377 def 2).
@@ -1058,7 +1117,7 @@ public class WebServerService : IDisposable
         var disposalTask = app.DisposeAsync().AsTask();
         try
         {
-            await disposalTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            await disposalTask.WaitAsync(RemainingTeardownBudget(teardownDeadline)).ConfigureAwait(false);
             return true;
         }
         catch (TimeoutException)
@@ -1191,6 +1250,11 @@ public class WebServerService : IDisposable
         // down (issue #311). A start queued on the gate at that point
         // drains through it and observes _disposed, failing cleanly.
         Volatile.Write(ref _disposed, true);
+        // Wake a start parked in the readiness race (issue #396): without
+        // this it cannot observe _disposed until ApplicationStarted, the
+        // run task, or the 15s delay wins — while this teardown queues
+        // behind the very gate that start holds.
+        _shutdownSignal.TrySetResult();
         // Every Dispose call funnels through the gate-serialized stop
         // (a repeat/concurrent call no-ops in the core once drained).
         try { StopAsyncViaGate().GetAwaiter().GetResult(); }

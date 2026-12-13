@@ -441,12 +441,14 @@ public class Issue347WebServerTerminationTests
     // ------------------------------------------------------------------
     // 3b. Source pin: BOTH disposal sites (failed-start teardown and
     // StopAsyncCore) route through the shared bounded-disposal routine,
-    // which bounds app.DisposeAsync() with WaitAsync(~5s), logs a warning
-    // on timeout, and tracks the abandoned task so its eventual fault is
-    // observed (issue #366 extracted the routine from the two per-site
-    // awaits so the timeout/pending/fault behaviour is also pinned
-    // behaviourally at both sites — see Issue366 tests; the original
-    // per-site "await app.DisposeAsync" shape is gone).
+    // which bounds app.DisposeAsync() against a deadline (a single ~5s
+    // total teardown budget shared with the run-task wait since issue
+    // #396; the standalone DisposeAppBoundedAsync wrapper grants one full
+    // budget), logs a warning on timeout, and tracks the abandoned task
+    // so its eventual fault is observed (issue #366 extracted the routine
+    // from the two per-site awaits so the timeout/pending/fault behaviour
+    // is also pinned behaviourally at both sites — see Issue366 tests; the
+    // original per-site "await app.DisposeAsync" shape is gone).
     // ------------------------------------------------------------------
 
     [Fact]
@@ -459,13 +461,13 @@ public class Issue347WebServerTerminationTests
         Assert.True(helper >= 0, "bounded-disposal helper DisposeAppBoundedAsync not found");
         var helperBody = source.Substring(helper, Math.Min(3000, source.Length - helper));
         Assert.Contains("app.DisposeAsync().AsTask()", helperBody);
-        Assert.Contains("WaitAsync(TimeSpan.FromSeconds(5))", helperBody);
+        Assert.Contains("WaitAsync(RemainingTeardownBudget(teardownDeadline))", helperBody);
         Assert.Contains("LogWarning", helperBody);
         Assert.Contains("TrackPendingDisposal(disposalTask, port)", helperBody);
 
-        var callSites = FindAll(source, "DisposeAppBoundedAsync(app,");
+        var callSites = FindAll(source, "DisposeAppBoundedUntilAsync(app,");
         Assert.True(callSites.Count >= 2,
-            $"expected at least 2 DisposeAppBoundedAsync call sites (failed-start teardown + stop), found {callSites.Count}");
+            $"expected at least 2 DisposeAppBoundedUntilAsync call sites (failed-start teardown + stop), found {callSites.Count}");
     }
 
     // ------------------------------------------------------------------
