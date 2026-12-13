@@ -23,9 +23,9 @@ remain as belt-and-braces (a second clear is harmless).
 
 ## Registrants (primary seam + belt-and-braces bus subscription)
 - `StreamEffectsConfigService` (`VyralBot.UI`) — drops the 250ms provider TTL cache via `InvalidateCaches()` (issue #382/#389; pre-fix stale window bounded only by the TTL).
-- `CurrencyService` — settings cache, unified-target/config caches, chat-activity stamps, first-chat-bonus set (pre-fix backstops: 5min / 60s / 30s TTLs). Issue #395: invalidation bumps a generation stamp first; fills started pre-switch (settings load, unified-config read, unified-target resolution, stamp writes) check the stamp at write time and discard instead of recaching the old profile's values.
+- `CurrencyService` — settings cache, unified-target/config caches, chat-activity stamps, first-chat-bonus set (pre-fix backstops: 5min / 60s / 30s TTLs). Issue #395: invalidation bumps a generation stamp first; fills started pre-switch (settings load, unified-config read, unified-target resolution, stamp writes) check the stamp at write time and discard instead of recaching the old profile's values. Issue #413: the check and the write are atomic — every guarded write re-checks the generation inside `_profileCacheLock`, and the bump+clear runs under the same lock, so a fill can no longer slip a stale-generation value in between a concurrent switch's check and assignment.
 - `WatchtimeService` — per-viewer activity stamps (pre-fix: a lagged switch could suppress the new profile's first persist for up to the 1-minute persist interval).
-- `ChatEventSettingsService` — settings dictionary (pre-fix: **no TTL backstop** — a lagged/dropped switch event served previous-profile settings indefinitely; worst case of the pattern). Issue #395: the clear is non-blocking on the switch thread — it bumps a generation, tries the cache lock without waiting, and defers the dictionary clear to a background task when a load holds the lock; in-flight fills stamped with the old generation discard and retry against the new profile.
+- `ChatEventSettingsService` — settings dictionary (pre-fix: **no TTL backstop** — a lagged/dropped switch event served previous-profile settings indefinitely; worst case of the pattern). Issue #395: the clear is non-blocking on the switch thread — it bumps a generation, tries the cache lock without waiting, and defers the dictionary clear to a background task when a load holds the lock; in-flight fills stamped with the old generation discard and retry against the new profile. Issue #413: the deferral is queued only when a cache load actually held the lock at switch time (tracked load-hold state), and the deferred task clears only a still-generation-stale dictionary — a switch raced by a brief non-load holder (or a clear landing after the post-switch reload) no longer wipes the new profile's cache and forces a spurious reload.
 - `SoundService` — re-points its per-profile sounds-directory pointer (`_soundsDirectory`, volatile) via `RefreshSoundsDirectory()` (issue #395; previously bus-only, so a lagged/dropped switch event kept serving the previous profile's sound library).
 
 Deliberately NOT registered: `MainViewModel` (its switch handler is the
@@ -55,3 +55,12 @@ profile B; SoundService: registry invalidation (no bus delivery)
 re-points the sounds directory; CurrencyService: pre-switch settings and
 unified-config/resolution fills completing post-switch do not recache
 profile A.
+
+`tests/VyralBot.UI.Tests/Issue413ProfileSwitchAtomicityTests.cs` (issue
+#413) — CurrencyService: generation-bump and every guarded cache write
+sit inside `_profileCacheLock` (source pin), and concurrent fills racing
+repeated switches never leave previous-profile settings cached after
+quiesce (stress invariant); ChatEventSettingsService: a switch with no
+load in flight (non-load holder) and a switch with a held load both serve
+the new profile with exactly one post-switch reload — no spurious reload
+from an unconditional deferred clear (behavioural pins + source pin).

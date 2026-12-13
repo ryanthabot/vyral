@@ -26,6 +26,13 @@ public class ChatEventSettingsService : IChatEventSettingsService
     // _cacheLock; -1 means "nothing loaded".
     private long _cacheGeneration;
     private long _loadedGeneration = -1;
+    // Issue #413: 1 while a cache LOAD (EnsureCacheLoadedAsync's fill,
+    // which holds _cacheLock across the data read) is in flight. Only a
+    // held load justifies queueing the deferred dictionary clear at switch
+    // time; a brief non-load holder (reader/save/delete section) does not —
+    // the generation bump alone is authoritative there (reads refuse to
+    // serve a stale-generation dictionary and reload, overwriting it).
+    private int _cacheLoadInProgress;
 
     public ChatEventSettingsService(IDataService dataService, ILogger<ChatEventSettingsService> logger, IEventBus eventBus,
         IProfileSwitchCacheRegistry? switchCacheRegistry = null)
@@ -80,6 +87,10 @@ public class ChatEventSettingsService : IChatEventSettingsService
                 return;
 
             await _cacheLock.WaitAsync();
+            // Issue #413: mark the load-hold before any await inside the
+            // lock so a concurrent switch can tell a held load apart from
+            // a brief reader/save section.
+            Volatile.Write(ref _cacheLoadInProgress, 1);
             try
             {
                 generation = Volatile.Read(ref _cacheGeneration);
@@ -116,6 +127,7 @@ public class ChatEventSettingsService : IChatEventSettingsService
             }
             finally
             {
+                Volatile.Write(ref _cacheLoadInProgress, 0);
                 _cacheLock.Release();
             }
         }
@@ -269,7 +281,12 @@ public class ChatEventSettingsService : IChatEventSettingsService
     /// fills discard themselves and reads reload. When the lock is free
     /// the dictionary clears right here; otherwise the clear is deferred
     /// to a background task that takes the lock when the holder releases
-    /// it (a second, harmless clear of an already-stale dictionary).
+    /// it — but only when a cache load actually held the lock (issue
+    /// #413, tracked via _cacheLoadInProgress). When a brief non-load
+    /// section holds it, no clear is queued: the generation bump alone
+    /// makes every read reload (overwriting the stale dictionary), and a
+    /// queued clear could otherwise land after that reload and wipe the
+    /// new profile's cache, forcing a spurious extra reload.
     /// </summary>
     public void InvalidateCache()
     {
@@ -277,7 +294,10 @@ public class ChatEventSettingsService : IChatEventSettingsService
 
         if (!_cacheLock.Wait(TimeSpan.Zero))
         {
-            _ = Task.Run(DeferredInvalidateCache);
+            if (Volatile.Read(ref _cacheLoadInProgress) == 1)
+            {
+                _ = Task.Run(DeferredInvalidateCache);
+            }
             return;
         }
 
@@ -299,14 +319,24 @@ public class ChatEventSettingsService : IChatEventSettingsService
             _cacheLock.Wait();
             try
             {
-                ClearCacheLocked();
+                // Issue #413: only clear a still-stale dictionary. If the
+                // post-switch reload already repopulated the cache under
+                // the current generation, clearing here would wipe the new
+                // profile's rows and force a spurious reload.
+                if (_isCacheLoaded && _loadedGeneration == Volatile.Read(ref _cacheGeneration))
+                {
+                    _logger.LogInformation("Chat event settings cache already current; skipping deferred clear");
+                }
+                else
+                {
+                    ClearCacheLocked();
+                    _logger.LogInformation("Chat event settings cache invalidated (deferred clear)");
+                }
             }
             finally
             {
                 _cacheLock.Release();
             }
-
-            _logger.LogInformation("Chat event settings cache invalidated (deferred clear)");
         }
         catch (Exception ex)
         {
