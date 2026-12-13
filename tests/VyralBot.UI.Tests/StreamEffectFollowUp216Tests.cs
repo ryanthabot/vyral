@@ -188,9 +188,12 @@ public class StreamEffectFollowUp216Tests
     public async Task Hue_SetPower_SlowPriorsThenMidBatchFailure_RestoresCorrectPriorAndCountsHonestly()
     {
         // Priors: light 1 OFF, light 2 ON, light 3 OFF. The batch asks ON;
-        // light 1 switches, light 2's PUT throws (credential-bearing), so
-        // light 1 must be restored to OFF and the counts must say so —
-        // with no secret material in the failure text.
+        // light 2's PUT throws (credential-bearing). Since issue #403 the
+        // batch PUTs run bounded-parallel, so light 3's PUT is issued
+        // concurrently with light 2's: lights 1 and 3 switch and must both
+        // be restored to OFF, and the counts must say exactly that (2 of 3
+        // switched, 2 restored, 1 not attempted) — with no secret material
+        // in the failure text.
         var handler = new SlowPriorsHueHandler(
             getDelayMs: 150,
             priorOnById: new Dictionary<string, bool> { ["1"] = false, ["2"] = true, ["3"] = false },
@@ -204,19 +207,28 @@ public class StreamEffectFollowUp216Tests
         Assert.Contains("Hue power switch failed", result, StringComparison.Ordinal);
         Assert.Contains("could not be reached", result, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Lights on.", result, StringComparison.Ordinal);
-        Assert.Contains("1 of 3", result, StringComparison.Ordinal);
-        Assert.Contains("1 restored", result, StringComparison.Ordinal);
+        Assert.Contains("2 of 3", result, StringComparison.Ordinal);
+        Assert.Contains("2 restored", result, StringComparison.Ordinal);
+        Assert.Contains("1 not attempted", result, StringComparison.Ordinal);
         AssertNoSecretMaterial(result);
 
-        // Exactly: light1 ON (switch), light2 ON (throws), light1 OFF (restore).
+        // Exactly: switch PUTs to all three lights (light 2's throws), then
+        // restore PUTs (each body's pre-batch power) to lights 1 and 3
+        // only. Concurrent issue order is not pinned — the sets are.
         var puts = handler.Puts;
-        Assert.Equal(3, puts.Count);
-        Assert.EndsWith("/lights/1/state", puts[0].Url);
-        Assert.Contains("\"on\":true", puts[0].Body);
-        Assert.EndsWith("/lights/2/state", puts[1].Url);
-        Assert.EndsWith("/lights/1/state", puts[2].Url);
-        Assert.Contains("\"on\":false", puts[2].Body);
-        Assert.DoesNotContain(handler.Puts, p => p.Url.Contains("/lights/3/", StringComparison.Ordinal));
+        Assert.Equal(5, puts.Count);
+        var switchPuts = puts.Where(p => p.Body != null && p.Body.Contains("\"on\":true", StringComparison.Ordinal)).ToList();
+        var restorePuts = puts.Where(p => p.Body == "{\"on\":false}").ToList();
+        Assert.Equal(3, switchPuts.Count);
+        Assert.Equal(
+            ["/lights/1/state", "/lights/2/state", "/lights/3/state"],
+            switchPuts.Select(p => p.Url[p.Url.IndexOf("/lights/", StringComparison.Ordinal)..])
+                .OrderBy(u => u, StringComparer.Ordinal).ToArray());
+        Assert.Equal(2, restorePuts.Count);
+        Assert.Equal(
+            ["/lights/1/state", "/lights/3/state"],
+            restorePuts.Select(p => p.Url[p.Url.IndexOf("/lights/", StringComparison.Ordinal)..])
+                .OrderBy(u => u, StringComparer.Ordinal).ToArray());
     }
 
     // ── fakes ────────────────────────────────────────────────────────────

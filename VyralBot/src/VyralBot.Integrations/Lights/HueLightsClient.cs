@@ -19,13 +19,19 @@ namespace VyralBot.Integrations.Lights;
 /// (issue #394) so a multi-light, multi-cycle flash does not stagger
 /// across sequential bridge RTTs, preserving first-in-target-order
 /// failure reporting, abort precedence and the exact restore count.
+/// The SetPower PUTs likewise run with the same bounded concurrency
+/// (issue #403) under the same abort/failure semantics, preserving the
+/// issue #191 switched/restored/not-attempted counts for the lights
+/// actually switched.
 /// Every bridge response body is read
 /// through a bounded stream copy (issue #351) so a buggy/hostile bridge
 /// cannot make the client buffer an unbounded body. Flash/SetPower return result
 /// strings for those failures — and for a cancelled caller token, which
 /// the abort poll reports as a stopped string (an
 /// <see cref="OperationCanceledException"/> from an in-flight request
-/// lands in the outer catch-all as the sanitized failure string) — rather
+/// is re-probed for an abort reason: with one it reports the stopped
+/// string, without one — e.g. an HttpClient timeout — the sanitized
+/// failure string) — rather
 /// than throwing; <see cref="GetLightsAsync"/> is the throwing member
 /// (sanitized <see cref="InvalidOperationException"/>).
 /// </summary>
@@ -70,9 +76,10 @@ public sealed class HueLightsClient(
     /// <summary>
     /// Bounded concurrency shared by the snapshot reads (the mid-SetPower
     /// priors snapshot, issue #216; the pre-flash originals snapshot,
-    /// issue #351) and — since issue #394 — the flash cycle PUTs and the
-    /// finally-restores, so bridge load on the write paths is identical
-    /// to what the snapshot reads already shipped.
+    /// issue #351), the flash cycle PUTs and finally-restores (issue
+    /// #394) and — since issue #403 — the SetPower PUTs, so bridge load
+    /// on the write paths is identical to what the snapshot reads
+    /// already shipped.
     /// </summary>
     internal const int MaxConcurrentPriorReads = 4;
 
@@ -301,11 +308,18 @@ public sealed class HueLightsClient(
     /// <summary>
     /// Batch power switch with mid-batch partial-state handling
     /// (issue #191): pre-batch power is snapshotted per light
-    /// (best-effort), an abort/failure between lights restores every
-    /// already-switched light to its pre-batch power, remaining lights
-    /// are never attempted, and the result counts switched / restored /
-    /// not-attempted honestly — it never claims "Lights on/off." for a
-    /// batch that did not complete.
+    /// (best-effort), then the power PUTs run with bounded concurrency
+    /// (issue #403, the same semaphore-<see cref="MaxConcurrentPriorReads"/>
+    /// shape as the flash cycle PUTs in issue #394), each task re-probing
+    /// the abort check after acquiring its slot so queued PUTs never
+    /// issue after a mid-batch kill while in-flight PUTs complete. An
+    /// abort/failure restores every light actually switched to its
+    /// pre-batch power, lights never issued are not attempted, and the
+    /// result counts switched / restored / not-attempted honestly — it
+    /// never claims "Lights on/off." for a batch that did not complete.
+    /// The reported failure is the first in target order (sanitized); a
+    /// mid-batch abort wins over same-batch PUT failures, mirroring the
+    /// flash cycle.
     /// </summary>
     public async Task<string> SetPowerAsync(bool on, CancellationToken ct = default, bool settingsManualTest = false)
     {
@@ -339,22 +353,105 @@ public sealed class HueLightsClient(
             var priors = await SnapshotPriorsAsync(bridgeIp!, appKey!, targets, ct).ConfigureAwait(false);
 
             var body = on ? "{\"on\":true}" : "{\"on\":false}";
-            foreach (var (id, priorOn) in priors)
+            // Bounded-parallel power PUTs (issue #403), mirroring the
+            // flash cycle PUTs (issue #394) and the snapshot reads
+            // (#216/#351): the semaphore keeps bridge load identical to
+            // the write paths that already shipped, and results land in
+            // indexed slots so target order — not completion order —
+            // decides the reported failure/abort and the #191 counts.
+            // Each task re-probes the abort check after acquiring its
+            // slot (the same mid-effect kill as the sequential loop,
+            // issue #139): a provider flip landing mid-batch is honoured
+            // by every queued PUT (never issued) while in-flight PUTs
+            // complete, exactly as the sequential per-PUT probe behaved
+            // for the lights it had not reached yet.
+            var failures = new Exception?[priors.Count];
+            var abortReasons = new string?[priors.Count];
+            var switched = new bool[priors.Count];
+            using var semaphore = new SemaphoreSlim(MaxConcurrentPriorReads);
+            var puts = priors.Select(async (entry, index) =>
             {
-                // Same mid-effect kill as the flash loop (issue #139): a
-                // provider flip between lights stops the remaining
-                // toggles. Lights already switched are restored to their
-                // pre-batch power (issue #191) — never silently left
-                // half-applied, and the counts say exactly what happened.
-                if (await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } abortReason)
+                try
+                {
+                    await semaphore.WaitAsync(ct).ConfigureAwait(false);
+                    try
+                    {
+                        if (await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } reason)
+                        {
+                            abortReasons[index] = reason;
+                            return;
+                        }
+                        await PutStateAsync(bridgeIp!, appKey!, entry.Id, body, ct).ConfigureAwait(false);
+                        switched[index] = true;
+                    }
+                    finally
+                    {
+                        semaphore.Release();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // Recorded per-index instead of thrown immediately so
+                    // target order decides which failure is reported.
+                    failures[index] = ex;
+                }
+            }).ToArray();
+            await Task.WhenAll(puts).ConfigureAwait(false);
+
+            // Every light actually switched, in target order (issue #191):
+            // this is the restore set and the switched count for every
+            // report below — the same counts the sequential batch
+            // reported for the lights it had switched.
+            for (var i = 0; i < priors.Count; i++)
+                if (switched[i]) toggled.Add(priors[i]);
+
+            // Abort precedence (issue #403, mirroring the #394 flash
+            // cycle): a mid-batch abort wins over any PUT failure
+            // recorded in the same batch — the kill switch reporting
+            // takes precedence. Lights already switched are restored to
+            // their pre-batch power (issue #191) — never silently left
+            // half-applied, and the counts say exactly what happened.
+            var abortReason = abortReasons.FirstOrDefault(reason => reason is not null);
+            if (abortReason is not null)
+            {
+                var (restored, restoreFailures, unknownPriors) =
+                    await RestoreToggledPowerAsync(bridgeIp!, appKey!, toggled).ConfigureAwait(false);
+                return PowerStoppedMessage(abortReason, toggled.Count, total, restored, restoreFailures, unknownPriors);
+            }
+
+            var firstFailureIndex = Array.FindIndex(failures, failure => failure is not null);
+            if (firstFailureIndex >= 0)
+            {
+                // Caller cancellation (or a probe flip) surfacing only as
+                // OCEs from queued/in-flight PUTs wins the same way the
+                // flash cycle does; a timeout-shaped OCE with no abort
+                // reason falls through to the first failure in target
+                // order, exactly as a timed-out sequential PUT reported
+                // before.
+                if (failures.Any(failure => failure is OperationCanceledException)
+                    && await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } lateAbortReason)
+                {
+                    var (restoredLate, restoreFailuresLate, unknownPriorsLate) =
+                        await RestoreToggledPowerAsync(bridgeIp!, appKey!, toggled).ConfigureAwait(false);
+                    return PowerStoppedMessage(lateAbortReason, toggled.Count, total, restoredLate, restoreFailuresLate, unknownPriorsLate);
+                }
+
+                // Failure mid-batch gets the same partial-state honesty
+                // as the sequential catch path: restore the lights
+                // already switched, then report the counts alongside the
+                // sanitized first failure in target order — never a bare
+                // failure that hides a half-applied batch. With nothing
+                // switched the bare failure stands alone, as before.
+                var message = $"❌ Hue power switch failed: {SafeFailureReason(failures[firstFailureIndex]!, bridgeIp, appKey)}";
+                if (toggled.Count > 0)
                 {
                     var (restored, restoreFailures, unknownPriors) =
                         await RestoreToggledPowerAsync(bridgeIp!, appKey!, toggled).ConfigureAwait(false);
-                    return PowerStoppedMessage(abortReason, toggled.Count, total, restored, restoreFailures, unknownPriors);
+                    message += PartialCountsSuffix(toggled.Count, total, restored, restoreFailures, unknownPriors);
                 }
-                await PutStateAsync(bridgeIp!, appKey!, id, body, ct).ConfigureAwait(false);
-                toggled.Add((id, priorOn));
+                return message;
             }
+
             return on ? "💡 Lights on." : "💡 Lights off.";
         }
         catch (Exception ex)
