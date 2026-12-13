@@ -1,0 +1,20 @@
+=== AFTER FIX: reproducer suite (LightsPowerFlashConcurrencyIssue348Tests) ===
+Passed!  - Failed:     0, Passed:     4, Skipped:     0, Total:     4, Duration: 42 ms
+
+=== AFTER FIX: lights/stream-effect subset (Lights|StreamEffect|WorkflowLights) ===
+Passed!  - Failed:     0, Passed:   269, Skipped:     0, Total:   269, Duration: 20 s
+
+=== AFTER FIX: full solution build ===
+0 Error(s)  (dotnet build VyralBot/src/VyralBot.sln -c Debug)
+
+=== AFTER FIX: full test suite failures (9) ===
+Failed VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_BoundariesPointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/stream-tools/browser-sources.md", anchor: "endpoint maps `/audio-ws`", firstLineExpected: "var audioClients = ", lastLineExpected: "});") [1 ms]
+Failed VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_BoundariesPointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/stream-tools/browser-sources.md", anchor: "installs its `_audioBroadcast` fan-out lambda", firstLineExpected: "_audioBroadcast = async (string message) =>", lastLineExpected: "BroadcastAsync = _audioBroadcast;") [3 ms]
+Failed VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_BoundariesPointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/stream-tools/browser-sources.md", anchor: "// src/VyralBot.Api/Services/WebServerService.cs:", firstLineExpected: "var audioClients = ", lastLineExpected: "BroadcastAsync = _audioBroadcast;") [2 ms]
+Failed VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceRefs_SemanticallyCoverDescribedSymbols [1 s]
+Failed VyralBot.UI.Tests.EventBusParallelDispatchTests.SlowHandler_DoesNotBlock_NextEvent [3 s]
+Failed VyralBot.UI.Tests.TunnelHostGateTests.TunnelHost_AllowedPaths_AreNotBlockedByGate(method: "POST", path: "/webhooks/kick", body: "{}") [1 ms]
+Failed VyralBot.UI.Tests.AsyncFaultContainmentTests.TwitchChatStoreFault_IsLoggedNotSilentlyDiscarded [8 s]
+Failed VyralBot.UI.Tests.NgrokProbeIssue224Tests.Probe_NoVersionLineGrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsNotInstalled [15 s]
+Failed VyralBot.UI.Tests.EventBusParallelDispatchTests.ThrowingHandler_IsCounted_AndDoesNotBlockLaterEvents [9 s]
+Failed!  - Failed:     9, Passed:  3342, Skipped:     3, Total:  3354, Duration: 5 m 20 s - VyralBot.UI.Tests.dll (net10.0)
