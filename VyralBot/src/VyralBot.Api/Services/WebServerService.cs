@@ -58,6 +58,14 @@ public class WebServerService : IDisposable
     private readonly object _stateLock = new();
     private int _generation;
     private bool _disposed;
+    // Pending host disposal (issue #366, bugs-3): when a bounded
+    // DisposeAsync times out, the abandoned disposal task is tracked
+    // here (under _stateLock) with the port it may still hold, so its
+    // eventual fault is observed/logged and a same-port restart is
+    // refused honestly until it settles — instead of the previous
+    // fall-through to a clean 'stopped' with the fault unobserved.
+    private Task? _pendingDisposal;
+    private int _pendingDisposalPort;
 
     public bool IsRunning => _isRunning;
     public int Port => _currentPort;
@@ -203,10 +211,49 @@ public class WebServerService : IDisposable
         Task? runTask = null;
         Func<string, Task>? broadcast = null;
 
+        // Port range (issue #366, bugs-2): reject out-of-range ports up
+        // front with the same honest false every other start failure
+        // returns. IsPortAvailable's IPEndPoint construction throws
+        // ArgumentOutOfRangeException outside 0-65535 and the probe sat
+        // before this method's try, so an invalid port used to escape
+        // StartAsync as an exception. (0 stays valid: ephemeral.)
+        if (port < 0 || port > 65535)
+        {
+            _logger.LogWarning("Web server start refused: port {Port} is outside the valid range 0-65535.", port);
+            return false;
+        }
+
         if (_isRunning)
         {
-            _logger.LogWarning("Web server is already running on port {Port}", _currentPort);
-            return true;
+            // Port-aware coalesce (issue #366, bugs-1): the same explicit
+            // port (or port 0, "any port", already satisfied by the
+            // running listener) coalesces true as before; a different
+            // explicit port honestly returns false instead of true over
+            // the wrong port — nothing would listen on the requested
+            // port (callers such as the Ngrok wizard tunnel the
+            // persisted/configured port).
+            if (port == 0 || port == _currentPort)
+            {
+                _logger.LogWarning("Web server is already running on port {Port}", _currentPort);
+                return true;
+            }
+
+            _logger.LogWarning(
+                "Web server is already running on port {CurrentPort}; refusing start on requested port {RequestedPort} over the wrong port (stop the server first, or request the running port).",
+                _currentPort, port);
+            return false;
+        }
+
+        // Pending-disposal refusal (issue #366, bugs-3): a previous
+        // generation's timed-out host disposal may still hold this
+        // port's listener. Report honest false rather than a misleading
+        // success (or a bind race against the not-yet-released socket).
+        if (port != 0 && IsDisposalPendingForPort(port))
+        {
+            _logger.LogWarning(
+                "Web server start on port {Port} refused: a previous host disposal for that port is still pending and may still hold the listener.",
+                port);
+            return false;
         }
 
         // Check if port is available. Port 0 needs no probe: the listener
@@ -587,18 +634,13 @@ public class WebServerService : IDisposable
 
             if (app != null)
             {
-                // Bounded (issue #347): this teardown runs under the
-                // lifecycle gate, so an unbounded host disposal would
-                // block every queued Start/Stop/Dispose forever. The 5s
-                // bound matches the run-task waits above/below; on
-                // timeout we log and move on (the abandoned disposal
-                // continues without holding the gate).
-                try { await app.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
-                catch (TimeoutException)
-                {
-                    _logger.LogWarning("Web server host disposal did not complete within timeout during failed-start teardown");
-                }
-                catch { }
+                // Bounded (issue #347) and pending-tracked (issue #366):
+                // this teardown runs under the lifecycle gate, so a hung
+                // host disposal must not hold it forever; on timeout the
+                // abandoned disposal is tracked instead of vanishing —
+                // its eventual fault is observed/logged and a same-port
+                // restart is refused while it may still hold the listener.
+                await DisposeAppBoundedAsync(app, port, "failed-start teardown").ConfigureAwait(false);
             }
 
             try { cts?.Dispose(); } catch { }
@@ -701,6 +743,7 @@ public class WebServerService : IDisposable
         var app = _app;
         var runTask = _runTask;
         var broadcast = _audioBroadcast;
+        var currentPort = _currentPort;
 
         // Only bail out when there is genuinely nothing to tear down
         // (issue #276). A crashed host flips _isRunning to false in the run
@@ -735,22 +778,28 @@ public class WebServerService : IDisposable
             }
 
             // Dispose releases Kestrel listeners. Safe to call after RunAsync completes.
-            // Bounded (issue #347): this stop runs under the lifecycle
-            // gate, so an unbounded host disposal would block every
-            // queued Start/Stop/Dispose forever. The 5s bound matches
-            // the run-task wait above; on timeout we log and move on
-            // (the abandoned disposal continues without holding the gate).
+            // Bounded (issue #347) and pending-tracked (issue #366): this
+            // stop runs under the lifecycle gate, so a hung host disposal
+            // must not hold it forever; on timeout the abandoned disposal
+            // is tracked (fault observed, same-port restart refused) and
+            // does NOT get the clean unconditional 'Web server stopped'
+            // below — the listener may still be held.
+            var disposalSettled = true;
             if (app != null)
             {
-                try { await app.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
-                catch (TimeoutException)
-                {
-                    _logger.LogWarning("Web server host disposal did not complete within timeout");
-                }
-                catch { }
+                disposalSettled = await DisposeAppBoundedAsync(app, currentPort, "stop").ConfigureAwait(false);
             }
 
-            _logger.LogInformation("Web server stopped");
+            if (disposalSettled)
+            {
+                _logger.LogInformation("Web server stopped");
+            }
+            else
+            {
+                _logger.LogInformation(
+                    "Web server stop requested; host disposal for port {Port} is still pending — the listener may not yet be released",
+                    currentPort);
+            }
         }
         catch (Exception ex)
         {
@@ -784,6 +833,79 @@ public class WebServerService : IDisposable
         }
     }
 
+    // Bounded host disposal (issue #347) with pending tracking (issue
+    // #366, bugs-3/fu-71304bd6-1/-2): both disposal sites (failed-start
+    // teardown and stop) run under the lifecycle gate, so the 5s bound
+    // keeps a hung disposal from holding the gate forever. On timeout
+    // the disposal task is abandoned but tracked: an observation
+    // continuation logs its eventual fault (instead of leaving it
+    // unobserved) and clears the pending state, and until it settles
+    // StartAsync refuses the same explicit port honestly. Returns true
+    // when the disposal settled (completed or faulted — a fault is
+    // logged), false when it is still pending.
+    private async Task<bool> DisposeAppBoundedAsync(WebApplication app, int port, string context)
+    {
+        var disposalTask = app.DisposeAsync().AsTask();
+        try
+        {
+            await disposalTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning(
+                "Web server host disposal did not complete within timeout during {Context}; disposal is still pending and the listener on port {Port} may still be held (the abandoned disposal continues in the background and any eventual fault will be logged)",
+                context, port);
+            TrackPendingDisposal(disposalTask, port);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Web server host disposal failed during {Context} on port {Port}", context, port);
+            return true;
+        }
+    }
+
+    private void TrackPendingDisposal(Task disposalTask, int port)
+    {
+        lock (_stateLock)
+        {
+            _pendingDisposal = disposalTask;
+            _pendingDisposalPort = port;
+        }
+
+        _ = disposalTask.ContinueWith(
+            completed =>
+            {
+                if (completed.IsFaulted)
+                {
+                    // Reading Exception observes the fault so it cannot
+                    // surface as an unobserved task exception (fu-71304bd6-2).
+                    _logger.LogError(completed.Exception,
+                        "Abandoned web server host disposal faulted (port {Port}); the listener release failed",
+                        port);
+                }
+
+                lock (_stateLock)
+                {
+                    if (ReferenceEquals(_pendingDisposal, completed))
+                    {
+                        _pendingDisposal = null;
+                        _pendingDisposalPort = 0;
+                    }
+                }
+            },
+            TaskScheduler.Default);
+    }
+
+    private bool IsDisposalPendingForPort(int port)
+    {
+        lock (_stateLock)
+        {
+            return _pendingDisposal is { IsCompleted: false } && _pendingDisposalPort == port;
+        }
+    }
+
     private static bool IsPortAvailable(int port)
     {
         try
@@ -794,6 +916,13 @@ public class WebServerService : IDisposable
         }
         catch (SocketException)
         {
+            return false;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            // Defence in depth (issue #366, bugs-2): StartAsyncCore
+            // validates the range up front, but this probe must never
+            // throw for an out-of-range port either.
             return false;
         }
     }
