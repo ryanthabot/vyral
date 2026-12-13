@@ -85,6 +85,13 @@ namespace VyralBot.Core.Services.Security;
 /// bare sensitive key ("token :token;== …") still expects its own spaced
 /// value when it ends in a separator run or a wrapped bare scheme, so the
 /// skip continues through it exactly as it does through a bare scheme.
+/// Issue #344: the bare-tail check also recognises a compound sensitive
+/// name as that trailing segment ("foo:access_token &lt;value&gt;",
+/// "a:b:client_secret &lt;value&gt;", delimited / camelCase / encoded forms),
+/// with the same contains-based sensitivity as the assignment scan —
+/// except a tail glued after a multi-unit separator run ("==SECRET…"
+/// segments, #328), where only an auth scheme still expects a spaced
+/// value, so a glued value never over-skips the following benign word.
 ///
 /// Shared by <c>HttpRequestNode</c> (workflow error branch) and
 /// <c>DiscordService.ValidateTokenAsync</c> (rejection log warning) so every
@@ -715,12 +722,19 @@ public static class ReasonPhraseScrubber
     /// the following spaced token, mirroring the multi-segment bare-key
     /// handling ("token; &lt;value&gt;"). A segment with no assignment
     /// separator, or whose tail is a non-sensitive word
-    /// ("Bad Request:" / "foo:bar"), is false. The tail must be exactly
-    /// one canonical sensitive name / auth scheme: a longer glued value
-    /// that merely contains a sensitive substring ("==SECRET…" in
-    /// "token;==SECRET… trailing", issue #328) is a value in this token,
-    /// not a bare key expecting a spaced one, so the following word is
-    /// never over-skipped.
+    /// ("Bad Request:" / "foo:bar"), is false.
+    /// Issue #344: the tail may be a compound sensitive name — the
+    /// sensitive key as the trailing segment of a compound name
+    /// ("foo:access_token", "a:b:client_secret", "foo:accessToken",
+    /// "foo:access%5Ftoken") — recognised with the same contains-based
+    /// sensitivity as the assignment scan, so a compound tail triggers
+    /// the spaced-value scrub exactly like an exact canonical name.
+    /// The one exception keeps the #328 counterexample: a tail glued
+    /// after a multi-unit separator run ("==SECRET…" in
+    /// "token;==SECRET… trailing") is a value in this token, not a bare
+    /// key expecting a spaced one, so only an auth scheme (which still
+    /// expects its spaced value, "token;==Bearer &lt;value&gt;") qualifies
+    /// there and the following benign word is never over-skipped.
     /// </summary>
     private static bool HasBareSensitiveTail(string segment)
     {
@@ -740,23 +754,22 @@ public static class ReasonPhraseScrubber
                 return false;
         }
 
+        if (IsAuthScheme(decodedTail))
+            return true;
+
+        // A tail after a multi-unit separator run is a glued value
+        // (#328), not a bare key expecting a spaced one — only the auth
+        // scheme above qualifies there.
+        foreach (var (otherIndex, otherLength) in separators)
+        {
+            if (otherIndex + otherLength == index || otherIndex == index + length)
+                return false;
+        }
+
         var normalized = decodedTail.ToLowerInvariant()
             .Replace("_", string.Empty).Replace("-", string.Empty).Replace(".", string.Empty);
-        return IsAuthScheme(decodedTail) || IsExactSensitiveKey(normalized);
+        return IsSensitiveKey(normalized);
     }
-
-    /// <summary>
-    /// True when a normalised name is exactly a canonical sensitive key
-    /// (the exact-match members of <see cref="IsSensitiveKey"/>'s set,
-    /// plus its contains-members as whole names). Used only for the
-    /// bare-tail check, where a substring match would mistake a glued
-    /// value for a key expecting a spaced value.
-    /// </summary>
-    private static bool IsExactSensitiveKey(string normalizedKey)
-        => normalizedKey is "token" or "password" or "passwd" or "secret"
-            or "apikey" or "auth" or "authorization" or "cookie" or "session"
-            or "credentials" or "credential" or "key" or "pass"
-            or "bearer" or "basic" or "oauth";
 
     /// <summary>
     /// Normalised credential-name key: percent-decoded, leading wrapper

@@ -11,7 +11,8 @@ by issue #339; shared lights failure-text scrubbing built on it by issues
 #216/#249; source-audit bypass hardening — raw-string holes and
 whitespace-split member access — by issue #293; all-separators segment
 scan added by issue #308; bounded repeated decoding of encoded
-letters inside sensitive names/auth schemes added by issue #350).
+letters inside sensitive names/auth schemes added by issue #350;
+compound bare-tail names added by issue #344).
 
 ## Overview
 
@@ -146,7 +147,7 @@ its spaced value, as does a glued separator-run assignment value
 Non-sensitive assignments stay untouched
 (`foo:bar=baz`, `Bad Request: missing field`).
 
-Issue #350: letters inside the sensitive name / auth scheme itself are
+<Issue #350: letters inside the sensitive name / auth scheme itself are
 percent-decoded up to the same quadruple bound as the separators
 before recognition — bounded to four passes of the single-pass
 decode, recognition-only. Double-encoded key letters that previously
@@ -176,6 +177,21 @@ bare scheme, so the skip continues through it exactly as through a bare
 scheme — while a glued value inside that token (`Authorization:
 token==SECRET trailing`) does not re-arm the skip, so the following benign
 word survives.
+
+Issue #344: the bare-tail check also recognises a compound sensitive name
+as the trailing segment after a non-sensitive separator — `foo:access_token
+<value>`, `a:b:client_secret <value>`, delimited (`access-token`,
+`access.token`), camelCase (`accessToken`) and percent-encoded-name
+(`access%5Ftoken`) forms, with single- through quadruple-encoded
+separators before the tail and encoded-whitespace separators after it,
+plus the spaced-separator / spaced-auth-scheme continuations
+(`foo:access_token : <value>`, `foo:access_token Bearer <value>`). The
+tail uses the same contains-based sensitivity as the assignment scan,
+except a tail glued after a multi-unit separator run (the #328
+`token;==SECRET… trailing` segment shape), where only an auth scheme
+still expects a spaced value — so glued values never over-skip the
+following benign word, and non-sensitive trailing words stay untouched
+(`foo:access denied`).
 
 ## Callers
 
@@ -287,7 +303,7 @@ while literal raw text mentioning the property is not.
   benign phrases unchanged, plus the webhook plain-text fallback path
   (a >4096-char JSON error body truncated to invalid JSON) driven through
   `WebhookLightsClient`.
-- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing350Tests.cs` — #350 direct
+<- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing350Tests.cs` — #350 direct
   helper tests: double-/triple-/quadruple-encoded letters inside
   sensitive key names (`t%256Fken=…`, `%2574oken=…`, `api%255Fkey=…`
   and spellings) redacted at the glued-assignment, segment, bare-key
@@ -299,6 +315,16 @@ while literal raw text mentioning the property is not.
   keeps the following benign word); benign encoded text and
   quintuple-encoded name/scheme letters pinned unchanged (the
   bounded quadruple cap, mirroring #307's separator bound).
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing344Tests.cs` — #344 direct
+  helper tests: compound bare-tail names (`foo:access_token <value>`,
+  multi-separator and segment-delimited compounds, delimited/camelCase/
+  encoded-name forms, encoded separators before the tail, encoded
+  whitespace after it, spaced-separator and spaced-auth-scheme
+  continuations, quoted/JSON-ish variants) redacted with trailing-word
+  preservation, glued-value counterexamples (`Bearer:SECRET …`,
+  `token;==SECRET …`) never over-skipping the following benign word,
+  benign phrases unchanged, plus the webhook plain-text body fallback
+  shape driven through `WebhookLightsClient`.
 - `tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — #249 lights
   tests driven through the webhook handler seam and the adapter's throwing
   client fake (credential-bearing transport/status/body/reason-phrase
