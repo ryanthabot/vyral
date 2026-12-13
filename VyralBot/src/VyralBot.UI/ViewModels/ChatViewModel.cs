@@ -2860,7 +2860,7 @@ public class ChatViewModel : ViewModelBase
 		}
 		// Stream effects are guild-only: a DM must neither fire an effect nor
 		// produce a tier-denial reply into the bot's selected public channel.
-		if (string.IsNullOrEmpty(evt.GuildId))
+		if (!DiscordDmPredicates.HasGuildId(evt))
 		{
 			return false;
 		}
@@ -3277,7 +3277,7 @@ public class ChatViewModel : ViewModelBase
 			discordDmChannelId = discordDmTarget.Value.ChannelId;
 			discordDmBotId = discordDmTarget.Value.BotId;
 		}
-		bool isDiscordDmMessage = discordDmChannelId != null || (string.Equals(evt.Platform, "Discord", StringComparison.OrdinalIgnoreCase) && string.Equals(evt.Channel, "DirectMessage", StringComparison.OrdinalIgnoreCase));
+		bool isDiscordDmMessage = DiscordDmPredicates.IsDiscordDmMessage(evt, discordDmChannelId);
 			if (isDiscordDmMessage)
 			{
 				string dmEntryOriginBotId = discordDmBotId ?? discordBotId;
@@ -6215,7 +6215,8 @@ public class ChatViewModel : ViewModelBase
 		}
 		_logger.LogDebug("\ud83d\udce8 ChatViewModel received Discord message from {Username}: {Message}", evt.Username, evt.Message);
 		RememberDiscordBotOrigin(evt.MessageId, evt.BotId);
-		if (string.Equals(evt.Channel, "DirectMessage", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(evt.GuildName))
+		bool isDiscordDm = DiscordDmPredicates.IsDiscordDm(evt);
+		if (isDiscordDm)
 		{
 			RememberDiscordDmOrigin(evt.MessageId, evt.ChannelId, evt.BotId);
 		}
@@ -6229,7 +6230,6 @@ public class ChatViewModel : ViewModelBase
 			_logger.LogDebug("Discord messages filtered out (DiscordFilterEnabled=false)");
 			return;
 		}
-		bool isDiscordDm = string.Equals(evt.Channel, "DirectMessage", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(evt.GuildName);
 		if (!isDiscordDm && await TryAutoModerateAsync(new ModerationIncomingMessage
 		{
 			Platform = "Discord",
@@ -6287,7 +6287,7 @@ public class ChatViewModel : ViewModelBase
 				Badges = dictionary
 			};
 			chatMessage.InitializeBadges();
-			if (string.Equals(evt.Channel, "DirectMessage", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(evt.GuildName))
+			if (isDiscordDm)
 			{
 				RouteDiscordDmToConversation(evt, chatMessage);
 			}
