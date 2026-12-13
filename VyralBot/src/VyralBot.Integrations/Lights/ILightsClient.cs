@@ -1,8 +1,27 @@
 namespace VyralBot.Integrations.Lights;
 
 /// <summary>
-/// Controls configured smart lights. Every method returns a user-facing
-/// result string and never throws to the caller (mod commands run in chat).
+/// Controls configured smart lights. <see cref="FlashAsync"/> and
+/// <see cref="SetPowerAsync"/> return a user-facing result string and do
+/// not throw for transport/bridge failures — those come back as failure
+/// strings (mod commands run in chat). Caller cancellation is the one
+/// exception to that rule: when the caller's token is cancelled,
+/// <see cref="OperationCanceledException"/> propagates from that token
+/// instead of a failure string (issue #309 — the webhook client's
+/// Flash/SetPower and its error-body read rethrow when the caller's token
+/// is cancelled, and <see cref="LightsManager"/> delegates without
+/// catching, so the propagation flows through it; an HttpClient timeout,
+/// whose caller's token is not cancelled, still returns the failure
+/// string). The Hue client instead polls the caller's token as its
+/// mid-effect abort check and reports caller cancellation as a
+/// stopped/failure string. Callers that pass a cancellable token must
+/// therefore be prepared for <see cref="OperationCanceledException"/> on
+/// the webhook path. <see cref="GetLightsAsync"/> does not return a result
+/// string: it throws <see cref="InvalidOperationException"/> when lights
+/// cannot be listed (Hue: unconfigured/invalid bridge or a sanitized
+/// transport failure; <see cref="LightsManager"/>: no provider configured),
+/// while the webhook provider — which has no discovery endpoint — returns
+/// an empty list.
 ///
 /// <paramref name="settingsManualTest"/> is the Settings-page test-flash
 /// exemption (issue #89, PM defaults): <c>true</c> only for the streamer's

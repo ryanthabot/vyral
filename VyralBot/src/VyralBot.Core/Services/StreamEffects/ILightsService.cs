@@ -3,7 +3,8 @@ namespace VyralBot.Core.Services.StreamEffects;
 /// <summary>
 /// Outcome of one lights action: <see cref="Success"/> plus a human message
 /// that doubles as the caller's failure reason / success output. Mirrors the
-/// non-throwing result-string contract of the Integrations lights client,
+/// result-string contract of the Integrations lights client (non-throwing
+/// for provider problems; caller cancellation propagates),
 /// without exposing that client (in VyralBot.Integrations) to consumers that
 /// only reference Core — notably the workflow nodes in VyralBot.Workflows,
 /// which resolve this interface lazily from the execution context exactly

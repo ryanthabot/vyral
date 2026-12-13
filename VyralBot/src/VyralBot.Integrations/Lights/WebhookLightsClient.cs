@@ -13,7 +13,14 @@ namespace VyralBot.Integrations.Lights;
 /// a generic reason, a numeric HTTP status is kept, the server-supplied
 /// reason phrase is never echoed at all, and a non-2xx body description
 /// is surfaced only after scrubbing through the shared
-/// <see cref="LightsFailureSanitizer"/>.
+/// <see cref="LightsFailureSanitizer"/>. Caller cancellation is the
+/// exception to the failure-string rule (issue #309): when the caller's
+/// token is cancelled, Flash/SetPower — and the error-body read —
+/// propagate <see cref="OperationCanceledException"/> from that token
+/// instead of returning a failure string (an HttpClient timeout, whose
+/// token is not cancelled, still collapses to the generic failure string).
+/// <see cref="GetLightsAsync"/> has no discovery endpoint and returns an
+/// empty list.
 /// </summary>
 public sealed class WebhookLightsClient(
     Func<Task<(string Url, string? Token)>> config,

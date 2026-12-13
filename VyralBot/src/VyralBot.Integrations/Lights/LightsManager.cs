@@ -54,7 +54,14 @@ public sealed record LightsConfig(
 /// while-running flash lock still apply. Blocked calls return a ⚠️ result
 /// string and never touch the provider; blocked attempts do not extend
 /// the cooldown window (it starts when an attempt is admitted).
-/// <see cref="GetLightsAsync"/> is read-only discovery and is not gated.
+/// <see cref="FlashAsync"/>/<see cref="SetPowerAsync"/> delegate to the
+/// provider client without catching, so its contract flows through:
+/// transport/bridge failures return failure strings, while caller
+/// cancellation propagates as <see cref="OperationCanceledException"/> on
+/// the webhook path (issue #309; the Hue path polls the token and reports
+/// a stopped/failure string). <see cref="GetLightsAsync"/> is read-only
+/// discovery, is not gated, and throws
+/// <see cref="InvalidOperationException"/> when no provider is configured.
 /// </summary>
 public sealed class LightsManager(
     Func<Task<LightsConfig>> config,

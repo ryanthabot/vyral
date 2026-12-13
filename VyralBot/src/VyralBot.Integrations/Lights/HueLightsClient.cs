@@ -13,7 +13,13 @@ namespace VyralBot.Integrations.Lights;
 /// loop promptly and restores the pre-flash state (issue #139); the
 /// pre-flash snapshot GETs are likewise abort-polled (in-flight GETs are
 /// cancelled when the check fires) under the same overall deadline as the
-/// mid-SetPower priors snapshot (issue #309).
+/// mid-SetPower priors snapshot (issue #309). Flash/SetPower return result
+/// strings for those failures — and for a cancelled caller token, which
+/// the abort poll reports as a stopped string (an
+/// <see cref="OperationCanceledException"/> from an in-flight request
+/// lands in the outer catch-all as the sanitized failure string) — rather
+/// than throwing; <see cref="GetLightsAsync"/> is the throwing member
+/// (sanitized <see cref="InvalidOperationException"/>).
 /// </summary>
 public sealed class HueLightsClient(
     Func<Task<(string? BridgeIp, string? AppKey, IReadOnlyList<string> LightIds)>> config,
