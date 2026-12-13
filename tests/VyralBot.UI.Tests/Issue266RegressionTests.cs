@@ -16,7 +16,9 @@ namespace VyralBot.UI.Tests;
 ///     these checks fail instead of letting the docs drift stale again.
 ///  3. The same pinning for the <c>SoundService.cs:NN</c> references in
 ///     <c>browser-sources.md</c> (#285) — the broadcast block in
-///     <c>PlaySoundFileAsync</c>, not the pre-fix <c>AudioEvent</c> lines.
+///     <c>PlaySoundFileAsync</c>, not the pre-fix <c>AudioEvent</c> lines —
+///     and in <c>audio.md</c> / <c>sounds.md</c> (#300), the same stale-range
+///     follow-up for the rest of the shipped audio docs.
 ///
 /// The parallel-start cleanup half of #266 is pinned in
 /// <see cref="TunnelHostGateFlakeProbeTests"/>
@@ -64,6 +66,21 @@ public class Issue266RegressionTests
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "wants to play a sound browser-side", "StreamSoundsEnabled|BroadcastAsync")]
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "What the server now sends", "type = \"play\"|sound = soundFile|volume = broadcastVolume")]
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "payload SoundService broadcasts today", "var payload = new|type = \"play\"|sound = soundFile|volume = broadcastVolume")]
+    // #300: the same stale-range drift in audio.md / sounds.md — every
+    // SoundService.cs:NN ref in those two pages, pinned to the method or
+    // block its sentence describes in the current SoundService.cs.
+    [InlineData("VyralBot/AppDocs/stream-tools/audio.md", "if both are off, sound playback is skipped entirely", "StreamerSoundsEnabled|StreamSoundsEnabled")]
+    [InlineData("VyralBot/AppDocs/stream-tools/audio.md", "`SoundService.GetAudioSettingsAsync` reads the same Configs key", "GetAudioSettingsAsync|GetConfigValueAsync|AudioSettings")]
+    [InlineData("VyralBot/AppDocs/stream-tools/audio.md", "Playback decisions in `SoundService.PlaySoundFileAsync`", "PlaySoundFileAsync|StreamerSoundsEnabled")]
+    [InlineData("VyralBot/AppDocs/stream-tools/audio.md", "a per-playback WPF `MediaPlayer` on its own short-lived STA thread", "PlayLocalSoundAsync|PlayWithMediaPlayer|SetApartmentState(ApartmentState.STA)")]
+    [InlineData("VyralBot/AppDocs/stream-tools/audio.md", "Volume math", "MasterVolume / 100f|volume *= eventVolume")]
+    [InlineData("VyralBot/AppDocs/stream-tools/audio.md", "defines the `AudioSettings` DTO", "class AudioSettings|StreamerSoundsEnabled|WebSocketPort")]
+    [InlineData("VyralBot/AppDocs/stream-tools/audio.md", "The DTO is defined alongside SoundService", "class AudioSettings|8080")]
+    [InlineData("VyralBot/AppDocs/stream-tools/audio.md", "// SoundService.cs:", "GetAudioSettingsAsync|StreamerSoundsEnabled|StreamSoundsEnabled|var broadcastAsync")]
+    [InlineData("VyralBot/AppDocs/stream-tools/audio.md", "old wav-only `System.Media.SoundPlayer` path is gone", "PlayWithMediaPlayer|System.Media.SoundPlayer")]
+    [InlineData("VyralBot/AppDocs/stream-tools/sounds.md", "`SoundService.UploadSoundAsync` validates the extension", "UploadSoundAsync|IsSupportedAudioFile|MaxDedupeAttempts")]
+    [InlineData("VyralBot/AppDocs/stream-tools/sounds.md", "which merely checks for five conventional file names", "follow.wav|subscribe.wav|raid.wav|cheer.wav|giftsub.wav|Default sound missing")]
+    [InlineData("VyralBot/AppDocs/stream-tools/sounds.md", "// SoundService.cs:", "PlayEventSoundAsync|GetAudioSettingsAsync|MasterVolume / 100f")]
     public void AppDocsSoundServiceLineRefs_PointAtDescribedCode(string docRelativePath, string anchor, string expectedJoined)
     {
         AssertDocLineRefPointsAtDescribedCode(
