@@ -73,7 +73,13 @@ ConditionBuilder / ComparisonBuilder view models instead of plain rows.
   `FlowEditorView.OnPreviewKeyDown`; undo snapshots are debounced 400 ms.
 - Zoom clamps 25%–200%; wheel zooms at the cursor, Shift+wheel scrolls.
 - Dirty state (`IsDirty`, title dot) is driven by `MarkDirty()` from every
-  graph/config/trigger mutation, reset on save.
+  graph/config/trigger mutation, reset on save. Save captures the snapshot,
+  per-platform replies and component sub-chains before its first await
+  (issue #349): edits made while a save is in flight are excluded from that
+  save's rows, stay dirty (with a fresh draft written), and the final status
+  composes the platform-response note, the component-sync note and the
+  changed-during-save warning instead of overwriting any of them. Regression
+  coverage: `tests/VyralBot.UI.Tests/FlowEditorSaveDuringSaveEditTests.cs`.
 
 ## Connection rules
 
