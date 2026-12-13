@@ -64,7 +64,7 @@ strand tracked pending state. Retry/reap (issue #372): the next
 lifecycle call also retries awaiting the tracked per-port disposals
 with a fresh shared bound (stop top / start before the per-port
 refusal) and reaps those that settle, so a disposal settled by the
-next restart attempt no longer refuses its port. A faulted retry logs fault-distinguishing wording ("faulted on reap") and never the clean reaped line, so the log never claims a clean reap/stop while the disposal faulted (issue #390). Port `0` binds an
+next restart attempt no longer refuses its port. A faulted retry logs fault-distinguishing wording ("faulted on reap") and never the clean reaped line, so the log never claims a clean reap/stop while the disposal faulted (issue #390); that faulted-reap log is guarded against a throwing logger like the track-time continuation, so a logging fault cannot fault the reap/lifecycle call or skip the settled-prune/still-tracked reporting (issue #406). Port `0` binds an
 ephemeral IPv4-loopback port atomically (`ListenLocalhost` rejects dynamic
 ports) and `Port` reports the bound port — callers must not probe-and-release
 a guessed free port instead (issue #194).

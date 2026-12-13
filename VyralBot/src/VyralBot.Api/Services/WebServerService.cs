@@ -219,7 +219,11 @@ public class WebServerService : IDisposable
     // Log wording distinguishes the outcomes (issue #390): clean
     // completion logs 'Reaped pending…', a faulted retry logs
     // 'faulted on reap' and never the clean line, and a
-    // still-timing-out retry logs 'still did not complete'.
+    // still-timing-out retry logs 'still did not complete'. The
+    // faulted-reap log is guarded against a throwing logger (issue
+    // #406, same pattern as the track-time continuation/#377): a
+    // logging fault must not fault the reap/lifecycle call or skip
+    // the settled-prune/still-tracked reporting.
     private async Task<bool> ReapPendingHostDisposalAsync()
     {
         List<(int Port, Task Pending)> snapshot;
@@ -282,8 +286,20 @@ public class WebServerService : IDisposable
             // reap/stop while a disposal faulted. Still-tracked entries
             // (a sibling still running when the fault short-circuited
             // WhenAll) keep the reap reporting pending.
-            _logger.LogWarning(reapFault,
-                "Pending web server host disposal faulted on reap — an abandoned disposal faulted; the listener it held may not have been released cleanly");
+            try
+            {
+                _logger.LogWarning(reapFault,
+                    "Pending web server host disposal faulted on reap — an abandoned disposal faulted; the listener it held may not have been released cleanly");
+            }
+            catch
+            {
+                // Guarded like the track-time continuation's fault log
+                // (issue #406, same pattern as issue #377 def 3): a
+                // throwing logger must not fault this reap/lifecycle
+                // call or skip the still-tracked reporting below: the
+                // settled entries were pruned above, and any
+                // still-tracked sibling keeps its entry regardless.
+            }
             bool stillTracked;
             lock (_stateLock)
             {
