@@ -78,7 +78,13 @@ ConditionBuilder / ComparisonBuilder view models instead of plain rows.
   (issue #349): edits made while a save is in flight are excluded from that
   save's rows, stay dirty (with a fresh draft written), and the final status
   composes the platform-response note, the component-sync note and the
-  changed-during-save warning instead of overwriting any of them. Regression
+  changed-during-save warning instead of overwriting any of them. Component
+  capture is best-effort (issue #361): a node whose sub-chain capture throws
+  is skipped (children captured for other nodes still sync), the save
+  completes with a "could not be captured in full" status note, and the
+  orphan sweep is skipped until a complete capture succeeds again — a
+  shutdown during an in-flight save flushes the live (edited) state to the
+  draft while the captured snapshot is what gets persisted. Regression
   coverage: `tests/VyralBot.UI.Tests/FlowEditorSaveDuringSaveEditTests.cs`.
 
 ## Connection rules

@@ -1,5 +1,6 @@
 using System.IO;
 using System.Reflection;
+using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using VyralBot.Core.Services.EventBus;
@@ -254,6 +255,20 @@ public class FlowEditorSaveDuringSaveEditTests
             vm.FlowName = "Edited during save";
             vm.PlatformResponseTwitch = "edited during save reply";
 
+            // #361: ShutdownAsync DURING the in-flight save (gate still held)
+            // must flush the LIVE state — mid-save edits included — to the
+            // draft on disk, so the next restore resurrects them instead of
+            // the save-start snapshot the gated save is about to persist.
+            // Assert the actual draft CONTENT, not mere file existence.
+            await vm.ShutdownAsync();
+            var draftAfterShutdown = JsonSerializer.Deserialize<FlowEditorSnapshotDto>(
+                await File.ReadAllTextAsync(draftPath), JsonOpts.Indented);
+            Assert.NotNull(draftAfterShutdown);
+            Assert.Equal("Edited during save", draftAfterShutdown!.Name);
+            Assert.NotNull(draftAfterShutdown.PlatformResponses);
+            Assert.Equal("edited during save reply",
+                draftAfterShutdown.PlatformResponses!.GetValueOrDefault("Twitch"));
+
             gated.ReleaseSaveGate.TrySetResult();
             await saveTask.WaitAsync(TimeSpan.FromSeconds(30));
             saveTask = null;
@@ -279,6 +294,17 @@ public class FlowEditorSaveDuringSaveEditTests
                 "Edit made during an in-flight save was silently marked clean (IsDirty == false)");
             Assert.True(File.Exists(draftPath),
                 "Draft was deleted by the in-flight save even though edits made during it were never saved");
+
+            // #361: the draft on disk must carry the mid-save edits (the
+            // captured snapshot above is what was persisted; the draft is
+            // what the next restore must resurrect).
+            var draftAfterSave = JsonSerializer.Deserialize<FlowEditorSnapshotDto>(
+                await File.ReadAllTextAsync(draftPath), JsonOpts.Indented);
+            Assert.NotNull(draftAfterSave);
+            Assert.Equal("Edited during save", draftAfterSave!.Name);
+            Assert.NotNull(draftAfterSave.PlatformResponses);
+            Assert.Equal("edited during save reply",
+                draftAfterSave.PlatformResponses!.GetValueOrDefault("Twitch"));
         }
         finally
         {
@@ -420,6 +446,92 @@ public class FlowEditorSaveDuringSaveEditTests
             // final status instead of being overwritten by the plain success
             // assignment (#349).
             Assert.Contains("component sub-flows could not be fully synced", vm.StatusText);
+        }
+        finally
+        {
+            await CleanupAsync(vm, draftPath, gated);
+        }
+    }
+
+    /// <summary>
+    /// Issue #361 (follow-up 1 from the #359 review): SaveAsync captures the
+    /// component sub-chains synchronously before its first await (#349). If
+    /// that capture itself throws, the whole save currently dies in the outer
+    /// catch ("Save failed: ...") and NOTHING is persisted — even though the
+    /// snapshot/platform captures already succeeded. The save must degrade
+    /// best-effort instead: persist what was captured, complete with an
+    /// honest status warning that the component sub-flows were not captured.
+    ///
+    /// Poison: a canvas node with a null Id makes CollectComponentChain's
+    /// by-id map throw ArgumentNullException ("key" must not be null) — it
+    /// stands in for any component-capture failure (corrupt canvas state,
+    /// concurrent mutation, malformed sub-chain config). The poisoned node
+    /// sits in the button sub-chain, so the good message node's capture is
+    /// the one that throws.
+    /// </summary>
+    [Fact]
+    public async Task SaveAsync_ComponentCaptureThrows_SaveCompletesWithWarningAndPersistsCapturedParts()
+    {
+        var inner = CreateInnerService();
+        await inner.EnsureDatabaseCreatedAsync();
+        var commandId = "cmd-issue361-capture";
+        await SeedRowAsync(inner, commandId);
+        var svc = CreateGatedService(inner, out var gated);
+
+        var workflowId = Guid.NewGuid().ToString("N");
+        var draftPath = DraftPathFor(workflowId);
+        if (File.Exists(draftPath))
+        {
+            File.Delete(draftPath);
+        }
+
+        FlowEditorViewModel? vm = null;
+        try
+        {
+            vm = CreateViewModel(svc);
+            await vm.InitializeAsync(MakeWorkflowWithButtonChild(workflowId, commandId), null);
+
+            // Poison the component capture: the sub-chain node loses its Id,
+            // so CollectComponentChain's dictionary build throws mid-capture.
+            var poisoned = vm.Nodes.First(n => n.Id == "child1");
+            poisoned.Id = null!;
+
+            // This test does not hold the save gate; it only needs the
+            // completion guard below so a pre-fix opaque failure (outer
+            // catch → MessageBox) cannot hang the run forever.
+            gated.ReleaseSaveGate.TrySetResult();
+
+            // Pool thread, like the gated test above: pre-fix the capture
+            // throw lands in SaveAsync's outer catch, whose MessageBox must
+            // not be able to deadlock this test thread's sync context. The
+            // WhenAny guard turns that opaque failure into a bounded
+            // assertion failure naming the status the user would have seen.
+            var saveTask = Task.Run(() => vm.SaveAsync());
+            var winner = await Task.WhenAny(saveTask, Task.Delay(TimeSpan.FromSeconds(30)));
+            Assert.True(winner == saveTask,
+                $"SaveAsync did not complete within 30s (pre-fix it dies opaquely in the outer catch; StatusText='{vm.StatusText}')");
+            await saveTask;
+
+            // The save completed as a save — not an opaque "Save failed" —
+            // and the status honestly warns the component sub-flows were
+            // not captured/synced.
+            Assert.Contains("saved and live", vm.StatusText);
+            Assert.Contains("component sub-flows could not be captured", vm.StatusText);
+            Assert.DoesNotContain("Save failed", vm.StatusText);
+            Assert.False(vm.IsDirty);
+
+            // The parts captured before the component capture (snapshot
+            // workflow + per-platform replies) were persisted.
+            var rows = await inner.GetWorkflowsAsync();
+            var savedRow = rows.FirstOrDefault(w => w.Id == workflowId);
+            Assert.NotNull(savedRow);
+            Assert.Equal("Links flow", WorkflowJson.FromRow(savedRow!).Name);
+
+            var row = await inner.GetCommandAsync(commandId);
+            Assert.NotNull(row);
+            var map = Command.ParsePlatformResponses(row!.PlatformResponsesJson);
+            Assert.Equal("twitch links", map.GetValueOrDefault("Twitch"));
+            Assert.Equal("kick links", map.GetValueOrDefault("Kick"));
         }
         finally
         {

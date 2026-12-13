@@ -5646,7 +5646,37 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             bool savedPlatformResponsesLoaded = _platformResponsesLoaded;
 
             var workflow = AssembleWorkflow();
-            IReadOnlyList<ComponentChildSpec> capturedComponentChildren = CaptureComponentChildren(workflow);
+
+            // Component capture is best-effort (#361): a throwing sub-chain
+            // capture must not kill the whole save — the snapshot/platform
+            // captures above are checkpointed regardless. The capture itself
+            // isolates per-node failures (partial captures survive, flagged
+            // via componentCaptureFailed); this catch is the last-resort net
+            // for failures outside a node body (e.g. the canvas changing
+            // under enumeration).
+            IReadOnlyList<ComponentChildSpec> capturedComponentChildren;
+            bool componentCaptureFailed;
+            string? componentCaptureNote = null;
+            try
+            {
+                capturedComponentChildren =
+                    CaptureComponentChildren(workflow, out componentCaptureFailed);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "Component sub-flow capture failed for workflow {WorkflowId} — saving the captured main flow without synced sub-flows",
+                    _workflowId);
+                capturedComponentChildren = Array.Empty<ComponentChildSpec>();
+                componentCaptureFailed = true;
+            }
+
+            if (componentCaptureFailed)
+            {
+                componentCaptureNote =
+                    " (Note: component sub-flows could not be captured in full — SAVE again later.)";
+            }
+
             await _dataService.SaveWorkflowAsync(WorkflowJson.ToRow(workflow));
 
             // A command-triggered flow IS a custom command: make sure it has a
@@ -5667,8 +5697,12 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             // stable. Best-effort — a child-sync failure never fails the save.
             // Sync runs from the save-start capture and RETURNS its status note
             // (#349) so the final StatusText assignment below composes it
-            // instead of overwriting it.
-            string? componentSyncNote = await SyncComponentChildrenAsync(workflow, capturedComponentChildren);
+            // instead of overwriting it. An incomplete capture (#361) still
+            // syncs the children that were captured, but must not run the
+            // orphan sweep — a missing key there is capture loss, not a
+            // removal in the editor.
+            string? componentSyncNote = await SyncComponentChildrenAsync(
+                workflow, capturedComponentChildren, captureComplete: !componentCaptureFailed);
 
             await _triggerService.ReloadAsync();
 
@@ -5713,6 +5747,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                     $"\"{workflow.Name}\" saved and live — triggers reloaded. Note: per-platform replies could not be saved.",
                 _ => $"\"{workflow.Name}\" saved and live — triggers reloaded."
             }) + (componentSyncNote ?? string.Empty)
+              + (componentCaptureNote ?? string.Empty)
               + (changedDuringSave
                     ? " Note: edits made while saving were not saved — press SAVE again."
                     : string.Empty);
@@ -5782,46 +5817,66 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     /// detached <see cref="WorkflowNode"/> copies CollectComponentChain
     /// already builds, so a mid-save canvas edit cannot leak into (or vanish
     /// from) this save's child rows (issue #349).
+    ///
+    /// Best-effort per node (issue #361): a node whose capture throws is
+    /// skipped and flagged via <paramref name="captureFailed"/>; children
+    /// captured for earlier nodes survive. <paramref name="captureFailed"/>
+    /// is false only when every node's sub-chains were captured, which is
+    /// what licenses the sync step's orphan sweep.
     /// </summary>
-    private List<ComponentChildSpec> CaptureComponentChildren(Workflow parent)
+    private List<ComponentChildSpec> CaptureComponentChildren(Workflow parent, out bool captureFailed)
     {
         var captured = new List<ComponentChildSpec>();
+        captureFailed = false;
 
         foreach (FlowCanvasNode node in Nodes)
         {
-            if (!IsMessageBlock(node.BlockType))
+            try
             {
-                continue;
-            }
-
-            // Buttons: one child per button whose sub-node has a chain.
-            var buttons = ParseButtonsConfig(node);
-            for (int i = 0; i < Math.Min(buttons.Count, 5); i++)
-            {
-                string label = buttons[i].TryGetValue("label", out var l) && l is string ls && !string.IsNullOrWhiteSpace(ls)
-                    ? ls.Trim()
-                    : $"Button {i + 1}";
-                string key = ButtonComponentKey(node.Id, i);
-                List<WorkflowNode> chain = CollectComponentChain(node, "button", i);
-                if (chain.Count == 0)
+                if (!IsMessageBlock(node.BlockType))
                 {
-                    continue; // empty chain → orphan sweep deletes any stale row
+                    continue;
                 }
 
-                captured.Add(new ComponentChildSpec(
-                    key, chain, WorkflowTriggerTypes.ButtonClick, $"{parent.Name} ▸ {label}"));
-            }
-
-            // Select menu: one child for the whole menu.
-            if (node.Config.TryGetValue("Menu", out string? menuJson) && !string.IsNullOrWhiteSpace(menuJson))
-            {
-                string key = MenuComponentKey(node.Id);
-                List<WorkflowNode> chain = CollectComponentChain(node, "menu", 0);
-                if (chain.Count > 0)
+                // Buttons: one child per button whose sub-node has a chain.
+                var buttons = ParseButtonsConfig(node);
+                for (int i = 0; i < Math.Min(buttons.Count, 5); i++)
                 {
+                    string label = buttons[i].TryGetValue("label", out var l) && l is string ls && !string.IsNullOrWhiteSpace(ls)
+                        ? ls.Trim()
+                        : $"Button {i + 1}";
+                    string key = ButtonComponentKey(node.Id, i);
+                    List<WorkflowNode> chain = CollectComponentChain(node, "button", i);
+                    if (chain.Count == 0)
+                    {
+                        continue; // empty chain → orphan sweep deletes any stale row
+                    }
+
                     captured.Add(new ComponentChildSpec(
-                        key, chain, WorkflowTriggerTypes.SelectMenu, $"{parent.Name} ▸ Menu"));
+                        key, chain, WorkflowTriggerTypes.ButtonClick, $"{parent.Name} ▸ {label}"));
                 }
+
+                // Select menu: one child for the whole menu.
+                if (node.Config.TryGetValue("Menu", out string? menuJson) && !string.IsNullOrWhiteSpace(menuJson))
+                {
+                    string key = MenuComponentKey(node.Id);
+                    List<WorkflowNode> chain = CollectComponentChain(node, "menu", 0);
+                    if (chain.Count > 0)
+                    {
+                        captured.Add(new ComponentChildSpec(
+                            key, chain, WorkflowTriggerTypes.SelectMenu, $"{parent.Name} ▸ Menu"));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // One bad node's sub-chain capture must not lose the rest of
+                // the save (#361): skip this node, keep everything captured
+                // so far, and let SaveAsync say so in its status text.
+                captureFailed = true;
+                _logger.LogWarning(ex,
+                    "Could not capture component sub-flows for node {NodeId} of workflow {WorkflowId} — continuing the save without them",
+                    node.Id, _workflowId);
             }
         }
 
@@ -5836,9 +5891,13 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     /// space included, or null when nothing synced) instead of appended to
     /// StatusText directly: SaveAsync assigns StatusText for its final
     /// success message, and that assignment used to destroy this note
-    /// (issue #349).
+    /// (issue #349). When <paramref name="captureComplete"/> is false the
+    /// capture was incomplete (#361), so the orphan sweep is skipped: a key
+    /// missing from a partial capture is capture loss, not evidence the
+    /// child was removed in the editor — the next complete SAVE sweeps again.
     /// </summary>
-    private async Task<string?> SyncComponentChildrenAsync(Workflow parent, IReadOnlyList<ComponentChildSpec> capturedChildren)
+    private async Task<string?> SyncComponentChildrenAsync(
+        Workflow parent, IReadOnlyList<ComponentChildSpec> capturedChildren, bool captureComplete)
     {
         try
         {
@@ -5877,8 +5936,11 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             }
 
             // Orphan sweep: children of this parent whose key vanished.
+            // Skipped on an incomplete capture (#361) — see the summary.
             int deleted = 0;
-            foreach (string key in existingKeys.Where(k => k.StartsWith(ComponentKeyPrefix, StringComparison.Ordinal)))
+            foreach (string key in captureComplete
+                         ? existingKeys.Where(k => k.StartsWith(ComponentKeyPrefix, StringComparison.Ordinal))
+                         : Enumerable.Empty<string>())
             {
                 if (presentKeys.Contains(key))
                 {
