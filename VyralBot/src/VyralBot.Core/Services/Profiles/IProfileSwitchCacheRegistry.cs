@@ -9,8 +9,9 @@ namespace VyralBot.Core.Services.Profiles;
 /// <remarks>
 /// Profile-scoped TTL caches (StreamEffectsConfigService's 250ms provider
 /// probe, CurrencyService's settings/unified caches, WatchtimeService's
-/// activity stamps, ChatEventSettingsService's settings dictionary) are
-/// keyed to the active profile's database, so they must drop the moment
+/// activity stamps, ChatEventSettingsService's settings dictionary) and
+/// per-profile pointers (SoundService's sounds directory, issue #395) are
+/// keyed to the active profile, so they must drop the moment
 /// the profile switches — <c>ProfileAwareDataService</c> re-points every
 /// data read at the new profile as soon as <c>current_profile.txt</c> is
 /// rewritten, long before a queued bus handler could run. The previous
@@ -28,7 +29,8 @@ namespace VyralBot.Core.Services.Profiles;
 ///
 /// Callback contract: cheap, synchronous, non-blocking clears only (the
 /// switch thread must never wait on a handler queue or a lock held across
-/// I/O for long). <see cref="InvalidateAll"/> isolates failures — a
+/// I/O for long — a clear that cannot take its lock immediately defers
+/// it and bumps a generation instead, issue #395). <see cref="InvalidateAll"/> isolates failures — a
 /// throwing callback is logged and skipped, never propagated, and never
 /// prevents the remaining callbacks or the switch itself. Registration
 /// is process-lifetime (there is no unregister): every registrant in
