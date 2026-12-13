@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -22,7 +23,10 @@ namespace VyralBot.UI.Tests;
 ///  4. App.xaml.cs has no stub usings, DI registrations, or boot start.
 ///  5. The live DI/startup docs no longer list the stubs as services.
 ///  6. (#275 follow-ups, #278) The repro_ki18.py probe shipped with #275 stays
-///     deleted and /repro_*.py probes are gitignored.
+///     deleted and /repro_*.py probes are gitignored. (#295) The probe check
+///     covers tracked files only (git ls-files --cached), so a developer's
+///     local gitignored repro_*.py scratch probe does not fail the guard,
+///     while a committed/staged probe still does.
 ///  7. (#278) interfaces.md has no orphan empty table header left by the
 ///     deleted Action/Trigger rows.
 ///  8. (#278) Tombstone docs attribute the Task.Delay(100) simulation to
@@ -150,15 +154,106 @@ public class Issue255StubRemovalGuardTests
             ?? throw new InvalidOperationException(
                 "Could not locate the repo root from " + AppContext.BaseDirectory);
 
+        AssertNoCommittedReproProbes(root);
+
+        var gitignore = ReadRepoFile(".gitignore");
+        Assert.Contains("/repro_*.py", gitignore);
+    }
+
+    // (#295) The probe guard must look at tracked files only: a developer's
+    // legitimate local repro_*.py scratch probe is gitignored (see
+    // .gitignore) and must not fail the guard, while a committed or staged
+    // (force-added) probe still must. git ls-files --cached lists exactly
+    // the tracked set; when git is unavailable (e.g. a source tarball) the
+    // strict filesystem check remains so the guard is never vacuous.
+    private static void AssertNoCommittedReproProbes(string root)
+    {
+        var tracked = GetTrackedFiles(root);
+        if (tracked is not null)
+        {
+            var trackedProbes = FindTrackedReproProbes(tracked);
+            Assert.True(
+                !trackedProbes.Any(p => p.Equals("repro_ki18.py", StringComparison.OrdinalIgnoreCase)),
+                "repro_ki18.py was a #255 reproduction probe shipped by #275; it must stay deleted (#278)");
+            Assert.True(trackedProbes.Count == 0,
+                "Reproduction probes must not be committed at the repo root: " + string.Join(", ", trackedProbes));
+            return;
+        }
+
         Assert.False(File.Exists(Path.Combine(root, "repro_ki18.py")),
             "repro_ki18.py was a #255 reproduction probe shipped by #275; it must stay deleted (#278)");
 
         var probesAtRoot = Directory.EnumerateFiles(root, "repro_*.py", SearchOption.TopDirectoryOnly).ToList();
         Assert.True(probesAtRoot.Count == 0,
             "Reproduction probes must not be committed at the repo root: " + string.Join(", ", probesAtRoot));
+    }
 
-        var gitignore = ReadRepoFile(".gitignore");
-        Assert.Contains("/repro_*.py", gitignore);
+    [Theory]
+    [InlineData("repro_ki18.py", true)]
+    [InlineData("repro_anything.py", true)]
+    [InlineData("REPRO_SCRATCH.PY", true)]
+    [InlineData("repro_.py", true)]
+    [InlineData("docs/repro_x.py", false)]
+    [InlineData("sub\\repro_x.py", false)]
+    [InlineData("repro_x.py.bak", false)]
+    [InlineData("myrepro_x.py", false)]
+    [InlineData("readme.py", false)]
+    public void IsTopLevelReproProbe_MatchesRootReproPyPatternOnly(string relativePath, bool expected)
+    {
+        Assert.Equal(expected, IsTopLevelReproProbe(relativePath));
+    }
+
+    [Fact]
+    public void TrackedReproProbes_Filter_FlagsTrackedRootProbes()
+    {
+        var flagged = FindTrackedReproProbes(new[]
+        {
+            "repro_ki18.py",
+            "VyralBot/src/VyralBot.sln",
+            "tests/VyralBot.UI.Tests/Issue255StubRemovalGuardTests.cs",
+            "docs/repro_x.py",
+        });
+
+        Assert.Equal(new[] { "repro_ki18.py" }, flagged);
+    }
+
+    [Fact]
+    public void GitignoredScratchProbeAtRoot_DoesNotFailGuard()
+    {
+        var root = FindRepoRoot()
+            ?? throw new InvalidOperationException(
+                "Could not locate the repo root from " + AppContext.BaseDirectory);
+
+        // Unique name so a developer's own scratch probes never collide.
+        var scratchName = $"repro_295_guard_scratch_{Guid.NewGuid():N}.py";
+        var scratchPath = Path.Combine(root, scratchName);
+        try
+        {
+            File.WriteAllText(scratchPath, "# gitignored scratch probe staged by the #295 guard test\n");
+
+            // Premise: the file really is gitignored local scratch, and the
+            // old filesystem enumeration WOULD have flagged it — without
+            // both, this test would pass vacuously.
+            Assert.NotNull(TryRunGit(root, "check-ignore", "-q", "--", scratchName));
+            Assert.Contains(
+                scratchPath,
+                Directory.EnumerateFiles(root, "repro_*.py", SearchOption.TopDirectoryOnly));
+
+            // The tracked set excludes it, so the guard passes while the
+            // scratch probe is present.
+            var tracked = GetTrackedFiles(root);
+            Assert.True(tracked is not null,
+                "git ls-files unavailable — cannot verify the #295 tracked-files guard path in this environment.");
+            Assert.DoesNotContain(scratchName, tracked!, StringComparer.OrdinalIgnoreCase);
+            AssertNoCommittedReproProbes(root);
+        }
+        finally
+        {
+            if (File.Exists(scratchPath))
+            {
+                File.Delete(scratchPath);
+            }
+        }
     }
 
     [Fact]
@@ -201,6 +296,66 @@ public class Issue255StubRemovalGuardTests
         Assert.True(
             Regex.IsMatch(source, "`ActionDispatcher`[^\\n]{0,80}simulat"),
             $"{relative} must attribute the Task.Delay(100) simulation to ActionDispatcher");
+    }
+
+    private static bool IsTopLevelReproProbe(string relativePath)
+    {
+        var normalized = relativePath.Replace('\\', '/');
+        return !normalized.Contains('/')
+            && normalized.StartsWith("repro_", StringComparison.OrdinalIgnoreCase)
+            && normalized.EndsWith(".py", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static List<string> FindTrackedReproProbes(IEnumerable<string> trackedRelativePaths)
+    {
+        return trackedRelativePaths.Where(IsTopLevelReproProbe).ToList();
+    }
+
+    // Tracked (index) files via `git ls-files -z --cached`, or null when git
+    // is unavailable / the directory is not a git worktree. -z keeps unusual
+    // filenames unquoted; entries are repo-relative with '/' separators.
+    private static List<string>? GetTrackedFiles(string root)
+    {
+        var output = TryRunGit(root, "ls-files", "-z", "--cached");
+        if (output is null)
+        {
+            return null;
+        }
+
+        return output.Split('\0', StringSplitOptions.RemoveEmptyEntries).ToList();
+    }
+
+    private static string? TryRunGit(string root, params string[] arguments)
+    {
+        try
+        {
+            var startInfo = new ProcessStartInfo("git")
+            {
+                WorkingDirectory = root,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+            };
+            foreach (var argument in arguments)
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+
+            using var process = Process.Start(startInfo);
+            if (process is null)
+            {
+                return null;
+            }
+
+            var output = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            return process.ExitCode == 0 ? output : null;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
+        {
+            _ = ex.Message;
+            return null;
+        }
     }
 
     private static bool IsTableSeparatorRow(string line)
