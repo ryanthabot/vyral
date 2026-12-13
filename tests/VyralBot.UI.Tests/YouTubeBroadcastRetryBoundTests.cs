@@ -176,9 +176,13 @@ public class YouTubeBroadcastRetryBoundTests
                          "QueryBroadcastsForChatIdAsync moved — update the #95 tests");
 
         var parameters = method.GetParameters();
-        object?[] args = parameters.Length >= 2
-            ? new object?[] { "active", cancellationToken }
-            : new object?[] { "active" };
+        // #170 added an optional shared per-round refresh-budget parameter;
+        // standalone queries pass null (own single-refresh bound).
+        object?[] args = parameters.Length >= 3
+            ? new object?[] { "active", cancellationToken, null }
+            : parameters.Length >= 2
+                ? new object?[] { "active", cancellationToken }
+                : new object?[] { "active" };
 
         return await (Task<string?>)method.Invoke(service, args)!;
     }

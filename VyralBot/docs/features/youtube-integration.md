@@ -23,7 +23,11 @@ info updates, and structured Super Chat / membership events.
   refreshed on 401 and proactively when close to expiry. Broadcast discovery
   retries exactly once after a refresh on 401/403, then fails cleanly (#95) —
   no unbounded refresh-retry recursion; discovery honours cancellation from
-  the poll loop.
+  the poll loop. One discovery round (the `active` query plus the
+  all-broadcasts fallback) shares a single refresh budget (#170): at most one
+  token refresh per round, so a persistently rejected token costs one refresh
+  and three `liveBroadcasts` calls per round instead of two and four; the
+  fallback query still runs with the possibly-refreshed token.
 - Chat-message persistence is enqueue-only (#63, mirroring #61 for Twitch/Kick):
   `ProcessChatMessageAsync` `TryWrite`s to a bounded DropOldest channel (capacity
   1024) drained by one consumer task (started only when a store is supplied,

@@ -48,6 +48,17 @@ public class YouTubeChatService : IYouTubeService, IDisposable
 
     private sealed record ChatStoreItem(string Platform, string Channel, IEvent Event);
 
+    /// <summary>
+    /// Per-discovery-round token-refresh budget (#170): shared by the
+    /// 'active' and fallback broadcast queries in one
+    /// <see cref="FindActiveLiveChatIdAsync"/> round so a persistently
+    /// rejected token costs at most one refresh per round, not one per query.
+    /// </summary>
+    private sealed class BroadcastDiscoveryRefreshBudget
+    {
+        public bool RefreshAttempted { get; set; }
+    }
+
     private readonly HttpClient _httpClient;
 
     private Platform? _platform;
@@ -1048,16 +1059,22 @@ public class YouTubeChatService : IYouTubeService, IDisposable
     {
         try
         {
-            await EnsureTokenFreshAsync(cancellationToken);
+            // One refresh budget for the whole round (#170): the proactive
+            // expiry refresh (if any) and both broadcast queries share it, so
+            // a persistently rejected token costs at most one refresh per
+            // round instead of one per query.
+            var refreshBudget = new BroadcastDiscoveryRefreshBudget();
+            if (await EnsureTokenFreshAsync(cancellationToken))
+                refreshBudget.RefreshAttempted = true;
 
             // First try active broadcasts
-            var chatId = await QueryBroadcastsForChatIdAsync("active", cancellationToken);
+            var chatId = await QueryBroadcastsForChatIdAsync("active", cancellationToken, refreshBudget);
             if (!string.IsNullOrEmpty(chatId))
                 return chatId;
 
             // Fall back to all broadcasts (upcoming, testing, etc. also have liveChatIds)
             _logger.LogInformation("🔍 No active broadcast found, checking all broadcasts...");
-            chatId = await QueryBroadcastsForChatIdAsync(null, cancellationToken);
+            chatId = await QueryBroadcastsForChatIdAsync(null, cancellationToken, refreshBudget);
             if (!string.IsNullOrEmpty(chatId))
                 return chatId;
 
@@ -1081,9 +1098,14 @@ public class YouTubeChatService : IYouTubeService, IDisposable
     /// On 401/403 the token is refreshed and the query retried exactly once
     /// (#95): a persistently rejected token fails cleanly instead of the
     /// unbounded refresh-retry recursion this method used to perform.
+    /// When <paramref name="refreshBudget"/> is supplied (#170) that single
+    /// refresh is shared across both queries of a discovery round: the
+    /// fallback query still runs with the possibly-refreshed token but does
+    /// not refresh again.
     /// </summary>
     /// <param name="broadcastStatus">Status filter (active, upcoming, completed) or null for all broadcasts.</param>
-    private async Task<string?> QueryBroadcastsForChatIdAsync(string? broadcastStatus, CancellationToken cancellationToken = default)
+    /// <param name="refreshBudget">Shared per-round refresh budget, or null for a standalone query (own single-refresh bound).</param>
+    private async Task<string?> QueryBroadcastsForChatIdAsync(string? broadcastStatus, CancellationToken cancellationToken = default, BroadcastDiscoveryRefreshBudget? refreshBudget = null)
     {
         try
         {
@@ -1111,15 +1133,26 @@ public class YouTubeChatService : IYouTubeService, IDisposable
 
                     var authRejected = response.StatusCode == System.Net.HttpStatusCode.Unauthorized ||
                                        response.StatusCode == System.Net.HttpStatusCode.Forbidden;
-                    if (authRejected && attempt == 0 && await RefreshTokenAsync(cancellationToken))
+                    if (authRejected && attempt == 0 &&
+                        (refreshBudget == null || !refreshBudget.RefreshAttempted))
                     {
-                        continue; // single retry with the refreshed token
+                        // Claim the shared per-round budget before refreshing
+                        // (#170), whether the refresh succeeds or not: the
+                        // fallback query in this round must not spend a
+                        // second refresh on a persistently rejected token.
+                        if (refreshBudget != null)
+                            refreshBudget.RefreshAttempted = true;
+
+                        if (await RefreshTokenAsync(cancellationToken))
+                        {
+                            continue; // single retry with the refreshed token
+                        }
                     }
 
                     if (authRejected)
                     {
                         _logger.LogWarning(
-                            "⚠️ YouTube still rejects the token after one refresh (status={Status}): {HttpStatus}; giving up broadcast discovery for now (#95).",
+                            "⚠️ YouTube still rejects the token after one refresh (status={Status}): {HttpStatus}; giving up broadcast discovery for now (#95/#170).",
                             broadcastStatus ?? "all", response.StatusCode);
                     }
 
@@ -1169,14 +1202,18 @@ public class YouTubeChatService : IYouTubeService, IDisposable
 
     #region Token Refresh
 
-    private async Task EnsureTokenFreshAsync(CancellationToken cancellationToken = default)
+    /// <returns>True when a refresh was attempted (token expiring soon).</returns>
+    private async Task<bool> EnsureTokenFreshAsync(CancellationToken cancellationToken = default)
     {
         if (_platform?.TokenExpiresAt.HasValue == true &&
             _platform.TokenExpiresAt.Value <= DateTime.UtcNow.AddMinutes(5))
         {
             _logger.LogInformation("🔄 YouTube access token expiring soon, refreshing...");
             await RefreshTokenAsync(cancellationToken);
+            return true;
         }
+
+        return false;
     }
 
     private async Task<bool> RefreshTokenAsync(CancellationToken cancellationToken = default)
