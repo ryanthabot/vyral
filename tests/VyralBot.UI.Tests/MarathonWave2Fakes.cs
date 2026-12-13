@@ -207,8 +207,8 @@ public class Wave2TestDataService : IDataService
     public Task<IEnumerable<EventStatistic>> GetEventStatisticsAsync(string? platform = null, string? eventType = null, int limit = 100, DateTime? startDate = null, DateTime? endDate = null) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<EventStatistic>> GetEventStatisticsByUsernameAsync(string username, string? platform = null) => throw new NotImplementedException(NotImplemented);
     public Task<int> DeleteEventStatisticsAsync() => throw new NotImplementedException(NotImplemented);
-    public Task<CurrencySetting?> GetCurrencySettingsAsync() => throw new NotImplementedException(NotImplemented);
-    public Task SaveCurrencySettingsAsync(CurrencySetting settings) => throw new NotImplementedException(NotImplemented);
+    public virtual Task<CurrencySetting?> GetCurrencySettingsAsync() => throw new NotImplementedException(NotImplemented);
+    public virtual Task SaveCurrencySettingsAsync(CurrencySetting settings) => throw new NotImplementedException(NotImplemented);
     public Task<UserCurrency?> GetUserCurrencyAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserCurrency>> GetUserCurrenciesAsync(string username) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserCurrency>> GetCurrencyLeaderboardAsync(int limit = 10, string? platform = null) => throw new NotImplementedException(NotImplemented);
@@ -370,12 +370,12 @@ public class Wave2TestDataService : IDataService
     public Task<PollVote?> GetPollVoteAsync(Guid pollId, string username, string platform) => throw new NotImplementedException(NotImplemented);
     public Task SavePollVoteAsync(PollVote vote) => throw new NotImplementedException(NotImplemented);
     public Task<int> GetPollVoteCountAsync(Guid pollId) => throw new NotImplementedException(NotImplemented);
-    public Task<UserWatchtime?> GetUserWatchtimeAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
+    public virtual Task<UserWatchtime?> GetUserWatchtimeAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserWatchtime>> GetAllUserWatchtimeAsync() => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserWatchtime>> GetTopWatchtimeUsersAsync(int limit = 10) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserWatchtime>> GetActiveViewersAsync() => throw new NotImplementedException(NotImplemented);
     public Task<int> GetTotalActiveViewersCountAsync() => throw new NotImplementedException(NotImplemented);
-    public Task SaveUserWatchtimeAsync(UserWatchtime watchtime) => throw new NotImplementedException(NotImplemented);
+    public virtual Task SaveUserWatchtimeAsync(UserWatchtime watchtime) => throw new NotImplementedException(NotImplemented);
     public Task DeactivateInactiveViewersAsync(DateTime inactiveSince) => throw new NotImplementedException(NotImplemented);
     public Task<int> DeactivateAllViewersAsync() => throw new NotImplementedException(NotImplemented);
     public Task ResetStreamSessionMinutesAsync() => throw new NotImplementedException(NotImplemented);

@@ -171,6 +171,7 @@ Where the major subsystems live and which doc covers them:
 | [services/test-event-publisher-service.md](services/test-event-publisher-service.md) | TestEventPublisher (canned events for testing + control API) |
 | [services/performance-monitor.md](services/performance-monitor.md) | Performance + pooling |
 | [services/profile-service.md](services/profile-service.md) | ProfileService |
+| [services/profile-switch-cache-registry.md](services/profile-switch-cache-registry.md) | Synchronous profile-switch cache invalidation (issue #389) |
 | [services/process-management.md](services/process-management.md) | Process management |
 | [services/tts-service.md](services/tts-service.md) | TextToSpeechService (!tts + spoken alerts, SAPI) |
 | [services/session-summary-service.md](services/session-summary-service.md) | Stream session summaries (post-stream report, SessionEndedEvent) |

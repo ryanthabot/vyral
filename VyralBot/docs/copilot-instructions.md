@@ -198,6 +198,7 @@ dotnet build src/VyralBot.sln
 - `trigger-engine.md` - Removed in #255 (KI-18); trigger automation is the Workflows engine — see `workflow-runtime.md`
 - `action-dispatcher.md` - Removed in #255 (KI-18); action execution is the Workflows engine — see `workflow-runtime.md`
 - `profile-service.md` - ProfileService file-based profile management
+- `profile-switch-cache-registry.md` - Synchronous profile-switch cache invalidation (issue #389)
 - `data-service.md` - IDataService/DapperDataService/ProfileAwareDataService overview
 - `data-services-detailed.md` - Detailed DapperDataService method reference
 - `twitch-service.md` - TwitchService (LightweightTwitchIrc + EventSub)
@@ -1462,6 +1463,7 @@ Users can export/import profiles via UI to migrate data. OAuth tokens need re-au
 
 - [DISTRIBUTION.md](../DISTRIBUTION.md) - Complete distribution guide
 - [profile-service.md](services/profile-service.md) - ProfileService API
+- [profile-switch-cache-registry.md](services/profile-switch-cache-registry.md) - Synchronous profile-switch cache invalidation (issue #389)
 
 ---
 

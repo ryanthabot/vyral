@@ -4,6 +4,7 @@ using VyralBot.Core.Services.EventBus;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
 using VyralBot.Core.Services.Currency;
+using VyralBot.Core.Services.Profiles;
 using VyralBot.Core.Services.StreamStatus;
 
 namespace VyralBot.Core.Services;
@@ -45,7 +46,8 @@ public class WatchtimeService
         ICurrencyService? currencyService = null,
         IStreamLiveRegistry? streamLiveRegistry = null,
         IEventBus? eventBus = null,
-        Func<DateTime>? utcNow = null)
+        Func<DateTime>? utcNow = null,
+        IProfileSwitchCacheRegistry? switchCacheRegistry = null)
     {
         _dataService = dataService ?? throw new ArgumentNullException(nameof(dataService));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -56,15 +58,31 @@ public class WatchtimeService
         // The stamps are keyed to the active profile's database rows; drop
         // them on a profile switch so the new profile's first messages are
         // recorded against its own rows immediately.
+        //
+        // Issue #389 audit: this bus-only hook shared the saturation lag —
+        // a delayed/dropped switch event left previous-profile stamps in
+        // place for up to ActivityPersistInterval (1min), suppressing the
+        // new profile's first persist per viewer. The synchronous registry
+        // is now the primary seam; the bus subscription remains as
+        // belt-and-braces (a second clear is a no-op).
+        switchCacheRegistry?.Register(InvalidateProfileScopedStamps);
+
         if (eventBus != null)
         {
             eventBus.SubscribeAsync<ProfileSwitchedEvent>(async e =>
             {
-                _lastPersistedActivity.Clear();
+                InvalidateProfileScopedStamps();
                 await Task.CompletedTask;
             });
         }
     }
+
+    /// <summary>
+    /// Drops the per-viewer activity stamps (issue #389 seam shared by the
+    /// synchronous profile-switch registry and the belt-and-braces
+    /// ProfileSwitchedEvent handler).
+    /// </summary>
+    private void InvalidateProfileScopedStamps() => _lastPersistedActivity.Clear();
 
     /// <summary>
     /// W1T4 gating decision (pure, unit-tested in WatchtimeGatingTests):

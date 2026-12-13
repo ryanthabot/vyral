@@ -1,4 +1,5 @@
 using VyralBot.Core.Services.EventBus;
+using VyralBot.Core.Services.Profiles;
 using VyralBot.Data;
 
 namespace VyralBot.UI.Services;
@@ -77,7 +78,12 @@ public sealed class StreamEffectsConfigService
     // #382: a profile switch is the other invalidation trigger — the
     // ctor subscribes to ProfileSwitchedEvent and drops the cache, so
     // the previous profile's provider/config can never be served to the
-    // new profile's effects.
+    // new profile's effects. Issue #389: that bus handler alone can lag
+    // under EventBus saturation (queued channel, DropOldest), so the
+    // primary seam is now the synchronous IProfileSwitchCacheRegistry
+    // registration below — ProfileService drops this cache on the switch
+    // thread itself, before the event is even published; the bus
+    // subscription remains as belt-and-braces.
     private static readonly TimeSpan ProviderCacheTtl = TimeSpan.FromMilliseconds(250);
 
     private readonly IDataService _data;
@@ -90,13 +96,15 @@ public sealed class StreamEffectsConfigService
     // store its (pre-invalidation) value into the cache afterwards.
     private long _providerCacheGeneration;
 
-    public StreamEffectsConfigService(IDataService data, IEventBus? eventBus = null)
-        : this(data, () => DateTimeOffset.UtcNow, eventBus)
+    public StreamEffectsConfigService(IDataService data, IEventBus? eventBus = null,
+        IProfileSwitchCacheRegistry? switchCacheRegistry = null)
+        : this(data, () => DateTimeOffset.UtcNow, eventBus, switchCacheRegistry)
     {
     }
 
     /// <summary>Clock-seam ctor for tests (TTL expiry without wall-clock sleeps).</summary>
-    internal StreamEffectsConfigService(IDataService data, Func<DateTimeOffset> utcNow, IEventBus? eventBus = null)
+    internal StreamEffectsConfigService(IDataService data, Func<DateTimeOffset> utcNow, IEventBus? eventBus = null,
+        IProfileSwitchCacheRegistry? switchCacheRegistry = null)
     {
         _data = data ?? throw new ArgumentNullException(nameof(data));
         _utcNow = utcNow ?? throw new ArgumentNullException(nameof(utcNow));
@@ -110,6 +118,18 @@ public sealed class StreamEffectsConfigService
         // previous profile's provider until the TTL expires. Synchronous
         // Subscribe: this is a constructor, and the production EventBus
         // registers synchronously (see IEventBus.Subscribe remarks).
+        //
+        // Issue #389: the bus dispatches through a queued channel, so that
+        // handler can lag arbitrarily under saturation (or be dropped by
+        // DropOldest) while ProfileAwareDataService already serves the new
+        // profile. The registry registration is therefore the PRIMARY
+        // seam: ProfileService.SwitchProfileAsync invokes it synchronously
+        // on the switch thread, right after rewriting
+        // current_profile.txt and before publishing the event. The bus
+        // subscription above stays as belt-and-braces (a second drop is a
+        // harmless clear + generation bump).
+        switchCacheRegistry?.Register(InvalidateCaches);
+
         if (eventBus != null)
         {
             eventBus.Subscribe<ProfileSwitchedEvent>(_ =>

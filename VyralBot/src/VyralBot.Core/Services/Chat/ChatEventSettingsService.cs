@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using VyralBot.Core.Services.EventBus;
+using VyralBot.Core.Services.Profiles;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
 
@@ -17,7 +18,8 @@ public class ChatEventSettingsService : IChatEventSettingsService
     private readonly SemaphoreSlim _cacheLock;
     private bool _isCacheLoaded;
 
-    public ChatEventSettingsService(IDataService dataService, ILogger<ChatEventSettingsService> logger, IEventBus eventBus)
+    public ChatEventSettingsService(IDataService dataService, ILogger<ChatEventSettingsService> logger, IEventBus eventBus,
+        IProfileSwitchCacheRegistry? switchCacheRegistry = null)
     {
         _dataService = dataService ?? throw new ArgumentNullException(nameof(dataService));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -29,6 +31,16 @@ public class ChatEventSettingsService : IChatEventSettingsService
         // The cache is keyed only by platform:eventType, so it must be dropped whenever
         // the active profile changes — otherwise the new profile is served the previous
         // profile's chat-event settings until the process restarts.
+        //
+        // Issue #389 audit: this cache has NO TTL backstop, so the bus-only
+        // hook was the worst of the saturation-lag pattern (a delayed or
+        // DropOldest-evicted switch event served previous-profile settings
+        // indefinitely). The synchronous registry is now the primary seam;
+        // the bus subscription remains as belt-and-braces. InvalidateCache
+        // takes _cacheLock briefly — bounded by one in-flight cache load,
+        // acceptable on the rare user-initiated switch thread.
+        switchCacheRegistry?.Register(InvalidateCache);
+
         _eventBus.SubscribeAsync<ProfileSwitchedEvent>(async e =>
         {
             _logger.LogInformation(

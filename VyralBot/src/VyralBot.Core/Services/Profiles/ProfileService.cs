@@ -19,14 +19,17 @@ public class ProfileService : IProfileService
 
     private readonly ILogger<ProfileService> _logger;
     private readonly IEventBus? _eventBus;
+    private readonly IProfileSwitchCacheRegistry? _switchCacheRegistry;
     private readonly string _profilesRootPath;
     private readonly string _currentProfilePath;
     private Profile? _currentProfile;
 
-    public ProfileService(ILogger<ProfileService> logger, IEventBus? eventBus = null)
+    public ProfileService(ILogger<ProfileService> logger, IEventBus? eventBus = null,
+        IProfileSwitchCacheRegistry? switchCacheRegistry = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _eventBus = eventBus;
+        _switchCacheRegistry = switchCacheRegistry;
 
         // Deterministic portable root: "appdata" next to the exe when writable,
         // else %LOCALAPPDATA%\VyralBot. The old fixed-walk heuristic produced a
@@ -257,7 +260,18 @@ public class ProfileService : IProfileService
         
         // Clear cached current profile to force reload
         _currentProfile = null;
-        
+
+        // Issue #389: drop profile-scoped caches SYNCHRONOUSLY, right
+        // after the current_profile.txt rewrite above — from this instant
+        // ProfileAwareDataService already serves the new profile's DB, so
+        // any cache still holding the previous profile's values is stale
+        // on its face. The EventBus publish below only enqueues onto the
+        // bounded channel, so under bus saturation (or a DropOldest
+        // eviction) the handler-side invalidation could lag arbitrarily
+        // past the switch; the subscription remains as belt-and-braces.
+        // InvalidateAll never throws (per-callback isolation).
+        _switchCacheRegistry?.InvalidateAll();
+
         // Publish profile switched event
         if (_eventBus != null)
         {

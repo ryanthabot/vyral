@@ -145,7 +145,7 @@ All system events extend `EventBase`.
 
 ### ProfileSwitchedEvent
 
-Raised when the active profile changes.
+Raised when the active profile changes. Note (issue #389): cache invalidation on profile switch does **not** rely on this event alone — `PublishAsync` only enqueues onto the bounded channel, so under saturation the handler can lag arbitrarily (or the event be DropOldest-evicted) while `ProfileAwareDataService` already serves the new profile. Profile-scoped caches drop synchronously via `IProfileSwitchCacheRegistry` on the switch thread, before this event is published; bus subscriptions remain as belt-and-braces. See `docs/services/profile-switch-cache-registry.md`.
 
 ```csharp
 public record ProfileSwitchedEvent : EventBase
