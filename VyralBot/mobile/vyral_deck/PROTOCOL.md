@@ -67,6 +67,16 @@ Client → server:
 `config_set` persists on the PC (config KV store) and is rebroadcast as
 `config` to every connected client, including the sender.
 
+## Server send timeouts
+
+Every server send (broadcasts and direct replies alike) is bounded at 2s
+covering the send-lock wait and the socket send. If a client stops reading,
+the server may drop/evict that connection after the timeout instead of
+blocking on it — the client should simply reconnect (the paired token is
+unchanged; no re-pairing is needed). The server also closes sessions on
+stop and on unpair; unpair closes are best-effort and concurrent, so a
+stalled client cannot delay the unpair of the others.
+
 ## Live-state payload
 
 `welcome.state` and every `state` frame carry the same map:
