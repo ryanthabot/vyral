@@ -8,8 +8,9 @@ namespace VyralBot.Integrations.Lights;
 /// the seam that lets VyralBot.Workflows drive the lights without referencing
 /// Integrations: the UI composition root registers this adapter against the
 /// SAME LightsManager instance the deck/chat triggers use, so provider
-/// config (re-read per call), the flash debounce lock and the fail-fast
-/// provider behavior are shared, not duplicated.
+/// config (re-read per call), the one-effect lock (flash and power
+/// serialized, issue #348) and the fail-fast provider behavior are
+/// shared, not duplicated.
 ///
 /// The client contract returns a user-facing result string and does not
 /// throw for transport/bridge failures (failure strings returned), so

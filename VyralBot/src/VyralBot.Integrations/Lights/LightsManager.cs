@@ -44,14 +44,15 @@ public sealed record LightsConfig(
 /// "blocked" (with the reason) instead of claiming a gated-off effect
 /// triggered; execution through this manager re-gates authoritatively.
 ///
-/// Gate order per gated effect: provider configured → offline gate →
+/// Gate order per gated effect: one light effect at a time (the shared
+/// flash/power lock, issue #348) → provider configured → offline gate →
 /// per-action cooldown / SetPower debounce → delegate. A null live
 /// registry or no live platform fails closed. The one exemption is the
 /// Settings-page manual test (<c>settingsManualTest: true</c>, passed only
 /// by the Settings test-flash button): it skips the offline gate and the
 /// cooldown admission (and does not consume the chat cooldown), and Hue
 /// may use the configured selection as today; the provider check and the
-/// while-running flash lock still apply. Blocked calls return a ⚠️ result
+/// while-running effect lock still apply. Blocked calls return a ⚠️ result
 /// string and never touch the provider; blocked attempts do not extend
 /// the cooldown window (it starts when an attempt is admitted).
 /// <see cref="FlashAsync"/>/<see cref="SetPowerAsync"/> delegate to the
@@ -81,15 +82,21 @@ public sealed class LightsManager(
     public const string OfflineMessage =
         "⚠️ Lights blocked while offline — no streaming platform is currently live.";
 
-    /// <summary>One-flash-at-a-time refusal (also the preflight answer while a flash runs).</summary>
+    /// <summary>One-effect-at-a-time refusal: a flash or power change is already in flight (also the preflight answer while any effect runs).</summary>
     public const string AlreadyRunningMessage =
         "⚠️ A light effect is already running — skipped.";
 
-    /// <summary>Flash debounce: one flash loop at a time. Rapid deck/chat
-    /// triggers that arrive while a flash runs are dropped (not queued) so
-    /// concurrent loops can never fight over light state or flood the bridge.
-    /// Kept for every caller, including the Settings test flash.</summary>
-    private readonly SemaphoreSlim _flashLock = new(1, 1);
+    /// <summary>One light effect at a time (issue #348): a single shared
+    /// lock serializes <see cref="FlashAsync"/> and <see cref="SetPowerAsync"/>
+    /// because both mutate light state — a flash snapshots the originals and
+    /// restores them when its loop ends, so a power change landing mid-flash
+    /// would report success and then be silently reverted by that restore
+    /// (and two overlapping power changes could interleave their
+    /// snapshot/PUT phases). Rapid deck/chat/workflow triggers that arrive
+    /// while any effect runs are dropped (not queued, <c>WaitAsync(0)</c>) so
+    /// concurrent effects can never fight over light state or flood the
+    /// bridge. Kept for every caller, including the Settings test flash.</summary>
+    private readonly SemaphoreSlim _effectLock = new(1, 1);
 
     private readonly object _gateLock = new();
     private DateTimeOffset? _lastFlashAt;
@@ -97,7 +104,7 @@ public sealed class LightsManager(
 
     public async Task<string> FlashAsync(string? hexColor, int times, int intervalMs, CancellationToken ct = default, bool settingsManualTest = false)
     {
-        if (!await _flashLock.WaitAsync(0).ConfigureAwait(false))
+        if (!await _effectLock.WaitAsync(0).ConfigureAwait(false))
         {
             return AlreadyRunningMessage;
         }
@@ -120,25 +127,43 @@ public sealed class LightsManager(
         }
         finally
         {
-            _flashLock.Release();
+            _effectLock.Release();
         }
     }
 
     public async Task<string> SetPowerAsync(bool on, CancellationToken ct = default, bool settingsManualTest = false)
     {
-        var snapshot = await config().ConfigureAwait(false);
-        var client = CreateClient(snapshot);
-        if (client is null)
+        // Shared one-effect lock (issue #348), same non-queuing refusal as
+        // FlashAsync: a power change must never run concurrently with a
+        // flash (whose restore would clobber a success already reported)
+        // or with another power change (interleaved snapshot/PUT phases).
+        // Acquired before the gate so a refused call consumes no debounce
+        // window — exactly as a refused flash consumes no cooldown.
+        if (!await _effectLock.WaitAsync(0).ConfigureAwait(false))
         {
-            return NotConfiguredMessage;
+            return AlreadyRunningMessage;
         }
 
-        if (!settingsManualTest && TryGate(snapshot, isFlash: false, admit: true) is { } blocked)
+        try
         {
-            return blocked;
-        }
+            var snapshot = await config().ConfigureAwait(false);
+            var client = CreateClient(snapshot);
+            if (client is null)
+            {
+                return NotConfiguredMessage;
+            }
 
-        return await client.SetPowerAsync(on, ct, settingsManualTest).ConfigureAwait(false);
+            if (!settingsManualTest && TryGate(snapshot, isFlash: false, admit: true) is { } blocked)
+            {
+                return blocked;
+            }
+
+            return await client.SetPowerAsync(on, ct, settingsManualTest).ConfigureAwait(false);
+        }
+        finally
+        {
+            _effectLock.Release();
+        }
     }
 
     public async Task<List<LightInfo>> GetLightsAsync(CancellationToken ct = default)
@@ -152,7 +177,9 @@ public sealed class LightsManager(
     /// <summary>
     /// Guardrail preflight (issue #139): the same checks <see cref="FlashAsync"/>
     /// / <see cref="SetPowerAsync"/> enforce, in the same order — provider
-    /// configured → flash lock free → offline → cooldown/debounce peek →
+    /// configured → effect lock free (either verb peek reports a running
+    /// flash <i>or</i> power change, issue #348) → offline →
+    /// cooldown/debounce peek →
     /// provider-level allow-list/configuration — but as a <i>peek</i>: it
     /// never records an admission, so the cooldown/debounce window still
     /// starts only when an effect is actually admitted at execution. The
@@ -170,7 +197,12 @@ public sealed class LightsManager(
             return NotConfiguredMessage;
         }
 
-        if (isFlash && _flashLock.CurrentCount == 0)
+        // Peek mirrors execution for BOTH verbs (issue #348): while any
+        // effect (flash or power) is in flight, execution refuses the call,
+        // so the preflight must report the same refusal here — otherwise
+        // the Discord path would publish/audit a "triggered" effect that
+        // execution then drops.
+        if (_effectLock.CurrentCount == 0)
         {
             return AlreadyRunningMessage;
         }

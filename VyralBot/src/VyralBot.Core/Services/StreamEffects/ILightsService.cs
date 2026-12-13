@@ -17,7 +17,8 @@ public sealed record LightsResult(bool Success, string Message);
 /// local bridge, or a generic webhook) for workflow execution. The single
 /// implementation adapts the existing <c>ILightsClient</c> singleton, so
 /// workflow triggers share the same provider config (re-read per call) and
-/// flash debounce as the VyralDeck buttons and chat stream-effect commands.
+/// one-effect-at-a-time lock as the VyralDeck buttons and chat
+/// stream-effect commands.
 /// Implementations never throw for provider problems (not configured,
 /// bridge offline, effect already running): those come back as a failed
 /// <see cref="LightsResult"/> so a workflow's error branch can route around

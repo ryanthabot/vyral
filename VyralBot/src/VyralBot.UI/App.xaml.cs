@@ -526,7 +526,7 @@ public partial class App : Application
                 // Core-side lights seam for the workflow lights_flash /
                 // lights_power nodes: adapts the SAME ILightsClient singleton
                 // above, so workflow triggers share its provider config and
-                // flash debounce with the deck/chat triggers.
+                // one-effect lock with the deck/chat triggers.
                 services.AddSingleton<VyralBot.Core.Services.StreamEffects.ILightsService>(sp =>
                     new VyralBot.Integrations.Lights.LightsServiceAdapter(
                         sp.GetRequiredService<VyralBot.Integrations.Lights.ILightsClient>()));
