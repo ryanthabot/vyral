@@ -31,20 +31,37 @@ namespace VyralBot.UI.Tests;
 ///    the read-modify-write, publishing outside the gate — publishing is
 ///    covered by TwitchCounterConcurrencyTests).
 ///
-/// The fake below blocks the FIRST GetVariableByNameAsync on a TCS, so
-/// at Dispose time the test deterministically has one holder inside the
-/// read-modify-write and 19 increments queued on the gate — no timing
-/// races in the setup.
+/// The fake below blocks counter reads on a TCS until the test releases
+/// them, so at Dispose time the test deterministically has one holder
+/// inside the read-modify-write and 19 increments queued on the gate —
+/// no timing races in the setup.
+///
+/// Issue #227: the follow-up reads/writes no longer stretch the window
+/// with Task.Delay(10/5) and completion is no longer raced against a
+/// 10s wall-clock deadline — under full-suite parallel load a legitimately
+/// delayed thread-pool continuation could outlive 10s and flake the
+/// test. The only timeouts left are 60s diagnostic backstops (same
+/// pattern as the #212 TimerGating deflake); the gate release in each
+/// test's finally keeps a failing test from leaving handlers blocked
+/// (per-test isolation).
 /// </summary>
 public class TwitchCounterDisposeRaceTests
 {
     private const int ConcurrentEvents = 20;
     private const int InitialFollowers = 100;
 
+    /// <summary>Diagnostic backstop only — completion is signal-gated, never deadline-gated.</summary>
+    private static readonly TimeSpan SignalTimeout = TimeSpan.FromSeconds(60);
+
     /// <summary>
     /// In-memory IDataService (interface reimplementation over
-    /// Wave2TestDataService, same pattern as CounterRaceDataService)
-    /// whose first counter read blocks until the test releases it.
+    /// Wave2TestDataService, same pattern as CounterRaceDataService).
+    /// Every counter read snapshots under the lock and then awaits
+    /// <see cref="ReleaseFirstGet"/>: before release, the single gate
+    /// holder is blocked inside the read-modify-write (signalled via
+    /// <see cref="FirstGetEntered"/>) and queued increments never reach
+    /// a read; after release, reads observe the completed gate and
+    /// proceed without blocking.
     /// </summary>
     private sealed class BlockingCounterDataService : Wave2TestDataService, IDataService
     {
@@ -54,7 +71,6 @@ public class TwitchCounterDisposeRaceTests
             ["twitch-followercount"] = InitialFollowers.ToString(),
             ["twitch-subscribercount"] = "50"
         };
-        private int _getCalls;
 
         public TaskCompletionSource<object?> FirstGetEntered { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -78,17 +94,10 @@ public class TwitchCounterDisposeRaceTests
                 snapshot = _values.TryGetValue(name, out var value) ? value : null;
             }
 
-            if (Interlocked.Increment(ref _getCalls) == 1)
-            {
-                // Holder-inside-RMW signal: the gate is held and this
-                // read will not return until the test releases it.
-                FirstGetEntered.TrySetResult(null);
-                await ReleaseFirstGet.Task.ConfigureAwait(false);
-            }
-            else
-            {
-                await Task.Delay(10).ConfigureAwait(false);
-            }
+            // Holder-inside-RMW signal: the production gate is held and
+            // this read will not return until the test releases it.
+            FirstGetEntered.TrySetResult(null);
+            await ReleaseFirstGet.Task.ConfigureAwait(false);
 
             if (snapshot == null)
             {
@@ -105,13 +114,14 @@ public class TwitchCounterDisposeRaceTests
             };
         }
 
-        public new async Task UpdateVariableValueAsync(string name, string? value)
+        public new Task UpdateVariableValueAsync(string name, string? value)
         {
-            await Task.Delay(5).ConfigureAwait(false);
             lock (_gate)
             {
                 _values[name] = value ?? string.Empty;
             }
+
+            return Task.CompletedTask;
         }
     }
 
@@ -155,46 +165,55 @@ public class TwitchCounterDisposeRaceTests
     {
         var data = new BlockingCounterDataService();
         var logger = new CapturingLogger<TwitchEventSubService>();
-        var service = CreateService(data, logger);
+        var (service, provider) = CreateService(data, logger);
         var increment = IncrementCounterMethod();
 
-        // Invoke synchronously: async methods run until their first
-        // incomplete await, so after this loop the first increment is
-        // deterministically blocked inside GetVariableByNameAsync
-        // (holding the gate) and the other 19 are queued on WaitAsync.
-        var tasks = new List<Task>();
-        for (var i = 0; i < ConcurrentEvents; i++)
+        try
         {
-            tasks.Add((Task)increment.Invoke(service, new object?[] { "twitch-followercount" })!);
+            // Invoke synchronously: async methods run until their first
+            // incomplete await, so after this loop the first increment is
+            // deterministically blocked inside GetVariableByNameAsync
+            // (holding the gate) and the other 19 are queued on WaitAsync.
+            var tasks = new List<Task>();
+            for (var i = 0; i < ConcurrentEvents; i++)
+            {
+                tasks.Add((Task)increment.Invoke(service, new object?[] { "twitch-followercount" })!);
+            }
+
+            await data.FirstGetEntered.Task.WaitAsync(SignalTimeout);
+
+            // Dispose racing the in-flight holder (Release in finally) and
+            // the 19 queued waiters (WaitAsync), then let the holder finish.
+            service.Dispose();
+            data.ReleaseFirstGet.TrySetResult(null);
+
+            var all = Task.WhenAll(tasks);
+            var winner = await Task.WhenAny(all, Task.Delay(SignalTimeout));
+            Assert.True(winner == all,
+                "increments did not complete after Dispose (queued WaitAsync never resolved). Statuses: "
+                + string.Join(", ", tasks.Select(t => t.Status.ToString())));
+
+            var faults = tasks.Where(t => t.IsFaulted)
+                .Select(t => t.Exception?.GetBaseException().GetType().Name + ": " + t.Exception?.GetBaseException().Message)
+                .ToList();
+            Assert.True(faults.Count == 0,
+                "ObjectDisposedException (or other fault) escaped IncrementCounterAsync across Dispose: "
+                + string.Join(" | ", faults));
+
+            // Each increment either completed or was logged-and-skipped;
+            // the counter must be a sane value in between either way.
+            var final = data.SnapshotValue("twitch-followercount");
+            Assert.True(int.TryParse(final, out var finalCount)
+                        && finalCount >= InitialFollowers
+                        && finalCount <= InitialFollowers + ConcurrentEvents,
+                $"counter ended at '{final}', outside [{InitialFollowers}, {InitialFollowers + ConcurrentEvents}]");
         }
-
-        await data.FirstGetEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-
-        // Dispose racing the in-flight holder (Release in finally) and
-        // the 19 queued waiters (WaitAsync), then let the holder finish.
-        service.Dispose();
-        data.ReleaseFirstGet.TrySetResult(null);
-
-        var all = Task.WhenAll(tasks);
-        var winner = await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(10)));
-        Assert.True(winner == all,
-            "increments did not complete after Dispose (queued WaitAsync never resolved). Statuses: "
-            + string.Join(", ", tasks.Select(t => t.Status.ToString())));
-
-        var faults = tasks.Where(t => t.IsFaulted)
-            .Select(t => t.Exception?.GetBaseException().GetType().Name + ": " + t.Exception?.GetBaseException().Message)
-            .ToList();
-        Assert.True(faults.Count == 0,
-            "ObjectDisposedException (or other fault) escaped IncrementCounterAsync across Dispose: "
-            + string.Join(" | ", faults));
-
-        // Each increment either completed or was logged-and-skipped;
-        // the counter must be a sane value in between either way.
-        var final = data.SnapshotValue("twitch-followercount");
-        Assert.True(int.TryParse(final, out var finalCount)
-                    && finalCount >= InitialFollowers
-                    && finalCount <= InitialFollowers + ConcurrentEvents,
-            $"counter ended at '{final}', outside [{InitialFollowers}, {InitialFollowers + ConcurrentEvents}]");
+        finally
+        {
+            data.ReleaseFirstGet.TrySetResult(null);
+            service.Dispose();
+            provider.Dispose();
+        }
     }
 
     [Fact]
@@ -202,31 +221,43 @@ public class TwitchCounterDisposeRaceTests
     {
         var data = new BlockingCounterDataService();
         var logger = new CapturingLogger<TwitchEventSubService>();
-        var service = CreateService(data, logger);
+        var (service, provider) = CreateService(data, logger);
         var increment = IncrementCounterMethod();
 
-        service.Dispose();
-
-        var task = (Task)increment.Invoke(service, new object?[] { "twitch-followercount" })!;
-
-        // Must complete (increment applied) or complete-with-logged-skip;
-        // an ObjectDisposedException escaping here fails the test.
-        await task.WaitAsync(TimeSpan.FromSeconds(10));
-
-        Assert.Equal(TaskStatus.RanToCompletion, task.Status);
-
-        var final = data.SnapshotValue("twitch-followercount");
-        Assert.True(int.TryParse(final, out var finalCount)
-                    && finalCount >= InitialFollowers
-                    && finalCount <= InitialFollowers + 1,
-            $"counter ended at '{final}', outside [{InitialFollowers}, {InitialFollowers + 1}]");
-
-        if (finalCount == InitialFollowers)
+        try
         {
-            // Skipped increments must be visible in the log, not silent.
-            Assert.True(
-                logger.HasEntryContaining("twitch-followercount", "dispos"),
-                "increment after Dispose was skipped without any log entry. Log so far:\n" + logger.Dump());
+            service.Dispose();
+
+            var task = (Task)increment.Invoke(service, new object?[] { "twitch-followercount" })!;
+
+            // Must complete (increment applied) or complete-with-logged-skip;
+            // an ObjectDisposedException escaping here fails the test.
+            await task.WaitAsync(SignalTimeout);
+
+            Assert.Equal(TaskStatus.RanToCompletion, task.Status);
+
+            var final = data.SnapshotValue("twitch-followercount");
+            Assert.True(int.TryParse(final, out var finalCount)
+                        && finalCount >= InitialFollowers
+                        && finalCount <= InitialFollowers + 1,
+                $"counter ended at '{final}', outside [{InitialFollowers}, {InitialFollowers + 1}]");
+
+            if (finalCount == InitialFollowers)
+            {
+                // Skipped increments must be visible in the log, not silent.
+                Assert.True(
+                    logger.HasEntryContaining("twitch-followercount", "dispos"),
+                    "increment after Dispose was skipped without any log entry. Log so far:\n" + logger.Dump());
+            }
+        }
+        finally
+        {
+            // No-op on the passing path (a disposed increment never reads);
+            // releases a hypothetically regressed post-dispose read so the
+            // failure surfaces as the backstop timeout, not a hung suite.
+            data.ReleaseFirstGet.TrySetResult(null);
+            service.Dispose();
+            provider.Dispose();
         }
     }
 
@@ -234,7 +265,7 @@ public class TwitchCounterDisposeRaceTests
     // Helpers
     // ----------------------------------------------------------------------
 
-    private static TwitchEventSubService CreateService(
+    private static (TwitchEventSubService Service, ServiceProvider Provider) CreateService(
         BlockingCounterDataService data, CapturingLogger<TwitchEventSubService> logger)
     {
         var clientProvider = new ServiceCollection()
@@ -242,7 +273,8 @@ public class TwitchCounterDisposeRaceTests
             .AddTwitchLibEventSubWebsockets()
             .BuildServiceProvider();
         var client = clientProvider.GetRequiredService<EventSubWebsocketClient>();
-        return new TwitchEventSubService(logger, new NoOpBus(), data, client);
+        var service = new TwitchEventSubService(logger, new NoOpBus(), data, client);
+        return (service, clientProvider);
     }
 
     private static MethodInfo IncrementCounterMethod()
