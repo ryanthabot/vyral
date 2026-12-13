@@ -60,4 +60,5 @@ UI consumers must marshal).
 `tests/VyralBot.UI.Tests/ObsWebSocketClientTests.cs` — auth hash vectors,
 loopback connect/request/event tests, fresh-password reconnect,
 user-disconnect cancels retry loop, oversized-frame drop. Config-editor
-round-trips are covered in `ObsWindowHostTests.cs`.
+round-trips are covered in `ObsWindowHostTests.cs` (default shape, custom
+non-default port, and absent/empty password with sane defaults).
