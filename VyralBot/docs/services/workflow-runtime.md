@@ -189,8 +189,9 @@ the public internet:
   an auth-scheme prefix (`Bearer …`, `Basic:…`, `Authorization:Bearer …`) —
   including the encoded-whitespace (`%20`/`%09`/`%0B`/`%0C`), double-encoded
   (`%2520`-style, #204/#234) and triple-encoded (`%252520`-style, #250)
-  separator forms, and repeated standalone separator runs
-  (`token %3D%3D …`, #250) —
+  separator forms, and repeated separator runs standalone
+  (`token %3D%3D …`, #250) or glued to the name (`token== …`,
+  `token:= …`, `token;== …`, #328) —
   whitespace collapsed, and the phrase capped at
   `MaxReasonPhraseLength` = 128 chars. The scrubbing lives in the shared
   `VyralBot.Core/Services/Security/ReasonPhraseScrubber.cs` (also used by

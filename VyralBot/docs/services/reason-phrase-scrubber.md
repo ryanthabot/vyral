@@ -4,7 +4,8 @@ File: `VyralBot/src/VyralBot.Core/Services/Security/ReasonPhraseScrubber.cs`
 (issue #189, follow-up to #178/#161; percent-encoded-space separators
 added by issue #204; `%0B`/`%0C` and double-encoded separators added by
 issue #234; repeated separator runs and triple-encoded separators added
-by issue #250; shared lights failure-text scrubbing built on it by issues
+by issue #250; glued separator runs added by issue #328; shared lights
+failure-text scrubbing built on it by issues
 #216/#249; source-audit bypass hardening — raw-string holes and
 whitespace-split member access — by issue #293).
 
@@ -90,6 +91,19 @@ lengths are 3, 5 or 7 chars; there is no decode loop), so quadruple-encoded
 forms stay untouched, and encoded separators between non-sensitive words
 (`Bad%252520Request`, `Bad%3D%3DRequest`) are left unchanged.
 
+Issue #328 closes the glued form of that run: a separator run attached to
+the sensitive name itself (`token== …`, `token:= …`, `token:: …`,
+`token%3D%3D …`, mixed literal/encoded runs, and runs spanning a segment
+delimiter such as `token;== …`) is one separator. Finding the assignment
+consumes the whole run, so a run-only remainder — or a run before a bare
+auth scheme (`token==Bearer …`) — still arms the skip of the spaced value
+(#205 shapes preserved), and a separator-run or separator-wrapped-scheme
+segment at the end of a multi-segment token (`token;== …`,
+`token;==Bearer …`) does the same. A run before a glued value
+(`token==SECRET`, `Bearer:SECRET`) drops only that token: the following
+benign word is never over-skipped. Runs between non-sensitive words
+(`Bad==Request`, `foo;== bar`) are left unchanged.
+
 ## Callers
 
 | Caller | Echo |
@@ -168,6 +182,13 @@ while literal raw text mentioning the property is not.
   standalone, leading, #205 continuation) redacted with trailing-word
   preservation; benign repeated/triple-encoded and quadruple-encoded
   (beyond the bound) phrases between non-sensitive words unchanged.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing328Tests.cs` — #328 direct
+  helper tests: glued separator runs (`token== …`, `token:= …`) and mixed
+  literal/encoded runs with spaced or glued values redacted, runs spanning
+  segment delimiters (`token;== …`) redacted, trailing benign words
+  preserved (including the glued-value counterexample `Bearer:SECRET …`),
+  benign phrases unchanged, plus the webhook plain-text body fallback
+  shape driven through `WebhookLightsClient`.
 - `tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — #249 lights
   tests driven through the webhook handler seam and the adapter's throwing
   client fake (credential-bearing transport/status/body/reason-phrase
