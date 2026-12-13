@@ -19,7 +19,7 @@ LIFX cloud style).
 - `src/VyralBot.Core/Services/StreamEffects/` — `StreamEffectEvent`, `StreamEffectPayloads` (verb list, anchored `TryMatchVerb` detection, the pinned Discord-only reply, and the pinned ⛔ blocked reply for gate-refused lights verbs), `StreamEffectCommandRouter` (`!flashlights` requires Mod, `!lightson`/`!lightsoff` require SeniorMod, `!streamdeck` requires Admin — see Discord gating below; audited to ModActions; Discord mod channels only; both entry points expose a `LightsGateCheck` seam the composition root wires to the lights gate). On Twitch/Kick/YouTube the same verbs never fire: the unified chat handler replies once (`'!<verb>' runs only in Discord mod channels.`) and publishes/audits nothing
 - `src/VyralBot.Core/Services/StreamEffects/ILightsService.cs` — Core-side lights seam (`FlashAsync` / `SetPowerAsync` → `LightsResult`) resolved by the workflow lights nodes; mirrors the `ISoundService` pattern so VyralBot.Workflows needs no Integrations reference
 - `src/VyralBot.Integrations/Lights/LightsServiceAdapter.cs` — adapts the `ILightsClient` singleton onto `ILightsService` (❌/⚠️ messages → failed result, throws → failed result with the caught text scrubbed through `LightsFailureSanitizer` — credentials/URLs/paths/control chars stripped, numeric HTTP status kept, benign text unchanged, generic fallback when nothing survives, issue #249 — run cancellation propagates); registered in `App.xaml.cs` against the same LightsManager instance as deck/chat
-- `src/VyralBot.Workflows/Nodes/BuiltIn/LightsNodes.cs` — `lights_flash` (Color/Times 1–20/IntervalMs 50–5000, variable-substituted, defaults #FF00AA/5/250) and `lights_power` (Action On/Off) nodes; unconfigured/offline/debounced fails the node so the error branch routes
+- `src/VyralBot.Workflows/Nodes/BuiltIn/LightsNodes.cs` — `lights_flash` (Color/Times 1–20/IntervalMs 50–5000, variable-substituted, defaults #FF00AA/5/250) and `lights_power` (Action On/Off) nodes; unconfigured/offline/debounced/already-running fails the node so the error branch routes
 
 ## How it works
 1. **Config** (per-profile config KV, category `StreamEffects`):
@@ -486,3 +486,10 @@ throwing client fake are scrubbed with benign words preserved (exact
 when the throw scrubs to nothing; plus a statement-level audit pinning
 every exception-message echo under `Integrations/Lights/` to a scrubbed
 statement.
+`tests/VyralBot.UI.Tests/LightsPowerFlashConcurrencyIssue348Tests.cs` —
+issue #348: SetPower during a flash, flash during SetPower, and SetPower
+during SetPower are each refused with
+`LightsManager.AlreadyRunningMessage` (the shared `_effectLock` — dropped,
+not queued, no bridge PUT from the refused call, the running effect
+completes and restores normally), and `CheckGateAsync` peeks report the
+same refusal for both verbs while an effect is in flight.
