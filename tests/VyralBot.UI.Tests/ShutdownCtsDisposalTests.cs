@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Text.Json;
+using KickLib.Client.Interfaces;
 using KickLib.Client.Models.Args;
 using KickLib.Client.Models.Events.Channel;
 using KickLib.Client.Models.Events.Chatroom;
@@ -11,6 +13,7 @@ using VyralBot.Core.Services.Profiles;
 using VyralBot.Data;
 using VyralBot.Integrations.Kick;
 using VyralBot.Integrations.Twitch;
+using VyralBot.Integrations.YouTube;
 using Xunit;
 
 namespace VyralBot.UI.Tests;
@@ -21,7 +24,8 @@ namespace VyralBot.UI.Tests;
 /// cancel-only shape).
 ///
 /// TwitchService (<c>_storeShutdownCts</c>), KickLibChatService
-/// (<c>_storeShutdownCts</c> + <c>_followerCountShutdownCts</c>) and
+/// (<c>_storeShutdownCts</c> + <c>_followerCountShutdownCts</c>),
+/// YouTubeChatService (<c>_storeShutdownCts</c>, #226) and
 /// TextToSpeechService (<c>_shutdownCts</c>) cancelled their shutdown CTS on
 /// Dispose but never disposed it — an undisposed CTS retains its timer /
 /// wait-handle state until GC. The contract under test:
@@ -150,6 +154,83 @@ public class ShutdownCtsDisposalTests
             Entered.TrySetResult();
             await Release.Task.ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// IKickClient proxy whose event-remove (unsubscribe) accessors throw.
+    /// KickLibChatService hard-constructs its client in the constructor (no
+    /// injection seam), so the #226 fault test swaps <c>_kickClient</c> for
+    /// this proxy via reflection — the same field-replacement seam the
+    /// Twitch faulted-reconnect test below uses, and the first step of
+    /// Kick Dispose, before any consumer cancel. Not sealed: DispatchProxy
+    /// generates a subclass of this type.
+    /// </summary>
+    public class ThrowingUnsubscribeKickProxy : DispatchProxy
+    {
+        private int _removeCalls;
+
+        public int RemoveCalls => Volatile.Read(ref _removeCalls);
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod != null
+                && targetMethod.Name.StartsWith("remove_", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref _removeCalls);
+                throw new InvalidOperationException("injected unsubscribe fault (#226)");
+            }
+
+            var returnType = targetMethod?.ReturnType;
+            if (returnType == null || returnType == typeof(void))
+            {
+                return null;
+            }
+
+            return returnType.IsValueType ? Activator.CreateInstance(returnType) : null;
+        }
+    }
+
+    private static ThrowingUnsubscribeKickProxy InstallThrowingUnsubscribeClient(KickLibChatService service)
+    {
+        var proxy = DispatchProxy.Create<IKickClient, ThrowingUnsubscribeKickProxy>();
+        var throwing = (ThrowingUnsubscribeKickProxy)(object)proxy;
+        var field = typeof(KickLibChatService).GetField(
+                        "_kickClient", BindingFlags.NonPublic | BindingFlags.Instance)
+                    ?? throw new InvalidOperationException("_kickClient field moved — update the #226 tests");
+        field.SetValue(service, proxy);
+        // Fail loudly at setup if the replacement did not take (the field is
+        // readonly): a Dispose that never hit the fault would pass vacuously.
+        Assert.Same(proxy, field.GetValue(service));
+        return throwing;
+    }
+
+    /// <summary>Enqueues one message through the private YouTube poll handler (same JSON shape as the #63 tests).</summary>
+    private static async Task ProcessYouTubeOneAsync(YouTubeChatService service, string id, string text)
+    {
+        var json = $$"""
+            {
+              "id": "{{id}}",
+              "snippet": {
+                "type": "textMessageEvent",
+                "publishedAt": "2026-01-01T00:00:00Z",
+                "textMessageDetails": { "messageText": "{{text}}" }
+              },
+              "authorDetails": {
+                "displayName": "alice",
+                "channelId": "chan1",
+                "profileImageUrl": "",
+                "isChatModerator": false,
+                "isChatOwner": false,
+                "isChatSponsor": false
+              }
+            }
+            """;
+        using var doc = JsonDocument.Parse(json);
+        var item = doc.RootElement.Clone();
+        var method = typeof(YouTubeChatService).GetMethod(
+                         "ProcessChatMessageAsync", BindingFlags.NonPublic | BindingFlags.Instance)
+                     ?? throw new InvalidOperationException("ProcessChatMessageAsync moved — update the #226 tests");
+        await (Task)method.Invoke(service, new object[] { item })!;
     }
 
     private static TwitchService MakeTwitch(IChatMessageStore? store = null)
@@ -357,6 +438,119 @@ public class ShutdownCtsDisposalTests
         finally
         {
             data.Release.TrySetResult();
+            try { service.Dispose(); } catch { /* cleanup only */ }
+        }
+    }
+
+    [Fact]
+    public async Task KickDispose_WhenUnsubscribeThrows_DisposesBothShutdownCtsViaFinallyAfterConsumersEnd()
+    {
+        // Fault path (#226): the first unsubscribe step in Dispose throws,
+        // jumping straight to the catch and skipping the consumer cancels
+        // in the try body entirely. The finally must still cancel both
+        // shutdown CTSs and schedule their (deferred, exactly-once)
+        // disposal — otherwise both CTSs leak and the consumers keep running.
+        var store = new GatedStore156();
+        var service = new KickLibChatService(
+            NullLogger<KickLibChatService>.Instance,
+            new Wave2TestDataService(),
+            new NoOpBus156(),
+            chatMessageStore: store);
+        var storeCts = CaptureCts(service, "_storeShutdownCts");
+        var followerCts = CaptureCts(service, "_followerCountShutdownCts");
+
+        try
+        {
+            InvokePrivate(service, "OnChatMessage", null, new ChatMessageEventArgs
+            {
+                Data = new ChatMessageEvent
+                {
+                    Id = "kick-226",
+                    Content = "seq-00",
+                    Sender = new MessageSender
+                    {
+                        Id = 42,
+                        Username = "alice"
+                    }
+                }
+            });
+            await store.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // Inject after the gated write is in flight: the proxy is only
+            // touched by Dispose's unsubscribe steps.
+            var throwing = InstallThrowingUnsubscribeClient(service);
+
+            await DisposeWithoutHangAsync(service.Dispose, "Kick");
+
+            // Anti-vacuous: the fault really fired at unsubscribe, before
+            // the try-body cancels could run.
+            Assert.True(throwing.RemoveCalls >= 1,
+                "Injected unsubscribe fault never fired — the Kick finally path was not exercised (#226).");
+
+            // Finally cancelled the CTSs, but disposal of the store CTS is
+            // deferred until the gated consumer actually ends.
+            Assert.False(IsDisposed(storeCts),
+                "Kick _storeShutdownCts was disposed immediately while the gated consumer was still running (#226).");
+
+            store.Release.TrySetResult();
+            Assert.True(await WaitUntilAsync(() => IsDisposed(storeCts) && IsDisposed(followerCts), timeoutMs: 8000),
+                "Kick shutdown CTS(s) were NOT disposed when the unsubscribe step threw — the Dispose finally did not run them (#226).");
+
+            // Re-entered Dispose (the faulted first pass never set
+            // _disposed) stays harmless: the finally's per-CTS cancels of
+            // already-disposed sources are caught and the Interlocked
+            // guards keep disposal exactly-once.
+            var ex = Record.Exception(service.Dispose);
+            Assert.Null(ex);
+        }
+        finally
+        {
+            store.Release.TrySetResult();
+            try { service.Dispose(); } catch { /* cleanup only */ }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // YouTubeChatService: _storeShutdownCts (#226, the #154 fix shape)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task YouTubeDispose_WithGatedStore_DoesNotHangAndDisposesStoreCtsOnlyAfterConsumerEnds()
+    {
+        // The pre-existing #63 pin (YouTubeDispose_DoesNotHangWhileStoreWriteGated)
+        // only proves Dispose returns while a write is gated. This pin proves
+        // the disposal itself: _storeShutdownCts is disposed only after the
+        // gated consumer ends — not immediately (ReadAllAsync would observe a
+        // disposed source) and not never (the #115 cancel-only leak).
+        var store = new GatedStore156();
+        var service = new YouTubeChatService(
+            NullLogger<YouTubeChatService>.Instance,
+            new Wave2TestDataService(),
+            new NoOpBus156(),
+            chatMessageStore: store);
+        var cts = CaptureCts(service, "_storeShutdownCts");
+
+        try
+        {
+            await ProcessYouTubeOneAsync(service, "msg-226", "seq-00");
+            await store.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.False(IsDisposed(cts));
+
+            await DisposeWithoutHangAsync(service.Dispose, "YouTube");
+
+            Assert.False(IsDisposed(cts),
+                "YouTube _storeShutdownCts was disposed immediately while the gated consumer was still running — disposal must be deferred to consumer completion (#226).");
+
+            store.Release.TrySetResult();
+            Assert.True(await WaitUntilAsync(() => IsDisposed(cts), timeoutMs: 8000),
+                "YouTube _storeShutdownCts was NOT disposed after the gated consumer ended (#226).");
+
+            var ex = Record.Exception(service.Dispose);
+            Assert.Null(ex);
+        }
+        finally
+        {
+            store.Release.TrySetResult();
             try { service.Dispose(); } catch { /* cleanup only */ }
         }
     }
