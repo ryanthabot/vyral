@@ -505,11 +505,14 @@ public class StreamEffectFollowUp139Tests
         public TaskCompletionSource FirstFlashPutCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseFirstFlashPut { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _flashPuts;
+        // Concurrent prior GETs (#216) may record at the same time.
+        private readonly object _recordGate = new();
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var body = request.Content == null ? null : await request.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            Requests.Add((request.RequestUri!.ToString(), request.Method.ToString(), body));
+            lock (_recordGate)
+                Requests.Add((request.RequestUri!.ToString(), request.Method.ToString(), body));
 
             if (request.Method == HttpMethod.Get)
             {

@@ -66,6 +66,7 @@ the same way, so the scheme still continues the skip to its own value.
 |---|---|
 | `HttpRequestNode` (`VyralBot.Workflows/Nodes/HttpNode.cs`, `ScrubReasonPhrase` delegate with `MaxReasonPhraseLength`) | non-2xx node error alongside the numeric status |
 | `DiscordService.ValidateTokenAsync` (`VyralBot.Integrations/Discord/DiscordService.cs`) | `HTTP {Status} {Reason}` rejection log warning |
+| `HueLightsClient.SanitizeBridgeDescription` (`VyralBot.Integrations/Lights/HueLightsClient.cs`, issue #216) | Hue error-in-200 bridge description surfaced in flash/power failure strings (transport failures there use a generic reason instead — see `stream-effects-lights.md`) |
 
 A grep-audit regression test (`ReasonPhraseScrubbing189Tests`) pins every
 `.ReasonPhrase` echo in `src/` to a `Scrub…` call on the same line, so a new

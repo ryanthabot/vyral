@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using VyralBot.Core.Services.Security;
 
 namespace VyralBot.Integrations.Lights;
 
@@ -23,6 +24,28 @@ public sealed class HueLightsClient(
     /// <summary>Allow-list refusal: an empty Hue light selection controls nothing — never every light on the bridge.</summary>
     public const string NoLightsSelectedMessage =
         "⚠️ No lights selected for Stream FX — pick lights in Settings → Stream FX (an empty selection controls nothing).";
+
+    /// <summary>
+    /// Generic failure reason for transport/parse failures (issue #216):
+    /// the raw exception message is never echoed into a result string (and
+    /// from there into chat or logs) because it routinely embeds the
+    /// request URI — with the app key in a path segment — plus credentials,
+    /// local paths and control chars, the same material the lights gate
+    /// stopped echoing in issue #191. Only Hue error-in-200 bridge
+    /// descriptions are surfaced, and only after scrubbing (see
+    /// <see cref="SanitizeBridgeDescription"/>).
+    /// </summary>
+    internal const string BridgeUnreachableReason =
+        "the Hue bridge could not be reached (check the bridge IP and app key in Settings → Stream FX)";
+
+    /// <summary>Bounded concurrency for the mid-SetPower priors snapshot (issue #216).</summary>
+    internal const int MaxConcurrentPriorReads = 4;
+
+    /// <summary>
+    /// Overall deadline for the whole priors snapshot (issue #216): one
+    /// dead-bridge timeout's worth of waiting, never one per light.
+    /// </summary>
+    internal static readonly TimeSpan PriorSnapshotDeadline = TimeSpan.FromSeconds(5);
 
     // A missing bridge / wrong IP must fail fast — the default HttpClient
     // timeout is 100s, and stacked triggers against a dead bridge would pile
@@ -52,7 +75,7 @@ public sealed class HueLightsClient(
             foreach (var id in targets)
                 originals.Add((id, await GetStateAsync(bridgeIp!, appKey!, id, ct).ConfigureAwait(false)));
 
-            var restoreFailures = new List<string>();
+            var restoreFailureCount = 0;
             // Mid-flash kill (issue #139): the abort check is polled between
             // toggles — before each cycle and each PUT, and in ≤50ms slices
             // of the inter-cycle delay — so saving Provider=None aborts the
@@ -95,9 +118,12 @@ public sealed class HueLightsClient(
                         await PutStateAsync(bridgeIp!, appKey!, id, RestoreBody(state), CancellationToken.None)
                             .ConfigureAwait(false);
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
-                        restoreFailures.Add($"{id}: {ex.Message}");
+                        // Count only (issue #216): the raw exception text
+                        // must never be retained for display/logging — it
+                        // may embed the request URI/app key.
+                        restoreFailureCount++;
                     }
                 }
             }
@@ -105,14 +131,14 @@ public sealed class HueLightsClient(
             if (abortReason is not null)
             {
                 var stopped = $"⚠️ Hue flash stopped — {abortReason}; previous light state restored.";
-                return restoreFailures.Count > 0
-                    ? $"{stopped} ({restoreFailures.Count} restore(s) failed)"
+                return restoreFailureCount > 0
+                    ? $"{stopped} ({restoreFailureCount} restore(s) failed)"
                     : stopped;
             }
 
             var message = $"💡 Flashed {targets.Count} light(s) {times}x.";
-            return restoreFailures.Count > 0
-                ? $"{message} ({restoreFailures.Count} restore(s) failed)"
+            return restoreFailureCount > 0
+                ? $"{message} ({restoreFailureCount} restore(s) failed)"
                 : message;
         }
         catch (FormatException)
@@ -121,7 +147,7 @@ public sealed class HueLightsClient(
         }
         catch (Exception ex)
         {
-            return $"❌ Hue flash failed: {ex.Message}";
+            return $"❌ Hue flash failed: {SafeFailureReason(ex, bridgeIp, appKey)}";
         }
     }
 
@@ -155,12 +181,10 @@ public sealed class HueLightsClient(
             // Snapshot each target's pre-batch power BEFORE any toggle
             // (best-effort: a failed snapshot read records an unknown
             // prior instead of failing a batch that previously needed
-            // no reads at all — see TryGetPriorOnAsync).
-            var priors = new List<(string Id, bool? PriorOn)>(targets.Count);
-            foreach (var id in targets)
-            {
-                priors.Add((id, await TryGetPriorOnAsync(bridgeIp!, appKey!, id, ct).ConfigureAwait(false)));
-            }
+            // no reads at all — see TryGetPriorOnAsync). Reads run with
+            // bounded concurrency under an overall deadline (issue #216):
+            // a dead bridge costs one deadline, not one timeout per light.
+            var priors = await SnapshotPriorsAsync(bridgeIp!, appKey!, targets, ct).ConfigureAwait(false);
 
             var body = on ? "{\"on\":true}" : "{\"on\":false}";
             foreach (var (id, priorOn) in priors)
@@ -187,7 +211,7 @@ public sealed class HueLightsClient(
             // restore the lights already switched, then report counts
             // alongside the failure — never a bare failure that hides a
             // half-applied batch.
-            var message = $"❌ Hue power switch failed: {ex.Message}";
+            var message = $"❌ Hue power switch failed: {SafeFailureReason(ex, bridgeIp, appKey)}";
             if (toggled.Count > 0)
             {
                 var (restored, restoreFailures, unknownPriors) =
@@ -196,6 +220,55 @@ public sealed class HueLightsClient(
             }
             return message;
         }
+    }
+
+    /// <summary>
+    /// Pre-batch power snapshot for every target (issues #191/#216):
+    /// per-light priors read with bounded concurrency
+    /// (<see cref="MaxConcurrentPriorReads"/>) under one overall deadline
+    /// (<see cref="PriorSnapshotDeadline"/>), so a dead or slow bridge
+    /// costs a single deadline instead of one HttpClient timeout per
+    /// light before toggling starts. Best-effort per light exactly as
+    /// the sequential snapshot was: a read that fails, is cancelled, or
+    /// misses the deadline records an unknown prior (null), target order
+    /// is preserved, and a cancelled caller still yields unknown priors
+    /// (the toggle loop's abort check then reports the stop honestly).
+    /// </summary>
+    private async Task<List<(string Id, bool? PriorOn)>> SnapshotPriorsAsync(
+        string bridgeIp, string appKey, IReadOnlyList<string> targets, CancellationToken ct)
+    {
+        var results = new bool?[targets.Count];
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(PriorSnapshotDeadline);
+        using var semaphore = new SemaphoreSlim(MaxConcurrentPriorReads);
+        var reads = targets.Select(async (id, index) =>
+        {
+            try
+            {
+                await semaphore.WaitAsync(deadline.Token).ConfigureAwait(false);
+                try
+                {
+                    results[index] = await TryGetPriorOnAsync(bridgeIp, appKey, id, deadline.Token)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    semaphore.Release();
+                }
+            }
+            catch (Exception)
+            {
+                // Queued past the deadline (or caller cancelled): the
+                // prior stays unknown rather than failing the batch.
+                results[index] = null;
+            }
+        }).ToArray();
+        await Task.WhenAll(reads).ConfigureAwait(false);
+
+        var priors = new List<(string Id, bool? PriorOn)>(targets.Count);
+        for (var i = 0; i < targets.Count; i++)
+            priors.Add((targets[i], results[i]));
+        return priors;
     }
 
     /// <summary>
@@ -291,7 +364,12 @@ public sealed class HueLightsClient(
         }
         catch (Exception ex)
         {
-            throw new InvalidOperationException($"❌ Could not load Hue lights: {ex.Message}", ex);
+            // Sanitized message and NO inner exception (issue #216): the
+            // caller surfaces/logs this exception (Settings status +
+            // LogError), and the raw transport exception embeds the
+            // request URI with the app key in its message chain.
+            throw new InvalidOperationException(
+                $"❌ Could not load Hue lights: {SafeFailureReason(ex, bridgeIp, appKey)}");
         }
     }
 
@@ -470,13 +548,96 @@ public sealed class HueLightsClient(
 
         if (error is { } err)
         {
-            var type = err.TryGetProperty("type", out var typeEl) ? typeEl.GetRawText() : "?";
+            // Numeric types only: the raw text of a non-numeric "type" is
+            // bridge-controlled and must never be interpolated verbatim.
+            var type = err.TryGetProperty("type", out var typeEl) && typeEl.ValueKind == JsonValueKind.Number
+                ? typeEl.GetRawText()
+                : "?";
             var description =
                 err.TryGetProperty("description", out var descEl) && descEl.ValueKind == JsonValueKind.String
                     ? descEl.GetString()
                     : err.GetRawText();
-            throw new InvalidOperationException($"Hue bridge error {type}: {description}");
+            // Sanitized at throw time (issue #216) so even the exception
+            // Message itself is safe if a caller ever logs it: bridge
+            // descriptions are preserved (#73) after scrubbing.
+            throw new HueBridgeException(type, SanitizeBridgeDescription(description));
         }
+    }
+
+    /// <summary>
+    /// Hue error-in-200 failure (issue #73/#216): carries the bridge's
+    /// type + (already sanitized) description so the failure-string
+    /// builders can surface the bridge's own reason without ever
+    /// echoing raw transport exception text.
+    /// </summary>
+    private sealed class HueBridgeException(string type, string description)
+        : InvalidOperationException($"Hue bridge error {type}: {description}")
+    {
+        public string Type { get; } = type;
+
+        public string Description { get; } = description;
+    }
+
+    /// <summary>
+    /// Chat/log-safe failure reason for a Hue failure (issue #216),
+    /// mirroring the lights-gate rule from issue #191: bridge error
+    /// descriptions are preserved after scrubbing; an HTTP status is
+    /// safe (numeric only); everything else — transport, timeout, parse
+    /// and any other exception — collapses to the generic
+    /// <see cref="BridgeUnreachableReason"/> because its Message may
+    /// embed the request URI (app key in a path segment), credentials,
+    /// local paths or control chars. As a final belt, the configured
+    /// bridge IP/app key are stripped verbatim if they ever appear.
+    /// </summary>
+    private static string SafeFailureReason(Exception ex, string? bridgeIp, string? appKey)
+    {
+        string reason;
+        if (ex is HueBridgeException hue)
+        {
+            var description = SanitizeBridgeDescription(hue.Description);
+            reason = description.Length > 0
+                ? $"Hue bridge error {hue.Type}: {description}"
+                : "the Hue bridge rejected the request";
+        }
+        else if (ex is HttpRequestException { StatusCode: { } statusCode })
+        {
+            reason = $"the Hue bridge responded {(int)statusCode}";
+        }
+        else
+        {
+            reason = BridgeUnreachableReason;
+        }
+
+        foreach (var secret in new[] { appKey, bridgeIp })
+        {
+            if (!string.IsNullOrWhiteSpace(secret))
+                reason = reason.Replace(secret, string.Empty, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return string.Join(" ", reason.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    /// <summary>
+    /// Scrubs one bridge-supplied error description for display
+    /// (issue #216): <see cref="ReasonPhraseScrubber.Scrub"/> strips
+    /// control chars, URL user-info/query/fragment and credential-shaped
+    /// assignments, but leaves "scheme://host/path" tokens (whose path
+    /// may carry the app key) and local filesystem paths intact — those
+    /// tokens are dropped whole. Benign descriptions ("unauthorized
+    /// user", "invalid value, 255, for parameter, xy") pass through.
+    /// </summary>
+    private static string SanitizeBridgeDescription(string? description)
+    {
+        if (string.IsNullOrWhiteSpace(description))
+            return string.Empty;
+
+        var scrubbed = ReasonPhraseScrubber.Scrub(description);
+        var tokens = scrubbed
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(token => !token.Contains("://", StringComparison.Ordinal)
+                && !token.Contains('/', StringComparison.Ordinal)
+                && !token.Contains('\\', StringComparison.Ordinal));
+        return string.Join(" ", tokens);
     }
 
     private static string FlashBody(double[]? xy) =>
