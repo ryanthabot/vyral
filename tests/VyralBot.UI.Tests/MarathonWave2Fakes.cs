@@ -372,7 +372,9 @@ public class Wave2TestDataService : IDataService
 /// settings are derived from it), and every add/remove mirrors a
 /// CurrencyTransaction audit row into the backing Wave2TestDataService the
 /// way the real CurrencyService does — the "BankWithdrawal" rows the
-/// cooldown's cross-restart fallback reads.
+/// cooldown's cross-restart fallback reads. Add/Remove reject amount
+/// &lt;= 0 exactly like production (#274; pinned in
+/// CurrencyFakeNonPositiveAmountPinTests).
 /// </summary>
 public class Wave2TestCurrencyService : ICurrencyService
 {
@@ -405,6 +407,11 @@ public class Wave2TestCurrencyService : ICurrencyService
 
     public virtual Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
     {
+        // #274: mirror production CurrencyService.cs:513-517 — amount <= 0 is
+        // false with no credit, no record and no audit row (pinned in
+        // CurrencyFakeNonPositiveAmountPinTests).
+        if (amount <= 0)
+            return Task.FromResult(false);
         Adds.Add((username, platform, amount, transactionType));
         var before = GetSync(username, platform);
         Balances[Key(username, platform)] = before + amount;
@@ -424,6 +431,9 @@ public class Wave2TestCurrencyService : ICurrencyService
 
     public Task<bool> RemoveCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Spend")
     {
+        // #274: mirror production CurrencyService.cs:610-614 (see Add above).
+        if (amount <= 0)
+            return Task.FromResult(false);
         if (GetSync(username, platform) < amount)
         {
             return Task.FromResult(false);

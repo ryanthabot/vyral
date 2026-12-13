@@ -56,6 +56,10 @@ public class Issue162BankWithdrawPlaceBidAndGatePinTests
 
         public override Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
         {
+            // #274: production rejects amount<=0 before any DB work, so the
+            // guard precedes fault injection (base re-checks it in Normal mode).
+            if (amount <= 0)
+                return Task.FromResult(false);
             if (Mode == CreditMode.ReturnFalse)
                 return Task.FromResult(false); // real service: DB fault -> false, no credit, no throw
             if (Mode == CreditMode.Throw)
@@ -230,6 +234,8 @@ public class Issue162BankWithdrawPlaceBidAndGatePinTests
 
         public Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
         {
+            // #274: production amount<=0 guard first (false, no credit/record).
+            if (amount <= 0) return Task.FromResult(false);
             if (FailAddsFor.Contains(username))
                 return Task.FromResult(false);
             SuccessfulAdds.Add((username, platform, amount, transactionType));
@@ -239,6 +245,7 @@ public class Issue162BankWithdrawPlaceBidAndGatePinTests
 
         public Task<bool> RemoveCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Spend")
         {
+            if (amount <= 0) return Task.FromResult(false); // #274: production guard
             if (FailAllRemoves || GetSync(username, platform) < amount) return Task.FromResult(false);
             Balances[Key(username, platform)] = GetSync(username, platform) - amount;
             return Task.FromResult(true);

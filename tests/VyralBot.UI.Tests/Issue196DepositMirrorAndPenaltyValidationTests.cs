@@ -63,6 +63,10 @@ public class Issue196DepositMirrorAndPenaltyValidationTests
 
         public Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
         {
+            // #274: production amount<=0 guard first (false, no credit/record;
+            // precedes fault injection, as production precedes DB work).
+            if (amount <= 0)
+                return Task.FromResult(false);
             if (AddMode == OpMode.ReturnFalse)
                 return Task.FromResult(false); // real service: DB fault -> false, no credit, no throw
             if (AddMode == OpMode.Throw)
@@ -81,6 +85,8 @@ public class Issue196DepositMirrorAndPenaltyValidationTests
 
         public Task<bool> RemoveCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Spend")
         {
+            if (amount <= 0)
+                return Task.FromResult(false); // #274: production guard, before fault injection
             if (RemoveMode == OpMode.Throw)
                 throw new InvalidOperationException("Injected wallet-debit fault (issue #196 test).");
             if (RemoveMode == OpMode.ReturnFalse || GetSync(username, platform) < amount)

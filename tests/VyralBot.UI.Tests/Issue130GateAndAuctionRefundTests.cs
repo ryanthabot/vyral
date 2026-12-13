@@ -262,6 +262,8 @@ public class Issue130GateAndAuctionRefundTests
 
         public Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
         {
+            // #274: production amount<=0 guard first (false, no credit/record).
+            if (amount <= 0) return Task.FromResult(false);
             if (FailAllAdds || FailAddsFor.Contains(username))
             {
                 return Task.FromResult(false); // transient DB fault: no credit, no throw
@@ -273,6 +275,7 @@ public class Issue130GateAndAuctionRefundTests
 
         public Task<bool> RemoveCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Spend")
         {
+            if (amount <= 0) return Task.FromResult(false); // #274: production guard
             if (GetSync(username, platform) < amount) return Task.FromResult(false);
             Balances[Key(username, platform)] = GetSync(username, platform) - amount;
             return Task.FromResult(true);

@@ -70,12 +70,17 @@ public class Issue213TrailingSettingsAndPenaltyNotifyTests
 
         public Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
         {
+            // #274: production amount<=0 guard (false, no credit).
+            if (amount <= 0)
+                return Task.FromResult(false);
             Balances[Key(username, platform)] = GetSync(username, platform) + amount;
             return Task.FromResult(true);
         }
 
         public Task<bool> RemoveCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Spend")
         {
+            if (amount <= 0)
+                return Task.FromResult(false); // #274: production guard
             if (GetSync(username, platform) < amount)
                 return Task.FromResult(false);
             Balances[Key(username, platform)] = GetSync(username, platform) - amount;
