@@ -350,7 +350,9 @@ public sealed class DeckServer : IDisposable
     // pending after the bound. An abandoned disposal is tracked per
     // port: an observation continuation logs its eventual fault (instead
     // of leaving it unobserved) and clears the pending entry, and until
-    // it settles StartAsync refuses the same port honestly.
+    // it settles StartAsync refuses the same port honestly. The timeout/
+    // fault warnings here are try/catch-guarded (issue #414) so a throwing
+    // logger can never fault shutdown or lose the pending tracking.
     private async Task<bool> DisposeAppBoundedAsync(WebApplication app, int port)
     {
         var disposalTask = app.DisposeAsync().AsTask();
@@ -361,15 +363,36 @@ public sealed class DeckServer : IDisposable
         }
         catch (TimeoutException)
         {
-            _logger.LogWarning(
-                "VyralDeck host disposal did not complete within 5s; disposal is still pending and the listener on port {Port} may still be held (the abandoned disposal continues in the background and any eventual fault will be logged)",
-                port);
+            // Track BEFORE logging (issue #414): the pending entry must be
+            // retained per timeout semantics even if the logger throws, and
+            // the warning itself is guarded so a logging fault can never
+            // fault StopAsync cleanup (same class as WebServer #377/#398).
             TrackPendingDisposal(disposalTask, port);
+            try
+            {
+                _logger.LogWarning(
+                    "VyralDeck host disposal did not complete within 5s; disposal is still pending and the listener on port {Port} may still be held (the abandoned disposal continues in the background and any eventual fault will be logged)",
+                    port);
+            }
+            catch
+            {
+                // A logging fault must not fault shutdown; the pending
+                // tracking above already stands.
+            }
+
             return false;
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "VyralDeck host disposal failed on port {Port}", port);
+            try
+            {
+                _logger.LogWarning(ex, "VyralDeck host disposal failed on port {Port}", port);
+            }
+            catch
+            {
+                // A logging fault must not fault shutdown (issue #414).
+            }
+
             return true;
         }
     }
@@ -891,16 +914,32 @@ public sealed class DeckServer : IDisposable
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
-            _logger.LogWarning(ex,
-                "VyralDeck direct send timed out after {TimeoutSeconds}s to stalled client '{DeviceName}'; evicting it",
-                ClientSocketTimeout.TotalSeconds, client.DeviceName);
+            // Guarded log (issue #414): a throwing logger must not skip
+            // the eviction below or fault the caller.
+            try
+            {
+                _logger.LogWarning(ex,
+                    "VyralDeck direct send timed out after {TimeoutSeconds}s to stalled client '{DeviceName}'; evicting it",
+                    ClientSocketTimeout.TotalSeconds, client.DeviceName);
+            }
+            catch
+            {
+            }
+
             EvictFailedClient(client);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex,
-                "VyralDeck direct send to client '{DeviceName}' failed; evicting it",
-                client.DeviceName);
+            try
+            {
+                _logger.LogWarning(ex,
+                    "VyralDeck direct send to client '{DeviceName}' failed; evicting it",
+                    client.DeviceName);
+            }
+            catch
+            {
+            }
+
             EvictFailedClient(client);
         }
     }
@@ -930,16 +969,32 @@ public sealed class DeckServer : IDisposable
             }
             catch (OperationCanceledException ex)
             {
-                _logger.LogWarning(ex,
-                    "VyralDeck broadcast send timed out after {TimeoutSeconds}s to stalled client '{DeviceName}'; evicting it and continuing with remaining clients",
-                    ClientSocketTimeout.TotalSeconds, client.DeviceName);
+                // Guarded log (issue #414): a throwing logger must not skip
+                // the eviction below or fault the whole broadcast.
+                try
+                {
+                    _logger.LogWarning(ex,
+                        "VyralDeck broadcast send timed out after {TimeoutSeconds}s to stalled client '{DeviceName}'; evicting it and continuing with remaining clients",
+                        ClientSocketTimeout.TotalSeconds, client.DeviceName);
+                }
+                catch
+                {
+                }
+
                 EvictFailedClient(client);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex,
-                    "VyralDeck broadcast send to client '{DeviceName}' failed; evicting it and continuing with remaining clients",
-                    client.DeviceName);
+                try
+                {
+                    _logger.LogWarning(ex,
+                        "VyralDeck broadcast send to client '{DeviceName}' failed; evicting it and continuing with remaining clients",
+                        client.DeviceName);
+                }
+                catch
+                {
+                }
+
                 EvictFailedClient(client);
             }
         });
@@ -1124,7 +1179,17 @@ public sealed class DeckServer : IDisposable
 
     private void Log(string message)
     {
-        _logger.LogInformation("VyralDeck: {Message}", message);
+        // Guarded (issue #414): StopAsync ends with a Log() line, so a
+        // throwing logger must not fault shutdown here either. The UI
+        // LogLine notification still fires — it is not logger output.
+        try
+        {
+            _logger.LogInformation("VyralDeck: {Message}", message);
+        }
+        catch
+        {
+        }
+
         LogLine?.Invoke(message);
     }
 
