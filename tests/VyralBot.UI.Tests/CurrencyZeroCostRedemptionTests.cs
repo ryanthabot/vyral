@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using VyralBot.Core.Services.Currency;
+using VyralBot.Core.Services.EventBus;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
 using Xunit;
@@ -18,6 +19,14 @@ namespace VyralBot.UI.Tests;
 /// A Cost &lt;= 0 refund is a no-op success and must short-circuit before
 /// <see cref="ICurrencyService.AddCurrencyAsync"/> is called at all; the
 /// non-positive guard inside AddCurrencyAsync itself stays untouched.
+///
+/// Issue #253 is the charge-side twin: <c>RedeemRewardAsync</c> called
+/// <see cref="ICurrencyService.RemoveCurrencyAsync"/> unconditionally, and
+/// production rejects amount &lt;= 0 there too — so a Cost == 0 reward passed
+/// CanRedeemAsync and then silently failed to redeem. Both directions of
+/// the fake below mirror the production guards exactly, and the charge
+/// must short-circuit the same way (Cost == 0 proceeds as a no-op charge;
+/// Cost &lt; 0 is rejected explicitly) instead of calling Remove at all.
 /// </summary>
 public class CurrencyZeroCostRedemptionTests
 {
@@ -80,6 +89,8 @@ public class CurrencyZeroCostRedemptionTests
         /// <summary>Every AddCurrencyAsync attempt, successful or not.</summary>
         public List<(string Username, string Platform, int Amount, string TransactionType)> AddAttempts { get; } = new();
         public List<(string Username, string Platform, int Amount, string TransactionType)> SuccessfulAdds { get; } = new();
+        /// <summary>Every RemoveCurrencyAsync attempt, successful or not.</summary>
+        public List<(string Username, string Platform, int Amount, string TransactionType)> RemoveAttempts { get; } = new();
 
         private static string Key(string u, string p) => $"{u}|{p}";
         private int GetSync(string u, string p) => Balances.TryGetValue(Key(u, p), out var b) ? b : 0;
@@ -100,9 +111,14 @@ public class CurrencyZeroCostRedemptionTests
 
         public Task<bool> RemoveCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Spend")
         {
-            // Deducting 0 is a no-op success here (balance check passes), so a
-            // zero-cost redeem reaches its post-deduction saves — the state
-            // the compensating RefundFailedRedeemAsync path exists for.
+            RemoveAttempts.Add((username, platform, amount, transactionType));
+            // Mirror production CurrencyService.cs:610-614 exactly, same as
+            // AddCurrencyAsync above. The earlier version of this fake
+            // treated deducting 0 as success — the opposite of production —
+            // which hid issue #253: in production a Cost==0 redeem reached
+            // this guard, got false, and silently returned null.
+            if (amount <= 0)
+                return Task.FromResult(false);
             if (GetSync(username, platform) < amount) return Task.FromResult(false);
             Balances[Key(username, platform)] = GetSync(username, platform) - amount;
             return Task.FromResult(true);
@@ -126,6 +142,24 @@ public class CurrencyZeroCostRedemptionTests
         public Task<IReadOnlyList<(string Platform, long Earned, long Spent)>> GetPerPlatformEarningsAsync(string viewerId) => throw new NotImplementedException();
     }
 
+    private sealed class CapturingEventBus : IEventBus
+    {
+        public List<CurrencyRewardRedeemedEvent> RedeemedEvents { get; } = new();
+
+        public Task PublishAsync<TEvent>(TEvent @event, CancellationToken cancellationToken = default) where TEvent : IEvent
+        {
+            if (@event is CurrencyRewardRedeemedEvent redeemed)
+                RedeemedEvents.Add(redeemed);
+            return Task.CompletedTask;
+        }
+
+        public Task<Guid> SubscribeAsync<TEvent>(Func<TEvent, Task> handler, CancellationToken cancellationToken = default) where TEvent : IEvent
+            => Task.FromResult(Guid.NewGuid());
+
+        public void Unsubscribe(Guid subscriptionId) { }
+        public int SubscriptionCount => 0;
+    }
+
     private sealed class CapturingLogger<T> : ILogger<T>
     {
         public List<(LogLevel Level, string Message)> Entries { get; } = new();
@@ -136,7 +170,7 @@ public class CurrencyZeroCostRedemptionTests
     }
 
     private static (CurrencyRewardsService Service, ZeroCostDataService Data, FaithfulGuardCurrencyService Currency, CurrencyReward Reward, CapturingLogger<CurrencyRewardsService> Logger)
-        CreateFixture(int cost)
+        CreateFixture(int cost, CapturingEventBus? eventBus = null)
     {
         var data = new ZeroCostDataService();
         var reward = new CurrencyReward
@@ -148,7 +182,7 @@ public class CurrencyZeroCostRedemptionTests
         var currency = new FaithfulGuardCurrencyService();
         currency.Balances["alice|Twitch"] = 500;
         var logger = new CapturingLogger<CurrencyRewardsService>();
-        var service = new CurrencyRewardsService(logger, data, currency);
+        var service = new CurrencyRewardsService(logger, data, currency, eventBus);
         return (service, data, currency, reward, logger);
     }
 
@@ -216,6 +250,91 @@ public class CurrencyZeroCostRedemptionTests
         Assert.Equal(500, currency.Balances["alice|Twitch"]); // nothing deducted, nothing owed
         Assert.Empty(data.Stored);                            // partially-saved row cleaned up
         Assert.Empty(currency.AddAttempts);                   // no 0-amount refund attempt
+        Assert.Empty(currency.RemoveAttempts);                // charge short-circuited: Remove never called with 0
         AssertNoCritical(logger);                             // no false "manual adjustment may be needed"
+    }
+
+    // ===== issue #253: the charge step (RedeemRewardAsync) =====
+
+    [Theory]
+    [InlineData(false, "Approved", true)]   // auto-approved: row saves AND publishes
+    [InlineData(true, "Pending", false)]    // approval-gated: row saves Pending, publishes only on approve
+    public async Task Redeem_ZeroCost_SucceedsWithoutCharge(bool requiresApproval, string expectedStatus, bool expectPublish)
+    {
+        var eventBus = new CapturingEventBus();
+        var (service, data, currency, reward, logger) = CreateFixture(cost: 0, eventBus);
+        reward.RequiresApproval = requiresApproval;
+
+        // The preconditions of the production bug: CanRedeemAsync passes at
+        // Cost 0 (balance < Cost is false), so the charge step is the only
+        // gate that can fail — and production RemoveCurrencyAsync(0) is false.
+        var (canRedeem, _) = await service.CanRedeemAsync(reward.Id, "alice", "Twitch");
+        Assert.True(canRedeem);
+
+        var redemptionId = await service.RedeemRewardAsync(reward.Id, "alice", "Twitch");
+
+        Assert.False(string.IsNullOrEmpty(redemptionId),
+            "zero-cost redeem must succeed (charge is a no-op), not silently return null");
+        var row = data.StoredRow(redemptionId!);
+        Assert.NotNull(row);
+        Assert.Equal(expectedStatus, row!.Status);
+        Assert.Equal(0, row.Cost);
+        Assert.Equal(1, reward.CurrentRedemptions);
+        Assert.Equal(1, data.Rewards[reward.Id].CurrentRedemptions);
+        Assert.Equal(500, currency.Balances["alice|Twitch"]); // nothing charged, nothing minted
+        Assert.Empty(currency.RemoveAttempts);                // short-circuit: RemoveCurrencyAsync never called with 0
+        Assert.Empty(currency.AddAttempts);
+        if (expectPublish)
+        {
+            var published = Assert.Single(eventBus.RedeemedEvents);
+            Assert.Equal(redemptionId, published.RedemptionId);
+            Assert.Equal(reward.Id, published.RewardId);
+            Assert.Equal(0, published.Cost);
+            Assert.Equal("alice", published.Username);
+        }
+        else
+        {
+            Assert.Empty(eventBus.RedeemedEvents);
+        }
+        AssertNoCritical(logger);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(-5)]
+    public async Task Redeem_NegativeCost_RejectedExplicitlyBeforeAnyChargeOrSave(int cost)
+    {
+        var eventBus = new CapturingEventBus();
+        var (service, data, currency, reward, logger) = CreateFixture(cost, eventBus);
+
+        Assert.Null(await service.RedeemRewardAsync(reward.Id, "alice", "Twitch"));
+
+        Assert.Empty(data.Stored);                            // no redemption row
+        Assert.Equal(0, reward.CurrentRedemptions);
+        Assert.Equal(500, currency.Balances["alice|Twitch"]); // balance untouched
+        Assert.Empty(currency.RemoveAttempts);                // rejected before the charge, not by its guard
+        Assert.Empty(currency.AddAttempts);
+        Assert.Empty(eventBus.RedeemedEvents);
+        Assert.Contains(logger.Entries,
+            e => e.Level == LogLevel.Warning && e.Message.Contains("negative cost"));
+        AssertNoCritical(logger);
+    }
+
+    [Fact]
+    public async Task Redeem_PositiveCost_StillChargesExactlyOnce()
+    {
+        var eventBus = new CapturingEventBus();
+        var (service, data, currency, reward, logger) = CreateFixture(cost: 100, eventBus);
+        reward.RequiresApproval = false;
+
+        var redemptionId = await service.RedeemRewardAsync(reward.Id, "alice", "Twitch");
+
+        Assert.False(string.IsNullOrEmpty(redemptionId));
+        Assert.Equal(100, data.StoredRow(redemptionId!)!.Cost);
+        Assert.Equal(400, currency.Balances["alice|Twitch"]);
+        Assert.Single(currency.RemoveAttempts,
+            a => a.Amount == 100 && a.TransactionType == "Spend");
+        Assert.Single(eventBus.RedeemedEvents);
+        AssertNoCritical(logger);
     }
 }

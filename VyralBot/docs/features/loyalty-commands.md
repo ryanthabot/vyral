@@ -65,11 +65,16 @@ publishes onto the event bus:
   happen, *unless the refund itself reports failure* (`AddCurrencyAsync`
   returns `false`): that case is CRITICAL-logged for manual adjustment (the
   viewer may stay charged) and is never *reported* as refunded. A refund is
-  only claimed when it actually landed. Exception (issue #169): a
-  zero/non-positive `Cost` (legacy/imported reward) was never charged, so
-  both refund paths short-circuit as a no-op success before calling
-  `AddCurrencyAsync` — whose `<= 0` guard stays in place for other callers —
-  and a failed zero-cost redeem cleans up its partial row silently.
+  only claimed when it actually landed. Exception (issues #169/#253): a
+  zero `Cost` (legacy/imported reward) is never charged, so the charge step
+  itself short-circuits as a no-op success before calling
+  `RemoveCurrencyAsync` — whose `<= 0` guard stays in place for other
+  callers — and the redeem proceeds to its saves and publish normally; a
+  *negative* `Cost` is rejected explicitly (warning logged) before any
+  charge or save instead of relying on that guard incidentally blocking
+  it. Both refund paths likewise short-circuit for `Cost <= 0` as a no-op
+  success before calling `AddCurrencyAsync`, and a failed zero-cost redeem
+  cleans up its partial row silently.
 - **`rewardredeemed` fan-out.** Only after the charge and both saves are
   durable does the service publish `CurrencyRewardRedeemedEvent`, which
   `WorkflowTriggerService` dispatches onto the same canonical

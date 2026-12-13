@@ -262,15 +262,41 @@ public class CurrencyRewardsService : ICurrencyRewardsService
                 return null;
             }
 
-            // Deduct currency
-            var removed = await _currencyService.RemoveCurrencyAsync(
-                username, platform, reward.Cost, $"Redeemed: {reward.Name}", "Spend");
-
-            if (!removed)
+            // Deduct currency. A zero-cost reward (legacy/imported row) was
+            // never charged, so its charge is a no-op success — short-circuit
+            // before RemoveCurrencyAsync, whose <= 0 guard returns false by
+            // design (other callers rely on it); treating that false as a
+            // failed charge would silently fail every zero-cost redeem even
+            // though CanRedeemAsync passed (issue #253, mirroring the
+            // reject/refund short-circuits for #169). A negative cost is
+            // corrupt data: reject explicitly here instead of relying on
+            // that same guard incidentally blocking the charge.
+            if (reward.Cost < 0)
             {
+                _logger.LogWarning(
+                    "User {Username} cannot redeem reward {RewardId}: reward has negative cost {Cost}",
+                    username, rewardId, reward.Cost);
                 return null;
             }
-            charged = true;
+
+            if (reward.Cost == 0)
+            {
+                // Treated as charged so a failed post-charge save still runs
+                // RefundFailedRedeemAsync's partial-row cleanup; that path
+                // skips the (never-owed) refund itself for Cost <= 0.
+                charged = true;
+            }
+            else
+            {
+                var removed = await _currencyService.RemoveCurrencyAsync(
+                    username, platform, reward.Cost, $"Redeemed: {reward.Name}", "Spend");
+
+                if (!removed)
+                {
+                    return null;
+                }
+                charged = true;
+            }
 
             // Create redemption record
             redemption = new CurrencyRedemption
