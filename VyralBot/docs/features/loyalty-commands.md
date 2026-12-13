@@ -133,6 +133,17 @@ in-flight mutation — can never be evicted and orphaned onto a second
 semaphore for the same account. Pinned by
 `tests/VyralBot.UI.Tests/Issue130GateAndAuctionRefundTests.cs`.
 
+**Follow-up (issue #222).** The same refcount-pinned, CAS-claimed eviction
+now bounds `CurrencyRewardsService._redemptionGates` and `_rewardGates`
+(each past 10,000 entries, one sweep per minute per map): a redemption id is
+processed once, so its gate entry is idle forever right after use, and a
+busy channel previously accumulated one `SemaphoreSlim` per redemption ever
+handled. Approval/rejection/complete pin the redemption holder for the whole
+issue → `WaitAsync` → work → release span, so an eviction sweep can never
+split one redemption across two semaphores (Approve and Reject racing on
+different gates). Pinned by
+`tests/VyralBot.UI.Tests/Issue222RedemptionGateEvictionTests.cs`.
+
 **Follow-ups (issue #162).** `PlaceBidAsync` now claims first, like Cancel:
 the new bidder is saved as current *before* any money moves, so a failed
 auction save issues no charge and no refund and the bid stays retryable.
