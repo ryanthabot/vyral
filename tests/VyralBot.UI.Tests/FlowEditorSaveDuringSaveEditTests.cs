@@ -1,3 +1,4 @@
+using System.Collections;
 using System.IO;
 using System.Reflection;
 using System.Text.Json;
@@ -6,6 +7,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using VyralBot.Core.Services.EventBus;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
+using VyralBot.UI.Controls.FlowCanvas;
 using VyralBot.UI.Services;
 using VyralBot.UI.ViewModels;
 using VyralBot.Workflows.Models;
@@ -532,6 +534,377 @@ public class FlowEditorSaveDuringSaveEditTests
             var map = Command.ParsePlatformResponses(row!.PlatformResponsesJson);
             Assert.Equal("twitch links", map.GetValueOrDefault("Twitch"));
             Assert.Equal("kick links", map.GetValueOrDefault("Kick"));
+        }
+        finally
+        {
+            await CleanupAsync(vm, draftPath, gated);
+        }
+    }
+
+    // ======================================================================
+    // Issue #371 (#364 review follow-ups): pin the two degradation branches
+    // the test above cannot reach — it poisons the ONLY message node, so no
+    // sibling capture and no pre-existing child row prove survival.
+    // (1) Partial capture: a good message node's child captured earlier in
+    //     the same synchronous capture must still sync/persist when a later
+    //     node's capture throws; the throwing node is skipped and flagged.
+    // (2) Orphan-sweep-skip: on an incomplete capture the sync step must
+    //     not sweep — pre-existing child rows whose keys are absent from
+    //     the partial capture are capture loss, not editor removals.
+    // ======================================================================
+
+    /// <summary>
+    /// Fault-injecting <see cref="FlowCanvasNode.Config"/> for the "bad"
+    /// sub-chain node: enumerates normally except on the
+    /// <see cref="ThrowOnEnumeration"/>-th enumeration, where it throws
+    /// exactly once. <c>SaveAsync</c> enumerates every canvas node's Config
+    /// twice before component capture (the save-start
+    /// <c>SerializeSnapshot</c>, then <c>AssembleWorkflow</c>) and only then
+    /// copies chain-node Configs inside <c>CollectComponentChain</c> — so
+    /// the third enumeration lands inside the bad node's per-node capture
+    /// try (#361), while the snapshot/assemble before it and the
+    /// changed-during-save snapshot + undo re-baseline after it stay
+    /// healthy. (The null-Id poison used above cannot do this: the by-id
+    /// map build throws for EVERY node's capture, good ones included.)
+    /// Installed through the backing field after <c>InitializeAsync</c> —
+    /// no PropertyChanged, so no debounce snapshot enumerates it early and
+    /// the count starts at zero entering <c>SaveAsync</c>.
+    /// </summary>
+    private sealed class ThrowOnNthEnumerationConfig : Dictionary<string, string>,
+        IEnumerable<KeyValuePair<string, string>>
+    {
+        private const int ThrowOnEnumeration = 3;
+        private int _enumerations;
+
+        public ThrowOnNthEnumerationConfig(IDictionary<string, string> inner) : base(inner) { }
+
+        public new IEnumerator<KeyValuePair<string, string>> GetEnumerator()
+        {
+            _enumerations++;
+            if (_enumerations == ThrowOnEnumeration)
+            {
+                throw new InvalidOperationException(
+                    "simulated component-capture failure (issue #371): Config enumeration throws during CaptureComponentChildren");
+            }
+            return base.GetEnumerator();
+        }
+
+        IEnumerator<KeyValuePair<string, string>> IEnumerable<KeyValuePair<string, string>>.GetEnumerator()
+            => GetEnumerator();
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private static void InstallThrowingConfig(FlowCanvasNode node)
+    {
+        var field = typeof(FlowCanvasNode).GetField(
+            "_config", BindingFlags.NonPublic | BindingFlags.Instance);
+        Assert.NotNull(field);
+        var original = (Dictionary<string, string>)field!.GetValue(node)!;
+        field.SetValue(node, new ThrowOnNthEnumerationConfig(original));
+    }
+
+    /// <summary>
+    /// Points the VM's tracked component sub-node map at the loaded
+    /// sub-nodes — the pairing <c>EnsureComponentSubNodes</c> builds when a
+    /// canvas is attached. Without it, <c>CollectComponentChain</c>'s
+    /// fallback scan matches the FIRST "button0" sub-node for every parent,
+    /// so two message nodes could never capture distinct chains here.
+    /// </summary>
+    private static void TrackComponentSubNode(FlowEditorViewModel vm, string parentNodeId, string subNodeId)
+    {
+        var field = typeof(FlowEditorViewModel).GetField(
+            "_componentSubNodes", BindingFlags.NonPublic | BindingFlags.Instance);
+        Assert.NotNull(field);
+        var map = (Dictionary<string, string>)field!.GetValue(vm)!;
+        map[$"{parentNodeId}:button:0"] = subNodeId;
+    }
+
+    /// <summary>
+    /// The deterministic child-row id for a component key (MD5 → GUID "N"),
+    /// invoked via reflection so seeded rows carry the exact id the orphan
+    /// sweep would compute — otherwise a seeded row the sweep should delete
+    /// would survive the sweep's id lookup and the pin would be vacuous.
+    /// </summary>
+    private static string DeterministicWorkflowId(string componentKey)
+    {
+        var method = typeof(FlowEditorViewModel).GetMethod(
+            "DeterministicWorkflowId", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+        return (string)method!.Invoke(null, new object[] { componentKey })!;
+    }
+
+    private static string ButtonKey(string workflowId, string parentNodeId) =>
+        $"vyralwf:{workflowId}:{parentNodeId}:btn0";
+
+    /// <summary>
+    /// A flow with TWO message nodes, each carrying one wired button
+    /// sub-chain: msgGood → btnsubGood → childGood ("good child hi") and
+    /// msgBad → btnsubBad → childBad ("bad child hi"). msgGood precedes
+    /// msgBad on the canvas, so its capture runs first.
+    /// </summary>
+    private static Workflow MakeWorkflowWithTwoButtonChildren(string workflowId, string commandId) => new()
+    {
+        Id = workflowId,
+        Name = "Links flow",
+        Enabled = true,
+        Trigger = new WorkflowTrigger
+        {
+            Type = WorkflowTriggerTypes.Command,
+            CommandName = "links349",
+            CommandPrefix = "!"
+        },
+        SourceCommandId = commandId,
+        Nodes =
+        {
+            new WorkflowNode
+            {
+                Id = "msgGood",
+                Type = "send_message",
+                Config = new Dictionary<string, string>
+                {
+                    ["text"] = "good parent",
+                    ["Buttons"] = "[{\"label\":\"Good\",\"style\":\"Primary\"}]"
+                },
+                Next = "btnsubGood"
+            },
+            new WorkflowNode
+            {
+                Id = "btnsubGood",
+                Type = "button_start",
+                Config = new Dictionary<string, string> { ["ComponentKey"] = "button0" },
+                Next = "childGood"
+            },
+            new WorkflowNode
+            {
+                Id = "childGood",
+                Type = "send_message",
+                Config = new Dictionary<string, string> { ["text"] = "good child hi" }
+            },
+            new WorkflowNode
+            {
+                Id = "msgBad",
+                Type = "send_message",
+                Config = new Dictionary<string, string>
+                {
+                    ["text"] = "bad parent",
+                    ["Buttons"] = "[{\"label\":\"Bad\",\"style\":\"Primary\"}]"
+                },
+                Next = "btnsubBad"
+            },
+            new WorkflowNode
+            {
+                Id = "btnsubBad",
+                Type = "button_start",
+                Config = new Dictionary<string, string> { ["ComponentKey"] = "button0" },
+                Next = "childBad"
+            },
+            new WorkflowNode
+            {
+                Id = "childBad",
+                Type = "send_message",
+                Config = new Dictionary<string, string> { ["text"] = "bad child hi" }
+            }
+        }
+    };
+
+    /// <summary>
+    /// Seeds a pre-existing component child row for <paramref name="parentNodeId"/>
+    /// (key <c>vyralwf:{workflowId}:{parentNodeId}:btn0</c>) under the
+    /// deterministic id the sync step's orphan sweep computes, carrying a
+    /// marker name/text a canvas-driven re-save would overwrite.
+    /// </summary>
+    private static async Task<string> SeedComponentChildRowAsync(
+        IDataService svc, string workflowId, string parentNodeId, string marker)
+    {
+        string key = ButtonKey(workflowId, parentNodeId);
+        var child = new Workflow
+        {
+            Id = DeterministicWorkflowId(key),
+            Name = $"Links flow ▸ {marker}",
+            Enabled = true,
+            Category = "Component",
+            ComponentKey = key,
+            Trigger = new WorkflowTrigger
+            {
+                Type = WorkflowTriggerTypes.ButtonClick,
+                Platform = "Discord"
+            },
+            Nodes =
+            {
+                new WorkflowNode
+                {
+                    Id = $"seed-{parentNodeId}",
+                    Type = "send_message",
+                    Config = new Dictionary<string, string> { ["text"] = marker }
+                }
+            }
+        };
+        await svc.SaveWorkflowAsync(WorkflowJson.ToRow(child));
+        return key;
+    }
+
+    /// <summary>
+    /// Loads the two-child flow, tracks both sub-nodes and poisons only the
+    /// bad sub-chain node's Config (throw on its capture-time enumeration).
+    /// </summary>
+    private static async Task<FlowEditorViewModel> CreatePoisonedTwoChildEditorAsync(
+        IDataService svc, string workflowId, string commandId)
+    {
+        var vm = CreateViewModel(svc);
+        await vm.InitializeAsync(MakeWorkflowWithTwoButtonChildren(workflowId, commandId), null);
+        TrackComponentSubNode(vm, "msgGood", "btnsubGood");
+        TrackComponentSubNode(vm, "msgBad", "btnsubBad");
+        InstallThrowingConfig(vm.Nodes.First(n => n.Id == "childBad"));
+        return vm;
+    }
+
+    /// <summary>
+    /// Runs the save on a pool thread behind the same 30s completion guard
+    /// as the single-node capture test: a regression that lands the capture
+    /// throw in SaveAsync's outer catch (MessageBox) must fail bounded and
+    /// named, not hang the test thread's sync context.
+    /// </summary>
+    private static async Task RunSaveAsyncBoundedAsync(FlowEditorViewModel vm)
+    {
+        var saveTask = Task.Run(() => vm.SaveAsync());
+        var winner = await Task.WhenAny(saveTask, Task.Delay(TimeSpan.FromSeconds(30)));
+        Assert.True(winner == saveTask,
+            $"SaveAsync did not complete within 30s (StatusText='{vm.StatusText}')");
+        await saveTask;
+    }
+
+    private static List<Workflow> ComponentChildrenOf(string workflowId, IEnumerable<WorkflowEntity> rows) =>
+        rows.Select(WorkflowJson.FromRow)
+            .Where(w => w.ComponentKey != null &&
+                        w.ComponentKey.StartsWith($"vyralwf:{workflowId}:", StringComparison.Ordinal))
+            .ToList();
+
+    /// <summary>
+    /// #371 acceptance 1 — partial-capture survival: msgGood's child is
+    /// captured before msgBad's capture throws, so the good child row must
+    /// persist from THIS save, the bad child must be absent, and the save
+    /// completes flagged with the captured-in-full warning.
+    /// </summary>
+    [Fact]
+    public async Task SaveAsync_PartialCapture_GoodChildPersistedBadChildSkippedAndFlagged()
+    {
+        var inner = CreateInnerService();
+        await inner.EnsureDatabaseCreatedAsync();
+        var commandId = "cmd-issue371-partial";
+        await SeedRowAsync(inner, commandId);
+        var svc = CreateGatedService(inner, out var gated);
+
+        var workflowId = Guid.NewGuid().ToString("N");
+        var draftPath = DraftPathFor(workflowId);
+        if (File.Exists(draftPath))
+        {
+            File.Delete(draftPath);
+        }
+
+        FlowEditorViewModel? vm = null;
+        try
+        {
+            vm = await CreatePoisonedTwoChildEditorAsync(svc, workflowId, commandId);
+            gated.ReleaseSaveGate.TrySetResult();
+
+            await RunSaveAsyncBoundedAsync(vm);
+
+            // Save completed as a save, flagged honestly: bad node skipped,
+            // good child synced (exactly one).
+            Assert.Contains("saved and live", vm.StatusText);
+            Assert.Contains("component sub-flows could not be captured in full", vm.StatusText);
+            Assert.Contains("(1 component sub-flow saved)", vm.StatusText);
+            Assert.DoesNotContain("Save failed", vm.StatusText);
+            Assert.False(vm.IsDirty);
+
+            var rows = await inner.GetWorkflowsAsync();
+            Assert.Contains(workflowId, rows.Select(w => w.Id));
+
+            var children = ComponentChildrenOf(workflowId, rows);
+
+            // The good child captured before the throw was persisted by
+            // this save, chain intact...
+            var goodChild = children.FirstOrDefault(w => w.ComponentKey == ButtonKey(workflowId, "msgGood"));
+            Assert.NotNull(goodChild);
+            Assert.Contains(goodChild!.Nodes,
+                n => n.Type == "send_message" &&
+                     n.Config.TryGetValue("text", out string? t) && t == "good child hi");
+
+            // ...and the throwing node's child was skipped entirely.
+            Assert.DoesNotContain(children, w => w.ComponentKey == ButtonKey(workflowId, "msgBad"));
+        }
+        finally
+        {
+            await CleanupAsync(vm, draftPath, gated);
+        }
+    }
+
+    /// <summary>
+    /// #371 acceptance 2 — orphan-sweep-skip: with the same partial capture,
+    /// pre-existing child rows absent from the capture (the bad node's
+    /// previously saved child, and a child whose parent node is gone from
+    /// the canvas) must NOT be swept — absence from a partial capture is
+    /// capture loss, not an editor removal. The next complete save sweeps
+    /// again; this save must delete nothing.
+    /// </summary>
+    [Fact]
+    public async Task SaveAsync_PartialCapture_OrphanSweepSkipped_PreExistingRowsSurvive()
+    {
+        var inner = CreateInnerService();
+        await inner.EnsureDatabaseCreatedAsync();
+        var commandId = "cmd-issue371-sweep";
+        await SeedRowAsync(inner, commandId);
+        var svc = CreateGatedService(inner, out var gated);
+
+        var workflowId = Guid.NewGuid().ToString("N");
+        var draftPath = DraftPathFor(workflowId);
+        if (File.Exists(draftPath))
+        {
+            File.Delete(draftPath);
+        }
+
+        FlowEditorViewModel? vm = null;
+        try
+        {
+            // Pre-existing children: the bad node's last-saved child and an
+            // orphan whose parent message node no longer exists.
+            var badSeedKey = await SeedComponentChildRowAsync(inner, workflowId, "msgBad", "seeded bad child");
+            var goneSeedKey = await SeedComponentChildRowAsync(inner, workflowId, "msgGone", "seeded orphan child");
+
+            vm = await CreatePoisonedTwoChildEditorAsync(svc, workflowId, commandId);
+            gated.ReleaseSaveGate.TrySetResult();
+
+            await RunSaveAsyncBoundedAsync(vm);
+
+            Assert.Contains("saved and live", vm.StatusText);
+            Assert.Contains("component sub-flows could not be captured in full", vm.StatusText);
+            Assert.Contains("(1 component sub-flow saved)", vm.StatusText);
+            Assert.DoesNotContain("removed", vm.StatusText);
+            Assert.DoesNotContain("Save failed", vm.StatusText);
+
+            var children = ComponentChildrenOf(workflowId, await inner.GetWorkflowsAsync());
+
+            // The good child was captured and persisted by THIS save...
+            var goodChild = children.FirstOrDefault(w => w.ComponentKey == ButtonKey(workflowId, "msgGood"));
+            Assert.NotNull(goodChild);
+            Assert.Contains(goodChild!.Nodes,
+                n => n.Type == "send_message" &&
+                     n.Config.TryGetValue("text", out string? t) && t == "good child hi");
+
+            // ...the bad node's pre-existing row survived the skipped
+            // sweep untouched (seeded marker name/text, not a re-save)...
+            var badChild = children.FirstOrDefault(w => w.ComponentKey == badSeedKey);
+            Assert.NotNull(badChild);
+            Assert.Equal("Links flow ▸ seeded bad child", badChild!.Name);
+            Assert.Contains(badChild.Nodes,
+                n => n.Config.TryGetValue("text", out string? t) && t == "seeded bad child");
+
+            // ...and the orphan row — absent from the canvas AND from the
+            // partial capture — survived too. Exactly these three children.
+            var goneChild = children.FirstOrDefault(w => w.ComponentKey == goneSeedKey);
+            Assert.NotNull(goneChild);
+            Assert.Equal(3, children.Count);
         }
         finally
         {
