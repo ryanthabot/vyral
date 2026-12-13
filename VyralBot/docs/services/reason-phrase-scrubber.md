@@ -7,12 +7,14 @@ issue #234; repeated separator runs and triple-encoded separators added
 by issue #250; quadruple-encoded separators and the pinned
 quintuple-and-beyond accepted-risk bound added by issue #307; glued
 separator runs added by issue #328, continuation shapes fixed and pinned
-by issue #339; shared lights failure-text scrubbing built on it by issues
+by issue #339; compound bare-tail names added by issue #344; shared
+lights failure-text scrubbing built on it by issues
 #216/#249; source-audit bypass hardening — raw-string holes and
 whitespace-split member access — by issue #293; all-separators segment
 scan added by issue #308; bounded repeated decoding of encoded
 letters inside sensitive names/auth schemes added by issue #350;
-compound bare-tail names added by issue #344).
+run-adjacent bare tails and word-boundary sensitive-key matching
+added by issue #362).
 
 ## Overview
 
@@ -179,19 +181,42 @@ token==SECRET trailing`) does not re-arm the skip, so the following benign
 word survives.
 
 Issue #344: the bare-tail check also recognises a compound sensitive name
-as the trailing segment after a non-sensitive separator — `foo:access_token
-<value>`, `a:b:client_secret <value>`, delimited (`access-token`,
-`access.token`), camelCase (`accessToken`) and percent-encoded-name
-(`access%5Ftoken`) forms, with single- through quadruple-encoded
-separators before the tail and encoded-whitespace separators after it,
-plus the spaced-separator / spaced-auth-scheme continuations
-(`foo:access_token : <value>`, `foo:access_token Bearer <value>`). The
-tail uses the same contains-based sensitivity as the assignment scan,
-except a tail glued after a multi-unit separator run (the #328
-`token;==SECRET… trailing` segment shape), where only an auth scheme
-still expects a spaced value — so glued values never over-skip the
-following benign word, and non-sensitive trailing words stay untouched
-(`foo:access denied`).
+as the trailing segment after a non-sensitive separator —
+`foo:access_token <value>`, `a:b:client_secret <value>`, delimited
+(`access-token`, `access.token`), camelCase (`accessToken`) and
+percent-encoded-name (`access%5Ftoken`) forms, with single- through
+quadruple-encoded separators before the tail and encoded-whitespace
+separators after it, plus the spaced-separator / spaced-auth-scheme
+continuations (`foo:access_token : <value>`, `foo:access_token Bearer
+<value>`). Non-sensitive trailing words stay untouched
+(`foo:access denied`), and glued values never over-skip (`Bearer:SECRET
+…`, `token;==SECRET … trailing`).
+
+Issue #362 completes that family and tightens the matching behind it.
+(1) A sensitive tail immediately after a separator run — no space —
+scrubs its spaced value (`foo==access_token <value>`, `foo:=…`,
+`foo%3D%3D…`, `foo;==access_token <value>`, `foo==accessToken`, glued
+`accesstoken`) when the tail's trailing word segment is itself
+sensitive, including through the empty-assignment and spaced-key
+continuations (`Authorization: foo==access_token <value>`,
+`token :foo==access_token <value>`); the same trailing-segment rule
+applies to a later multi-segment segment already after a dropped
+sensitive segment (`access_token;SECRET… trailing` keeps the following
+benign word, while the first sensitive segment keeps the original
+behaviour, `foo;password_hint <value>`). A run tail that is a glued
+value (`token;==SECRET… trailing`, #328) still never over-skips.
+(2) Sensitive-key matching is word/segment-boundary aware at every
+recognition site (preceding-run key, leading-run union, bare tail,
+multi-segment bare key, bare key token) instead of substring-contains:
+keys are split into pieces on `_`/`-`/`.` and camelCase/digit
+transitions, and a key is sensitive when the pieces joined are exactly
+a canonical name (`auth`, `authorization`, `key`, …), a piece is a
+strong stem or `apikey` (or two pieces join to `apikey`), or a piece
+carries a strong stem as a glued suffix (`accesstoken`, `mysecret`).
+Tokenizer-like benign stems therefore stay untouched — `foo:tokenizer
+failed`, `foo:auth-tokenize failed`, `tokenizer=…`, `auth-tokenize=…`,
+`secretary=…` — pinned both ways against `access_token` /
+`accessToken` / `auth_token`, which still scrub.
 
 ## Callers
 
@@ -325,6 +350,17 @@ while literal raw text mentioning the property is not.
   `token;==SECRET …`) never over-skipping the following benign word,
   benign phrases unchanged, plus the webhook plain-text body fallback
   shape driven through `WebhookLightsClient`.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing362Tests.cs` — #362 direct
+  helper tests: run-adjacent bare tails (`foo==access_token <value>`,
+  mixed literal/encoded runs, segment-delimited runs, camelCase/glued/
+  encoded-name tails, empty-assignment and spaced-key continuations)
+  redacted with trailing-word preservation (including the #328 glued
+  counterexamples and the multi-segment glued-value shape), tokenizer-like
+  benign stems pinned unchanged at every recognition site (`foo:tokenizer
+  failed`, `foo:auth-tokenize failed`, `tokenizer=…`, `auth-tokenize=…`,
+  `secretary=…`, bare-key and multi-segment forms) against the sensitive
+  `access_token`/`accessToken`/`auth_token` counterparts, plus the webhook
+  plain-text body fallback shape driven through `WebhookLightsClient`.
 - `tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — #249 lights
   tests driven through the webhook handler seam and the adapter's throwing
   client fake (credential-bearing transport/status/body/reason-phrase
