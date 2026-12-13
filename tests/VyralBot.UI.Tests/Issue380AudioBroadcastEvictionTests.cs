@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Net.WebSockets;
 using System.Reflection;
@@ -91,17 +90,17 @@ public class Issue380AudioBroadcastEvictionTests
             Assert.NotEqual(WebSocketState.Open, stalled.State);
 
             // Second broadcast: must not attempt a send to the evicted
-            // client, and must complete fast (no second 2s stall),
-            // while the healthy client still receives.
+            // client, while the healthy client still receives. The
+            // SendCalls count below is the behavioural proof (#397) — the
+            // old <1.5s elapsed pin flaked under full-suite parallel load
+            // even when eviction worked, since scheduling delays alone can
+            // exceed it; no send attempt to the stalled socket IS "no
+            // second stall". (The 12s BroadcastBound above still caps hangs.)
             var secondReceive = ReceiveTextAsync(healthy);
-            var stopwatch = Stopwatch.StartNew();
             await broadcast!("vyral-380-second").WaitAsync(BroadcastBound);
-            stopwatch.Stop();
             Assert.Equal("vyral-380-second",
                 await secondReceive.WaitAsync(TimeSpan.FromSeconds(15)));
             Assert.Equal(1, stalled.SendCalls);
-            Assert.True(stopwatch.Elapsed < TimeSpan.FromMilliseconds(1500),
-                $"second broadcast took {stopwatch.Elapsed} — evicted stalled client still stalls later broadcasts");
 
             // Not resurrected: a third broadcast still skips it and the
             // healthy client is unaffected throughout.
