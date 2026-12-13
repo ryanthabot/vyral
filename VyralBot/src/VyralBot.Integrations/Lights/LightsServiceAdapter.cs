@@ -16,9 +16,11 @@ namespace VyralBot.Integrations.Lights;
 /// throw for transport/bridge failures (failure strings returned), so
 /// success is mapped off its message prefix — the same convention
 /// DeckActionExecutor.Msg uses: "❌"/"⚠️" (invalid color, not configured,
-/// bridge offline, effect already running) are failures; "💡 …", "✅ …" and
-/// the webhook client's plain "Webhook light flash triggered." are
-/// successes. Defensive catches turn any unexpected throw into a failed
+/// bridge offline, effect already running) are failures; "💡 …" and
+/// "✅ …" are successes (every provider success string carries one of
+/// those prefixes — see <see cref="ILightsClient"/>; the webhook flash
+/// string was the lone plain-string exception, fixed in issue #367).
+/// Defensive catches turn any unexpected throw into a failed
 /// result so workflow nodes can route their error branch; caller
 /// cancellation is the one exception — an
 /// <see cref="OperationCanceledException"/> from the caller's token (e.g.

@@ -76,7 +76,7 @@ public sealed class WebhookLightsClient(
                 ["times"] = times > 0 ? times : null,
                 ["intervalMs"] = intervalMs > 0 ? intervalMs : null,
             }, ct).ConfigureAwait(false);
-            return "Webhook light flash triggered.";
+            return "💡 Webhook light flash triggered.";
         }
         // Caller cancellation propagates (issue #309): collapsing it into a
         // failure string would break LightsServiceAdapter's documented
