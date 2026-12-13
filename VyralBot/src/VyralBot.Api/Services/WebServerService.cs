@@ -49,8 +49,11 @@ public class WebServerService : IDisposable
     // public guard via StopAsyncViaGate), it makes later public
     // StartAsync/StopAsync fail cleanly — Start honest false, Stop an
     // idempotent no-op, matching their existing contracts — instead of
-    // throwing ObjectDisposedException from the disposed gate or
-    // resurrecting listener/delegate state. Accessed via Volatile.
+    // resurrecting listener/delegate state. Accessed via Volatile. The
+    // gate itself is deliberately never disposed (see Dispose):
+    // SemaphoreSlim.Dispose does not fault async waiters already queued
+    // on it, it strands them forever, so queued callers instead drain
+    // through the gate, observe _disposed, and complete cleanly.
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly object _stateLock = new();
     private int _generation;
@@ -80,8 +83,8 @@ public class WebServerService : IDisposable
     {
         // Post-Dispose guard (issue #333): fail cleanly with honest false
         // (every other start failure returns false; callers check it)
-        // instead of throwing from the disposed gate below or
-        // resurrecting listener/delegate state on a dead instance.
+        // instead of resurrecting listener/delegate state on a dead
+        // instance.
         if (Volatile.Read(ref _disposed))
         {
             _logger.LogWarning("Web server StartAsync ignored: service has been disposed.");
@@ -93,16 +96,9 @@ public class WebServerService : IDisposable
         // (coalesced, returns true) or starts cleanly if it stopped in
         // the meantime. It can never build/install a second generation
         // over the first's shared fields.
-        try
-        {
-            await _lifecycleGate.WaitAsync();
-        }
-        catch (ObjectDisposedException)
-        {
-            // Dispose disposed the gate while this start was queued.
-            _logger.LogWarning("Web server StartAsync ignored: service has been disposed.");
-            return false;
-        }
+        // The gate is never disposed (see Dispose), so a queued start
+        // always acquires it eventually, drains, and rechecks below.
+        await _lifecycleGate.WaitAsync();
         try
         {
             // Recheck under the gate (issue #333): Dispose flips _disposed
@@ -122,11 +118,10 @@ public class WebServerService : IDisposable
 
     private void ReleaseLifecycleGate()
     {
-        // Dispose may race an in-flight lifecycle operation through its
-        // synchronous stop; a racing Release on the disposed gate must
-        // not mask that operation's own outcome.
-        try { _lifecycleGate.Release(); }
-        catch (ObjectDisposedException) { }
+        // The gate is never disposed (see Dispose), so this release
+        // cannot race disposal; every acquire above is paired with
+        // exactly one release in its finally.
+        _lifecycleGate.Release();
     }
 
     // Generation stamp/capture under _stateLock (issue #333): the
@@ -642,8 +637,7 @@ public class WebServerService : IDisposable
         // finishes its own bounded teardown in the background.
         // Post-Dispose guard (issue #333): Dispose already tore
         // everything down, so a later stop is an idempotent no-op —
-        // matching the existing nothing-running contract — instead of
-        // throwing from the disposed gate.
+        // matching the existing nothing-running contract.
         if (Volatile.Read(ref _disposed))
             return;
         await StopAsyncViaGate();
@@ -655,16 +649,9 @@ public class WebServerService : IDisposable
     // in-flight start on the gate exactly as a public stop would.
     private async Task StopAsyncViaGate()
     {
-        try
-        {
-            await _lifecycleGate.WaitAsync();
-        }
-        catch (ObjectDisposedException)
-        {
-            // Gate disposed by a concurrent Dispose; that Dispose's own
-            // teardown owns (or already owned) this stop.
-            return;
-        }
+        // The gate is never disposed (see Dispose), so this wait always
+        // completes once the waiters queued ahead have drained.
+        await _lifecycleGate.WaitAsync();
         try
         {
             await StopAsyncCore();
@@ -787,19 +774,24 @@ public class WebServerService : IDisposable
         // delegate in _audioBroadcast, and an in-flight start has
         // neither flag yet — the stop waits on the lifecycle gate for
         // any in-flight start to settle, then tears that generation
-        // down (issue #311). The gate is disposed only after that stop
-        // has completed; a start queued on the gate at that point
-        // observes _disposed (or the disposed gate) and fails cleanly.
+        // down (issue #311). A start queued on the gate at that point
+        // drains through it and observes _disposed, failing cleanly.
         Volatile.Write(ref _disposed, true);
         // Every Dispose call funnels through the gate-serialized stop
-        // (a repeat/concurrent call no-ops in the core, or observes the
-        // disposed gate): disposing the gate only after this stop means
-        // a concurrent second Dispose can never dispose the gate out
-        // from under the first one's in-flight teardown.
+        // (a repeat/concurrent call no-ops in the core once drained).
         try { StopAsyncViaGate().GetAwaiter().GetResult(); }
         catch { }
-        try { _lifecycleGate.Dispose(); }
-        catch { }
+        // The gate is deliberately NOT disposed. SemaphoreSlim.Dispose
+        // does not fault async waiters already queued on it — they hang
+        // forever (only a wait STARTED on an already-disposed semaphore
+        // throws ObjectDisposedException) — and waiters can queue until
+        // this method returns, so disposing here could strand a queued
+        // caller, and a concurrent Dispose's own GetResult above,
+        // indefinitely. Left undisposed, queued waiters drain through
+        // the gate and complete cleanly, and the semaphore is reclaimed
+        // by GC: the async WaitAsync path never materialises
+        // AvailableWaitHandle, so no kernel handle leaks either
+        // (issue #333 review).
         GC.SuppressFinalize(this);
     }
 }

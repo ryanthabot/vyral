@@ -257,6 +257,115 @@ public class Issue333WebServerGenerationAndDisposeTests
     }
 
     // ------------------------------------------------------------------
+    // 2b2. Review regression: concurrent Dispose calls racing callers
+    // ALREADY QUEUED on _lifecycleGate must all complete. Disposing the
+    // gate after the first disposer's stop does NOT fault queued async
+    // waiters (SemaphoreSlim.Dispose leaves them hanging forever — only
+    // a wait STARTED on an already-disposed semaphore throws ODE), so
+    // the first disposer strands every waiter queued behind the next
+    // acquirer: a shutdown hang in Dispose's own GetResult.
+    //
+    // Staging is deterministic. A reflection-staged slow stop
+    // (non-null _cts defeats the core's nothing-to-teardown early
+    // return; _runTask is a never-completing TCS task) suspends at its
+    // bounded 5s run-task wait while holding the gate. Three chain
+    // links queue behind the holder in order — first disposer D1, slow
+    // disposer D2, victim disposer D3 — each ViaGate core likewise
+    // suspending 5s on the staged run task. Generation bumps via
+    // reflection during the first two windows keep each slow core's
+    // ClearFieldsIfCurrent from clearing the staged fields (its
+    // captured generation no longer current), so the staged slow
+    // state survives until D2's core, which finally clears it.
+    // Pre-fix timeline: holder releases -> D1 (slow, 5s) releases ->
+    // D2 acquires and suspends 5s while D1's thread, unblocked from
+    // GetResult, disposes the gate -> D2's release hits the disposed
+    // gate and never signals D3, which hangs forever; the bounded
+    // WhenAll below times out and fails. Post-fix (gate never
+    // disposed, left for GC) D2 releases normally and D3 completes.
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task ConcurrentDisposes_QueuedBehindInFlightStop_AllComplete_NoHang()
+    {
+        var previousBroadcaster = AudioWebSocketBroadcaster.BroadcastAsync;
+        AudioWebSocketBroadcaster.BroadcastAsync = null;
+        AudioWebSocketBroadcaster.ResetClientCount();
+
+        var harness = CreateHarness();
+        var stagedCts = new CancellationTokenSource();
+        var stagedRun = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            // Generation-1 slow stop staged in the shared fields.
+            RequiredField(typeof(WebServerService), "_generation").SetValue(harness.Server, 1);
+            RequiredField(typeof(WebServerService), "_cts").SetValue(harness.Server, stagedCts);
+            RequiredField(typeof(WebServerService), "_runTask").SetValue(harness.Server, stagedRun.Task);
+
+            // Holder: acquires the gate synchronously, then suspends
+            // for 5s at the staged run-task wait, gate held throughout.
+            var holderStop = harness.Server.StopAsync();
+            Assert.False(holderStop.IsCompleted,
+                "staged holder stop must be in flight holding the lifecycle gate");
+
+            // D1: flips _disposed, then queues its teardown stop first.
+            var dispose1 = Task.Run(() => harness.Server.Dispose());
+            await WaitUntilAsync(
+                () => (bool)(RequiredField(typeof(WebServerService), "_disposed").GetValue(harness.Server)!),
+                "first concurrent Dispose to flip _disposed");
+            // D1's queue registration follows the flip on its own thread
+            // with no intervening await; a short settle inside the 5s
+            // holder window makes the queue order below deterministic.
+            await Task.Delay(50);
+
+            // Bump generation so the holder's finally (captured gen 1)
+            // does not clear the staged fields D1/D2 will capture.
+            RequiredField(typeof(WebServerService), "_generation").SetValue(harness.Server, 2);
+
+            // D2 (slow link) and D3 (victim) queue behind D1, in order.
+            var dispose2 = Task.Run(() => harness.Server.Dispose());
+            await Task.Delay(50);
+            var dispose3 = Task.Run(() => harness.Server.Dispose());
+
+            // Holder times out (~5s) and releases to D1, whose core
+            // likewise suspends ~5s on the staged run task. Bump the
+            // generation during D1's window so D1's finally (captured
+            // gen 2) also leaves the staged fields intact for D2.
+            await Task.Delay(TimeSpan.FromSeconds(6));
+            RequiredField(typeof(WebServerService), "_generation").SetValue(harness.Server, 3);
+
+            var all = new List<Task> { holderStop, dispose1, dispose2, dispose3 };
+            try
+            {
+                await Task.WhenAll(all).WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            catch (TimeoutException)
+            {
+                Assert.Fail(
+                    "a lifecycle caller queued on _lifecycleGate hung after concurrent Dispose calls — " +
+                    "disposing the gate does not fault already-queued async waiters, it strands them forever");
+            }
+
+            Assert.False(harness.Server.IsRunning);
+            Assert.Null(AudioWebSocketBroadcaster.BroadcastAsync);
+            var captured = Capture(harness.Server);
+            Assert.Null(captured.App);
+            Assert.Null(captured.Cts);
+            Assert.Null(captured.RunTask);
+            Assert.Null(captured.Broadcast);
+        }
+        finally
+        {
+            try { await harness.Server.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+            try { harness.Server.Dispose(); } catch { }
+            try { stagedCts.Dispose(); } catch { }
+            harness.Bus.Dispose();
+            harness.Provider.Dispose();
+            AudioWebSocketBroadcaster.BroadcastAsync = previousBroadcaster;
+            AudioWebSocketBroadcaster.ResetClientCount();
+        }
+    }
+
+    // ------------------------------------------------------------------
     // 2c. Source pin: an explicit disposed flag guards the public
     // lifecycle entry points (checked before the gate is awaited, so a
     // post-Dispose call never touches the disposed gate).
@@ -354,6 +463,17 @@ public class Issue333WebServerGenerationAndDisposeTests
         try { harness.Server.Dispose(); } catch { }
         harness.Bus.Dispose();
         harness.Provider.Dispose();
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, string what)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+                Assert.Fail($"Timed out waiting for {what}.");
+            await Task.Delay(10);
+        }
     }
 
     private static string ReadWebServerServiceSource()

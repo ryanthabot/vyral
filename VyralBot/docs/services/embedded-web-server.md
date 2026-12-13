@@ -24,8 +24,12 @@ generation capture under concurrent start/stop churn. After `Dispose()`,
 an explicit disposed flag (flipped first, with Dispose's own teardown
 stop bypassing the public guard) makes `StartAsync` return honest
 `false` and `StopAsync` an idempotent no-op per their existing
-contracts, instead of throwing from the disposed gate or resurrecting a
-listener/delegate. A host that exits between
+contracts, instead of resurrecting a listener/delegate. The lifecycle
+gate itself is never disposed (disposing it would strand
+already-queued async waiters forever — `SemaphoreSlim.Dispose` does
+not fault them), so queued callers drain through it, observe the flag,
+and fail cleanly; the semaphore is left for GC (the async wait path
+materialises no wait handle). A host that exits between
 `ApplicationStarted` and the start returning is re-checked and torn
 down, never reported running. Port `0` binds an
 ephemeral IPv4-loopback port atomically (`ListenLocalhost` rejects dynamic
