@@ -147,7 +147,7 @@ its spaced value, as does a glued separator-run assignment value
 Non-sensitive assignments stay untouched
 (`foo:bar=baz`, `Bad Request: missing field`).
 
-<Issue #350: letters inside the sensitive name / auth scheme itself are
+Issue #350: letters inside the sensitive name / auth scheme itself are
 percent-decoded up to the same quadruple bound as the separators
 before recognition — bounded to four passes of the single-pass
 decode, recognition-only. Double-encoded key letters that previously
@@ -303,7 +303,7 @@ while literal raw text mentioning the property is not.
   benign phrases unchanged, plus the webhook plain-text fallback path
   (a >4096-char JSON error body truncated to invalid JSON) driven through
   `WebhookLightsClient`.
-<- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing350Tests.cs` — #350 direct
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing350Tests.cs` — #350 direct
   helper tests: double-/triple-/quadruple-encoded letters inside
   sensitive key names (`t%256Fken=…`, `%2574oken=…`, `api%255Fkey=…`
   and spellings) redacted at the glued-assignment, segment, bare-key
