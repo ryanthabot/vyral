@@ -183,6 +183,22 @@ sanitized in place, so the Bank & Decay tab cannot keep showing the stale
 out-of-range entry. Pinned by
 `tests/VyralBot.UI.Tests/Issue213TrailingSettingsAndPenaltyNotifyTests.cs`.
 
+**Follow-ups (issue #222).** The per-redemption gates
+(`CurrencyRewardsService._redemptionGates`, and `_rewardGates` audited in
+the same pass) are now bounded the same way: each entry is a
+refcount-pinned holder pinned for the whole issue → `WaitAsync` → work →
+release span at all three moderator-action sites (Approve/Reject/Complete,
+plus the inner reward gate in Approve and the reward gate in Redeem), and
+the sweep past 10,000 entries (at most one per minute) evicts only
+unpinned holders by CAS-claiming the refcount from 0 — so a busy channel
+no longer leaks one semaphore per redemption ever processed, and a
+just-issued gate can never be orphaned onto a second semaphore for the
+same redemption. Pinned by
+`tests/VyralBot.UI.Tests/Issue222RedemptionGateEvictionTests.cs` (map
+shrinks below threshold on sweep for both maps, concurrent
+Approve+Reject under eviction pressure still yields exactly one outcome,
+and pin/semaphore balance on success, fault, and wait-failure exits).
+
 ## Watchtime behavior
 
 - Accrual is per `(username, platform)` row; Discord **never** accrues
