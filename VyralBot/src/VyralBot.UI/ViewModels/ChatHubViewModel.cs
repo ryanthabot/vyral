@@ -10,12 +10,20 @@ using VyralBot.UI.Services;
 
 namespace VyralBot.UI.ViewModels;
 
-public partial class ChatHubViewModel : ViewModelBase
+public partial class ChatHubViewModel : ViewModelBase, IDisposable
 {
     private readonly ILogger<ChatHubViewModel> _logger;
     private readonly IServiceProvider _serviceProvider;
     private readonly IDataService _dataService;
     private readonly PlatformConnectionService _platformConnectionService;
+    private readonly IEventBus _eventBus;
+
+    // Live connection-state subscription (#171): the page must refresh its
+    // tab statuses when a platform connects/disconnects while Chat Hub
+    // stays open, not only at InitializeAsync. Stored so Dispose (called
+    // by MainViewModel when navigating away — this VM is a DI singleton,
+    // so its child-scope disposal alone would never run it) can drop it.
+    private Guid? _platformConnectionSubscriptionId;
 
     [ObservableProperty]
     private string _selectedPlatform = "Twitch";
@@ -87,12 +95,14 @@ public partial class ChatHubViewModel : ViewModelBase
         ILogger<ChatHubViewModel> logger,
         IServiceProvider serviceProvider,
         IDataService dataService,
-        PlatformConnectionService platformConnectionService)
+        PlatformConnectionService platformConnectionService,
+        IEventBus eventBus)
     {
         _logger = logger;
         _serviceProvider = serviceProvider;
         _dataService = dataService;
         _platformConnectionService = platformConnectionService;
+        _eventBus = eventBus;
     }
 
     public async Task InitializeAsync()
@@ -100,6 +110,18 @@ public partial class ChatHubViewModel : ViewModelBase
         try
         {
             _logger.LogInformation("Initializing ChatHub...");
+
+            // Subscribe before the first load so no connection change is
+            // missed while the page initializes, and so the tab statuses
+            // track live connects/disconnects for as long as the page is
+            // open (#171 — same pattern as ChatViewModel). Guarded: this
+            // VM is a singleton re-initialized on every navigation, and
+            // Dispose (navigation away) clears the id so the next visit
+            // re-subscribes exactly once.
+            if (_platformConnectionSubscriptionId == null)
+            {
+                _platformConnectionSubscriptionId = await _eventBus.SubscribeAsync<PlatformConnectionChangedEvent>(OnPlatformConnectionChangedAsync);
+            }
 
             await LoadPlatformConnectionsAsync();
 
@@ -174,6 +196,48 @@ public partial class ChatHubViewModel : ViewModelBase
         return isConfigured
             ? (false, "Configured — not connected")
             : (false, "Not connected");
+    }
+
+    /// <summary>
+    /// Refreshes the tab statuses from live truth whenever any platform's
+    /// connection state changes (#171). Handlers run on the EventBus thread
+    /// pool — marshal the observable-property writes to the UI thread (same
+    /// pattern as MainViewModel.OnPlatformConnectionChangedAsync); when no
+    /// WPF application exists (design-time/tests) run inline.
+    /// </summary>
+    private async Task OnPlatformConnectionChangedAsync(PlatformConnectionChangedEvent e)
+    {
+        _logger.LogInformation("Platform connection changed: {Platform} -> {Connected}", e.Platform, e.Connected);
+
+        if (System.Windows.Application.Current is { } app)
+        {
+            await app.Dispatcher.InvokeAsync(async () =>
+            {
+                await LoadPlatformConnectionsAsync();
+                UpdateCurrentPlatform();
+            });
+        }
+        else
+        {
+            await LoadPlatformConnectionsAsync();
+            UpdateCurrentPlatform();
+        }
+    }
+
+    /// <summary>
+    /// Drops the EventBus subscription so navigating away does not leak a
+    /// handler per visit. MainViewModel calls this explicitly when it
+    /// disposes the Chat Hub page: the VM is a DI singleton resolved via a
+    /// child scope, and scope disposal never disposes singletons (same
+    /// trap as Obs/Restream). The next InitializeAsync re-subscribes.
+    /// </summary>
+    public void Dispose()
+    {
+        if (_platformConnectionSubscriptionId is { } subscriptionId)
+        {
+            _eventBus.Unsubscribe(subscriptionId);
+            _platformConnectionSubscriptionId = null;
+        }
     }
 
     private void UpdateCurrentPlatform()
