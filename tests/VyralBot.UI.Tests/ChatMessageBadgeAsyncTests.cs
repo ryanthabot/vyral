@@ -66,9 +66,22 @@ public class ChatMessageBadgeAsyncTests
         // still in flight" a fact the test controls instead of a race: the
         // setter cannot have waited for (or observed) the badge, because
         // the gate is only released after those assertions.
+        //
+        // Issue #201: the proof is signal-based, not elapsed-based. The
+        // setter runs on an STA thread that must JOIN (RunOnStaThread)
+        // while the gate is still closed, and the handler must have
+        // entered and parked on the gate (handlerEntered) with no badge
+        // published yet. That ordering — setter returned before the
+        // gated handler can complete — holds however long the setter
+        // thread is descheduled under full-suite load, so there is no
+        // wall-clock bound to flake. (RunOnStaThread's join timeout and
+        // the waits below remain only as deadlock guards, like the
+        // publish waits elsewhere in this file.)
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handlerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var handler = new StubHandler(async (request, cancellationToken) =>
         {
+            handlerEntered.TrySetResult();
             await gate.Task.ConfigureAwait(false);
             return PngResponse();
         });
@@ -79,42 +92,47 @@ public class ChatMessageBadgeAsyncTests
         try
         {
             ChatMessage? message = null;
-            long elapsedMs = -1;
             int immediateCount = -1;
+            bool setterReturned = false;
 
             // BitmapImage creation is STA-friendly in the app (UI thread), so
             // run the probe on an STA thread just like production callers.
+            // RunOnStaThread returns only after this action (and therefore
+            // the Badges setter) has completed — while the gate below is
+            // still closed.
             var error = RunOnStaThread(() =>
             {
                 var created = new ChatMessage { Username = "alice", Message = "hi" };
-                var sw = Stopwatch.StartNew();
                 created.Badges = new Dictionary<string, string>
                 {
                     ["subscriber"] = "1",
                 };
-                sw.Stop();
-                elapsedMs = sw.ElapsedMilliseconds;
                 immediateCount = created.BadgeImages.Count;
                 message = created;
+                setterReturned = true;
             });
 
             Assert.Null(error);
-            Assert.True(elapsedMs >= 0, "Badges setter did not run.");
+            Assert.True(setterReturned, "Badges setter did not run to completion.");
 
-            // Async loading contract: the setter returned while the download
-            // was still gated in flight. A generous bound — the old
-            // sync-over-async path blocks for the full download (up to the
-            // 5s HttpClient timeout; here it would block on the gate until
-            // RunOnStaThread's join times out) — while the async path
-            // returns in milliseconds.
-            Assert.True(elapsedMs < 1500,
-                $"Badges setter blocked the caller for {elapsedMs}ms on an uncached remote badge " +
-                "(sync-over-async download) — expected non-blocking async load.");
+            // Async loading contract, by ordering alone (#201): the setter
+            // has returned, yet the gated handler is still parked on the
+            // unreleased gate and no badge has been published. A
+            // sync-over-async setter would instead park this STA thread on
+            // the gate: RunOnStaThread would time out above and
+            // setterReturned would never be set. No elapsed time is
+            // measured, so a descheduled-but-correct setter cannot flake.
+            Assert.True(
+                WaitUntil(() => handlerEntered.Task.IsCompleted),
+                "The gated badge handler never entered; the setter started no download.");
+            Assert.False(gate.Task.IsCompleted,
+                "Test bug: gate released before the non-blocking assertions ran.");
 
             // The badge cannot be available yet — the fake download is still
             // gated — so the list deterministically starts empty. It is
             // published later via PropertyChanged("BadgeImages").
             Assert.Equal(0, immediateCount);
+            Assert.Equal(0, message!.BadgeImages.Count);
             Assert.Equal(1, handler.CallCount);
 
             gate.SetResult();
@@ -347,9 +365,15 @@ public class ChatMessageBadgeAsyncTests
     [Fact]
     public void InitializeBadges_UncachedRemoteBadge_DoesNotBlockCaller()
     {
+        // Same signal-based proof as BadgesSetter_UncachedRemoteBadge_
+        // DoesNotBlockCaller (#201): InitializeBadges must return (STA
+        // thread joined) while the handler is still parked on the gate,
+        // with nothing published — no elapsed wall-clock bound.
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handlerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var handler = new StubHandler(async (request, cancellationToken) =>
         {
+            handlerEntered.TrySetResult();
             await gate.Task.ConfigureAwait(false);
             return PngResponse();
         });
@@ -357,8 +381,8 @@ public class ChatMessageBadgeAsyncTests
         try
         {
             ChatMessage? message = null;
-            long elapsedMs = -1;
             int immediateCount = -1;
+            bool initializeReturned = false;
             var error = RunOnStaThread(() =>
             {
                 var created = new ChatMessage { Username = "carol", Message = "hi" };
@@ -372,18 +396,21 @@ public class ChatMessageBadgeAsyncTests
                 {
                     ["subscriber"] = "1",
                 });
-                var sw = Stopwatch.StartNew();
                 created.InitializeBadges();
-                sw.Stop();
-                elapsedMs = sw.ElapsedMilliseconds;
                 immediateCount = created.BadgeImages.Count;
                 message = created;
+                initializeReturned = true;
             });
 
             Assert.Null(error);
-            Assert.True(elapsedMs >= 0 && elapsedMs < 1500,
-                $"InitializeBadges blocked the caller for {elapsedMs}ms on an uncached remote badge.");
+            Assert.True(initializeReturned, "InitializeBadges did not run to completion.");
+            Assert.True(
+                WaitUntil(() => handlerEntered.Task.IsCompleted),
+                "The gated badge handler never entered; InitializeBadges started no download.");
+            Assert.False(gate.Task.IsCompleted,
+                "Test bug: gate released before the non-blocking assertions ran.");
             Assert.Equal(0, immediateCount);
+            Assert.Equal(0, message!.BadgeImages.Count);
 
             gate.SetResult();
             Assert.True(
@@ -393,6 +420,9 @@ public class ChatMessageBadgeAsyncTests
         }
         finally
         {
+            // Release even on assertion failure so a regressed blocking
+            // InitializeBadges thread (parked on the gate) can unwind.
+            gate.TrySetResult();
             RestoreFakeClient(fakeClient, originalClient);
         }
     }
