@@ -53,7 +53,14 @@ out of `StartAsync`; and a host disposal that times out at either
 site is tracked as pending — its eventual fault is logged (never
 unobserved), a same-port restart is refused while it may still hold
 the listener, and a timed-out stop logs a pending-disposal message
-instead of the clean unconditional "Web server stopped". Port `0` binds an
+instead of the clean unconditional "Web server stopped". Pending
+tracking is per-port and keyed by the bound port (issue #377): a
+pending disposal blocks only its own bound port — concurrent pendings
+on two ports are tracked and clear independently, an unrelated port
+starts freely, and an ephemeral predecessor (requested `0`) blocks its
+actual bound port rather than key `0`; the per-port tracking clear runs
+in a `finally` around the fault logging, so a throwing logger cannot
+strand tracked pending state. Port `0` binds an
 ephemeral IPv4-loopback port atomically (`ListenLocalhost` rejects dynamic
 ports) and `Port` reports the bound port — callers must not probe-and-release
 a guessed free port instead (issue #194).

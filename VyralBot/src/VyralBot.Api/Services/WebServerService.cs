@@ -58,14 +58,17 @@ public class WebServerService : IDisposable
     private readonly object _stateLock = new();
     private int _generation;
     private bool _disposed;
-    // Pending host disposal (issue #366, bugs-3): when a bounded
-    // DisposeAsync times out, the abandoned disposal task is tracked
-    // here (under _stateLock) with the port it may still hold, so its
-    // eventual fault is observed/logged and a same-port restart is
-    // refused honestly until it settles — instead of the previous
-    // fall-through to a clean 'stopped' with the fault unobserved.
-    private Task? _pendingDisposal;
-    private int _pendingDisposalPort;
+    // Pending host disposals (issue #366, bugs-3; per-port since issue
+    // #377): when a bounded DisposeAsync times out, the abandoned
+    // disposal task is tracked here (under _stateLock) keyed by the
+    // (bound) port it may still hold, so its eventual fault is
+    // observed/logged and a same-port restart is refused honestly until
+    // it settles — instead of the previous fall-through to a clean
+    // 'stopped' with the fault unobserved. Keyed per port (issue #377
+    // def 1): a pending disposal on port A neither evicts nor blocks a
+    // pending disposal (or a start) on port B — the former single global
+    // slot lost A's tracking the moment B timed out too.
+    private readonly Dictionary<int, Task> _pendingDisposals = new();
 
     public bool IsRunning => _isRunning;
     public int Port => _currentPort;
@@ -244,10 +247,13 @@ public class WebServerService : IDisposable
             return false;
         }
 
-        // Pending-disposal refusal (issue #366, bugs-3): a previous
-        // generation's timed-out host disposal may still hold this
-        // port's listener. Report honest false rather than a misleading
-        // success (or a bind race against the not-yet-released socket).
+        // Pending-disposal refusal (issue #366, bugs-3; per-port, bound-port
+        // keyed since issue #377): a previous generation's timed-out host
+        // disposal may still hold THIS port's listener (tracked under its
+        // bound port, so an ephemeral predecessor is keyed correctly).
+        // Report honest false rather than a misleading success (or a bind
+        // race against the not-yet-released socket). A pending disposal on
+        // any other port does not block this start.
         if (port != 0 && IsDisposalPendingForPort(port))
         {
             _logger.LogWarning(
@@ -707,26 +713,63 @@ public class WebServerService : IDisposable
     /// </summary>
     private int ResolveBoundPort(int requestedPort, WebApplication? app)
     {
-        if (requestedPort != 0)
+        if (TryResolveBoundPort(requestedPort, app, out var boundPort))
         {
-            return requestedPort;
-        }
-
-        var server = app?.Services.GetService<IServer>();
-        var addresses = server?.Features.Get<IServerAddressesFeature>()?.Addresses;
-        if (addresses != null)
-        {
-            foreach (var address in addresses)
-            {
-                if (Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.Port > 0)
-                {
-                    return uri.Port;
-                }
-            }
+            return boundPort;
         }
 
         throw new InvalidOperationException(
             "Server started on ephemeral port 0 but reported no bound address.");
+    }
+
+    // Best-effort bound-port read-back (issue #377 def 2): for an ephemeral
+    // request the port the listener actually bound, read from the server's
+    // bound addresses; for an explicit request the request itself. Never
+    // throws — pending-disposal tracking (DisposeAppBoundedAsync) keys on
+    // the bound port and must not itself fault a teardown.
+    private static bool TryResolveBoundPort(int requestedPort, WebApplication? app, out int boundPort)
+    {
+        boundPort = requestedPort;
+        if (requestedPort != 0)
+        {
+            return true;
+        }
+
+        try
+        {
+            var server = app?.Services.GetService<IServer>();
+            var addresses = server?.Features.Get<IServerAddressesFeature>()?.Addresses;
+            if (addresses != null)
+            {
+                foreach (var address in addresses)
+                {
+                    if (Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.Port > 0)
+                    {
+                        boundPort = uri.Port;
+                        return true;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Unreadable address feature: fall through to false.
+        }
+
+        return false;
+    }
+
+    // The key under which a disposal is pending-tracked: the bound port,
+    // so an ephemeral (requested 0) disposal blocks a same-BOUND-port
+    // restart, not a meaningless key 0 no explicit start ever matches
+    // (issue #377 def 2). Falls back to the requested port when the
+    // listener never bound (no address to read back) — such a disposal
+    // holds no listener and its key is never queried.
+    private static int ResolveBoundPortForTracking(int requestedPort, WebApplication app)
+    {
+        return TryResolveBoundPort(requestedPort, app, out var boundPort)
+            ? boundPort
+            : requestedPort;
     }
 
     public async Task StopAsync()
@@ -869,17 +912,23 @@ public class WebServerService : IDisposable
     }
 
     // Bounded host disposal (issue #347) with pending tracking (issue
-    // #366, bugs-3/fu-71304bd6-1/-2): both disposal sites (failed-start
-    // teardown and stop) run under the lifecycle gate, so the 5s bound
-    // keeps a hung disposal from holding the gate forever. On timeout
-    // the disposal task is abandoned but tracked: an observation
-    // continuation logs its eventual fault (instead of leaving it
-    // unobserved) and clears the pending state, and until it settles
-    // StartAsync refuses the same explicit port honestly. Returns true
-    // when the disposal settled (completed or faulted — a fault is
-    // logged), false when it is still pending.
+    // #366, bugs-3/fu-71304bd6-1/-2; per-port + bound-port keying since
+    // issue #377): both disposal sites (failed-start teardown and stop)
+    // run under the lifecycle gate, so the 5s bound keeps a hung disposal
+    // from holding the gate forever. On timeout the disposal task is
+    // abandoned but tracked per (bound) port: an observation continuation
+    // logs its eventual fault (instead of leaving it unobserved) and
+    // clears that port's pending state, and until it settles StartAsync
+    // refuses the same explicit port honestly — other ports are
+    // unaffected. Returns true when the disposal settled (completed or
+    // faulted — a fault is logged), false when it is still pending.
     private async Task<bool> DisposeAppBoundedAsync(WebApplication app, int port, string context)
     {
+        // Key pending tracking (and the logs below) by the port actually
+        // bound, not the requested one: an ephemeral start requested 0
+        // but holds its bound listener port (issue #377 def 2).
+        port = ResolveBoundPortForTracking(port, app);
+
         var disposalTask = app.DisposeAsync().AsTask();
         try
         {
@@ -905,28 +954,52 @@ public class WebServerService : IDisposable
     {
         lock (_stateLock)
         {
-            _pendingDisposal = disposalTask;
-            _pendingDisposalPort = port;
+            // Per-port slot (issue #377 def 1): tracking a disposal for
+            // this port replaces only this port's previous entry (an older
+            // entry's continuation identity-checks before removing, so it
+            // can never clear the newer entry) and never evicts another
+            // port's pending disposal.
+            _pendingDisposals[port] = disposalTask;
         }
 
         _ = disposalTask.ContinueWith(
             completed =>
             {
-                if (completed.IsFaulted)
+                // Finally-clear around the fault logging (issue #377
+                // def 3): the clear runs even when the logger throws, so a
+                // logging fault can never strand this port's tracked
+                // pending state forever.
+                try
                 {
-                    // Reading Exception observes the fault so it cannot
-                    // surface as an unobserved task exception (fu-71304bd6-2).
-                    _logger.LogError(completed.Exception,
-                        "Abandoned web server host disposal faulted (port {Port}); the listener release failed",
-                        port);
-                }
-
-                lock (_stateLock)
-                {
-                    if (ReferenceEquals(_pendingDisposal, completed))
+                    if (completed.IsFaulted)
                     {
-                        _pendingDisposal = null;
-                        _pendingDisposalPort = 0;
+                        try
+                        {
+                            // Reading Exception observes the fault so it cannot
+                            // surface as an unobserved task exception (fu-71304bd6-2).
+                            _logger.LogError(completed.Exception,
+                                "Abandoned web server host disposal faulted (port {Port}); the listener release failed",
+                                port);
+                        }
+                        catch
+                        {
+                            // A logging fault must not strand the pending
+                            // tracking cleared in the finally below.
+                        }
+                    }
+                }
+                finally
+                {
+                    lock (_stateLock)
+                    {
+                        // Identity-guarded: only this disposal's own entry
+                        // is removed — a newer disposal tracked for the
+                        // same port in the meantime keeps its entry.
+                        if (_pendingDisposals.TryGetValue(port, out var tracked)
+                            && ReferenceEquals(tracked, completed))
+                        {
+                            _pendingDisposals.Remove(port);
+                        }
                     }
                 }
             },
@@ -937,7 +1010,22 @@ public class WebServerService : IDisposable
     {
         lock (_stateLock)
         {
-            return _pendingDisposal is { IsCompleted: false } && _pendingDisposalPort == port;
+            if (_pendingDisposals.TryGetValue(port, out var pending))
+            {
+                if (!pending.IsCompleted)
+                {
+                    return true;
+                }
+
+                // Self-heal a completed entry whose continuation clear has
+                // not run yet; the continuation's identity check makes the
+                // double-clear harmless. (Per-port: only this port's entry
+                // is read or pruned — other ports' pendings neither block
+                // nor are disturbed, issue #377 def 1.)
+                _pendingDisposals.Remove(port);
+            }
+
+            return false;
         }
     }
 
