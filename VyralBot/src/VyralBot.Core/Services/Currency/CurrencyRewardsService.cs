@@ -26,10 +26,33 @@ public class CurrencyRewardsService : ICurrencyRewardsService
     // so same-reward publish order matches durable-save order: a rapid
     // second redeem cannot save + publish ahead of the first redeem's
     // still-in-flight publish and dispatch workflows out of redeem order.
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> _rewardGates = new();
+    // Bounded eviction (issue #222, mirroring CurrencyService._accountGates
+    // from issue #130): both gate maps are static, so a raw
+    // ConcurrentDictionary<string, SemaphoreSlim> would grow forever — one
+    // semaphore per redemption ever processed (and per reward), held for
+    // the app's lifetime. Each entry is therefore a holder whose RefCount
+    // pins it while any caller has issued it and not yet finished (the
+    // whole Get*Gate -> WaitAsync -> work -> Release*Gate span, not just
+    // while the semaphore is held). The sweep may only evict a holder by
+    // CAS-claiming RefCount 0 -> -1; a concurrent pin either wins first
+    // (RefCount >= 1, claim fails) or observes the claim (its increment
+    // returns <= 0) and retries on a fresh holder — so a just-issued gate
+    // can never be orphaned between GetOrAdd and WaitAsync and split one
+    // redemption across two semaphores (Approve and Reject racing on
+    // different semaphores would both win). An evicted idle redemption or
+    // reward simply gets a fresh gate on its next operation.
+    private sealed class GateHolder
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
 
-    private static SemaphoreSlim GetRewardGate(string rewardId)
-        => _rewardGates.GetOrAdd(rewardId, _ => new SemaphoreSlim(1, 1));
+        /// <summary>0 = mapped and unpinned (evictable), &gt; 0 = pinned by that
+        /// many callers between issue and release, -1 = claimed by the evictor.</summary>
+        public int RefCount;
+    }
+
+    private static readonly ConcurrentDictionary<string, GateHolder> _rewardGates = new();
+    private const int RewardGateEvictionThreshold = 10_000;
+    private static long _nextRewardGateSweepTicksUtc;
 
     // Approve/Reject/Complete are check-then-act sequences over one redemption
     // row (status guard -> refund/publish -> status save). Without holding a
@@ -37,10 +60,143 @@ public class CurrencyRewardsService : ICurrencyRewardsService
     // (Approve + Reject, or Reject + Reject) both pass the status guard and
     // the redemption is refunded AND published, or refunded twice. Serializing
     // per redemption guarantees exactly one outcome wins.
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> _redemptionGates = new();
+    private static readonly ConcurrentDictionary<string, GateHolder> _redemptionGates = new();
+    private const int RedemptionGateEvictionThreshold = 10_000;
+    private static long _nextRedemptionGateSweepTicksUtc;
 
-    private static SemaphoreSlim GetRedemptionGate(string redemptionId)
-        => _redemptionGates.GetOrAdd(redemptionId, _ => new SemaphoreSlim(1, 1));
+    private static readonly long GateSweepIntervalTicks = TimeSpan.FromMinutes(1).Ticks;
+
+    /// <summary>Shared pin/evict core for both gate maps (the CAS logic is
+    /// identical to CurrencyService.GetAccountGate /
+    /// EvictIdleAccountGatesIfNeeded); the per-map wrappers below keep the
+    /// issue/acquire/release/evict seams named per map.</summary>
+    private static GateHolder GetGate(
+        ConcurrentDictionary<string, GateHolder> gates, string key, int evictionThreshold, ref long nextSweepTicksUtc)
+    {
+        while (true)
+        {
+            var holder = gates.GetOrAdd(key, static _ => new GateHolder());
+            if (Interlocked.Increment(ref holder.RefCount) > 0)
+            {
+                EvictIdleGates(gates, evictionThreshold, ref nextSweepTicksUtc);
+                return holder;
+            }
+
+            // The evictor claimed this holder (-1) between GetOrAdd and the
+            // pin: undo the increment and retry — the retry either joins the
+            // fresh holder the evictor is about to leave room for, or spins
+            // briefly (Thread.Yield) until the removal lands.
+            Interlocked.Decrement(ref holder.RefCount);
+            Thread.Yield();
+        }
+    }
+
+    /// <summary>Waits on an already-pinned holder; on a wait failure drops
+    /// the pin so the holder does not leak pinned. (Not generic over the
+    /// maps: an async method cannot take the sweep timestamp by ref, so the
+    /// per-map Acquire wrappers below call this with their pinned holder.)</summary>
+    private static async Task<GateHolder> WaitGateAsync(GateHolder holder)
+    {
+        try
+        {
+            await holder.Semaphore.WaitAsync();
+            return holder;
+        }
+        catch
+        {
+            Interlocked.Decrement(ref holder.RefCount);
+            throw;
+        }
+    }
+
+    /// <summary>Releases the semaphore, then drops the pin so the holder
+    /// becomes evictable once its last caller finishes. Semaphore first:
+    /// while the pin is still held the sweep cannot claim the holder.</summary>
+    private static void ReleaseGate(GateHolder holder)
+    {
+        holder.Semaphore.Release();
+        Interlocked.Decrement(ref holder.RefCount);
+    }
+
+    /// <summary>Trims a gate map when it grows past its eviction threshold:
+    /// at most one sweep per minute (Interlocked claim on the next-sweep
+    /// timestamp), removing only holders nobody has pinned — claimed
+    /// atomically via CAS RefCount 0 -&gt; -1 so a just-issued or in-flight
+    /// gate is never evicted (issue #222, mirroring issue #130).
+    /// Best-effort and allocation-free when idle.</summary>
+    private static void EvictIdleGates(
+        ConcurrentDictionary<string, GateHolder> gates, int evictionThreshold, ref long nextSweepTicksUtc)
+    {
+        if (gates.Count <= evictionThreshold)
+        {
+            return;
+        }
+
+        var now = DateTime.UtcNow.Ticks;
+        var next = Interlocked.Read(ref nextSweepTicksUtc);
+        if (now < next)
+        {
+            return;
+        }
+
+        // Claim the sweep slot; concurrent callers keep using their gates.
+        if (Interlocked.CompareExchange(ref nextSweepTicksUtc, now + GateSweepIntervalTicks, next) != next)
+        {
+            return;
+        }
+
+        foreach (var pair in gates)
+        {
+            // Claim-then-remove: only the CAS winner (RefCount was 0) may
+            // remove, and no new pin can land on a claimed holder (its
+            // increment returns <= 0 and the caller retries instead). The
+            // conditional KeyValuePair remove guards the same-key remap.
+            if (Interlocked.CompareExchange(ref pair.Value.RefCount, -1, 0) == 0)
+            {
+                ((System.Collections.Generic.ICollection<KeyValuePair<string, GateHolder>>)gates).Remove(pair);
+            }
+        }
+    }
+
+    /// <summary>Issues and pins the reward's gate holder; balance every pin
+    /// with <see cref="ReleaseRewardGate"/> (normally via
+    /// <see cref="AcquireRewardGateAsync"/>).</summary>
+    private static GateHolder GetRewardGate(string rewardId)
+        => GetGate(_rewardGates, rewardId, RewardGateEvictionThreshold, ref _nextRewardGateSweepTicksUtc);
+
+    /// <summary>Waits on the reward's pinned gate and returns the holder to
+    /// pass to <see cref="ReleaseRewardGate"/>. On a wait failure the pin is
+    /// dropped here so it never leaks.</summary>
+    private static Task<GateHolder> AcquireRewardGateAsync(string rewardId)
+        => WaitGateAsync(GetRewardGate(rewardId));
+
+    /// <summary>Releases the reward gate's semaphore, then drops its pin.</summary>
+    private static void ReleaseRewardGate(GateHolder holder) => ReleaseGate(holder);
+
+    /// <summary>Sweeps idle reward gates past
+    /// <see cref="RewardGateEvictionThreshold"/> (issue #222).</summary>
+    private static void EvictIdleRewardGatesIfNeeded()
+        => EvictIdleGates(_rewardGates, RewardGateEvictionThreshold, ref _nextRewardGateSweepTicksUtc);
+
+    /// <summary>Issues and pins the redemption's gate holder; balance every
+    /// pin with <see cref="ReleaseRedemptionGate"/> (normally via
+    /// <see cref="AcquireRedemptionGateAsync"/>).</summary>
+    private static GateHolder GetRedemptionGate(string redemptionId)
+        => GetGate(_redemptionGates, redemptionId, RedemptionGateEvictionThreshold, ref _nextRedemptionGateSweepTicksUtc);
+
+    /// <summary>Waits on the redemption's pinned gate and returns the holder
+    /// to pass to <see cref="ReleaseRedemptionGate"/>. On a wait failure the
+    /// pin is dropped here so it never leaks.</summary>
+    private static Task<GateHolder> AcquireRedemptionGateAsync(string redemptionId)
+        => WaitGateAsync(GetRedemptionGate(redemptionId));
+
+    /// <summary>Releases the redemption gate's semaphore, then drops its pin.</summary>
+    private static void ReleaseRedemptionGate(GateHolder holder) => ReleaseGate(holder);
+
+    /// <summary>Sweeps idle redemption gates past
+    /// <see cref="RedemptionGateEvictionThreshold"/> (issue #222).</summary>
+    private static void EvictIdleRedemptionGatesIfNeeded()
+        => EvictIdleGates(_redemptionGates, RedemptionGateEvictionThreshold, ref _nextRedemptionGateSweepTicksUtc);
 
     public CurrencyRewardsService(
         ILogger<CurrencyRewardsService> logger,
@@ -85,8 +241,7 @@ public class CurrencyRewardsService : ICurrencyRewardsService
         // Serialize redemptions of the same reward so the cooldown, per-user
         // limit and MaxRedemptionsTotal checks cannot be beaten by two rapid
         // concurrent !redeem commands (both would pass before either row is saved).
-        var gate = GetRewardGate(rewardId);
-        await gate.WaitAsync();
+        var gate = await AcquireRewardGateAsync(rewardId);
         CurrencyReward? reward = null;
         CurrencyRedemption? redemption = null;
         var charged = false;
@@ -141,7 +296,7 @@ public class CurrencyRewardsService : ICurrencyRewardsService
 
             // Fan out only now that the charge AND both saves are durable —
             // and still INSIDE the per-reward gate (issue #129). Publishing
-            // after gate.Release() let a rapid second redeem of the same
+            // after releasing the gate let a rapid second redeem of the same
             // reward durable-save second but publish first whenever this
             // publish did not complete instantly, dispatching rewardredeemed
             // workflows out of durable-save order. Holding the gate across
@@ -175,7 +330,7 @@ public class CurrencyRewardsService : ICurrencyRewardsService
         }
         finally
         {
-            gate.Release();
+            ReleaseRewardGate(gate);
         }
 
         return redemption!.Id;
@@ -288,9 +443,10 @@ public class CurrencyRewardsService : ICurrencyRewardsService
     public async Task<bool> ApproveRedemptionAsync(string redemptionId, string approvedBy, string? notes = null)
     {
         // Held across read -> guard -> save -> publish so a concurrent Reject
-        // cannot also process this redemption (refund + publish).
-        var gate = GetRedemptionGate(redemptionId);
-        await gate.WaitAsync();
+        // cannot also process this redemption (refund + publish). The holder
+        // stays pinned for the whole span (issue #222), so the eviction
+        // sweep can never orphan it onto a second semaphore.
+        var gate = await AcquireRedemptionGateAsync(redemptionId);
         try
         {
             var redemption = await _dataService.GetCurrencyRedemptionAsync(redemptionId);
@@ -315,8 +471,7 @@ public class CurrencyRewardsService : ICurrencyRewardsService
             // gate; no path acquires them in the opposite order (the redeem
             // path holds the reward gate only and never takes a redemption
             // gate), so this cannot deadlock.
-            var rewardGate = GetRewardGate(redemption.RewardId);
-            await rewardGate.WaitAsync();
+            var rewardGate = await AcquireRewardGateAsync(redemption.RewardId);
             try
             {
                 redemption.Status = "Approved";
@@ -349,12 +504,12 @@ public class CurrencyRewardsService : ICurrencyRewardsService
             }
             finally
             {
-                rewardGate.Release();
+                ReleaseRewardGate(rewardGate);
             }
         }
         finally
         {
-            gate.Release();
+            ReleaseRedemptionGate(gate);
         }
     }
 
@@ -362,9 +517,9 @@ public class CurrencyRewardsService : ICurrencyRewardsService
     {
         // Held across read -> claim -> refund so a concurrent Approve/Reject
         // cannot also process this redemption (double refund, or refund +
-        // publish).
-        var gate = GetRedemptionGate(redemptionId);
-        await gate.WaitAsync();
+        // publish). The holder stays pinned for the whole span (issue #222),
+        // so the eviction sweep can never orphan it onto a second semaphore.
+        var gate = await AcquireRedemptionGateAsync(redemptionId);
         try
         {
             var redemption = await _dataService.GetCurrencyRedemptionAsync(redemptionId);
@@ -472,7 +627,7 @@ public class CurrencyRewardsService : ICurrencyRewardsService
         }
         finally
         {
-            gate.Release();
+            ReleaseRedemptionGate(gate);
         }
     }
 
@@ -480,8 +635,9 @@ public class CurrencyRewardsService : ICurrencyRewardsService
     {
         // Same per-redemption gate as Approve/Reject: completing must not race
         // a reject (completed-vs-refunded) or an approve (double outcome).
-        var gate = GetRedemptionGate(redemptionId);
-        await gate.WaitAsync();
+        // The holder stays pinned for the whole span (issue #222), so the
+        // eviction sweep can never orphan it onto a second semaphore.
+        var gate = await AcquireRedemptionGateAsync(redemptionId);
         try
         {
             var redemption = await _dataService.GetCurrencyRedemptionAsync(redemptionId);
@@ -522,7 +678,7 @@ public class CurrencyRewardsService : ICurrencyRewardsService
         }
         finally
         {
-            gate.Release();
+            ReleaseRedemptionGate(gate);
         }
     }
 
