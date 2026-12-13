@@ -89,7 +89,7 @@ Platform Integration (KickLibChatService / TwitchService / TwitchEventSubService
           → ProcessEventAsync(event, type)
             → Snapshot handlers matching type
             → Dispatch each via Task.Run + SemaphoreSlim(4)
-              → Handler callbacks in subscribers (ChatViewModel, TriggerEngine, etc.)
+              → Handler callbacks in subscribers (ChatViewModel, etc.)
 ```
 
 ---

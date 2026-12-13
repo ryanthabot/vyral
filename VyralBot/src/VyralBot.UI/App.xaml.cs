@@ -5,10 +5,8 @@ using Serilog;
 using System.IO;
 using System.Runtime;
 using System.Windows;
-using VyralBot.Core.Services.ActionDispatcher;
 using VyralBot.Core.Services.EventBus;
 using VyralBot.Core.Services.Chat;
-using VyralBot.Core.Services.TriggerEngine;
 using VyralBot.Core.Services.ProcessManagement;
 using VyralBot.Core.Services.Performance;
 using VyralBot.Core.Services.Profiles;
@@ -155,8 +153,6 @@ public partial class App : Application
                 services.AddSingleton<IChatEventSettingsService, ChatEventSettingsService>();
                 services.AddSingleton<IRuleEvaluator, RuleEvaluator>();
                 services.AddSingleton<IAutoReplyService, AutoReplyService>();
-                services.AddSingleton<IActionDispatcher, ActionDispatcher>();
-                services.AddSingleton<ITriggerEngine, TriggerEngine>();
                 services.AddSingleton<IProcessManager, ProcessManager>();
                 services.AddHostedService<PerformanceMonitor>();
 
@@ -978,10 +974,6 @@ public partial class App : Application
                     _host.Services.GetRequiredService<ILogger<App>>().LogError(ex, "Failed to clean up expired link codes");
                 }
             });
-
-            // Start trigger engine
-            var triggerEngine = _host.Services.GetRequiredService<ITriggerEngine>();
-            await triggerEngine.StartAsync();
 
             // NOTE: Webhook coordinator is initialized AFTER profile loads in MainViewModel.OnProfileLoadedAsync
 

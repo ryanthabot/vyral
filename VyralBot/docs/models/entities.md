@@ -17,41 +17,14 @@
 
 VyralBot uses two layers of models:
 
-- **Core Models** (`VyralBot.Core.Models`) — runtime objects that never touch the database directly (ActionContext, Profile, RuleCondition).
+- **Core Models** (`VyralBot.Core.Models`) — runtime objects that never touch the database directly (Profile, RuleCondition).
 - **Data Entities** (`VyralBot.Data.Entities`) — SQLite-backed POCOs managed via Dapper. One database per profile.
 
-**Total files documented:** 26 (2 core models + 1 rules file + 23 data entities)
+**Total files documented:** 25 (1 core model + 1 rules file + 23 data entities)
 
 ---
 
 ## Core Models
-
-### ActionContext
-
-**File:** `src/VyralBot.Core/Models/ActionContext.cs`
-**Namespace:** `VyralBot.Core.Models`
-
-Provides execution context for trigger actions. Pure data class with no external dependencies.
-
-| Property | Type | Required | Default | Description |
-|----------|------|----------|---------|-------------|
-| ContextId | `Guid` | — | `Guid.NewGuid()` | Unique execution instance ID |
-| TriggerId | `Guid` | **required** | — | ID of the trigger that initiated execution |
-| Variables | `Dictionary<string, object>` | — | `new()` | Variables shared between actions |
-| CancellationToken | `CancellationToken` | — | `default` | Token for graceful termination |
-| Platform | `string?` | — | `null` | Source platform (e.g. "Twitch", "Kick") |
-| Username | `string?` | — | `null` | User who triggered the event |
-
-**Methods:**
-
-| Method | Signature | Description |
-|--------|-----------|-------------|
-| GetVariable | `T? GetVariable<T>(string key)` | Type-safe variable lookup; returns `default(T)` if missing |
-| SetVariable | `void SetVariable(string key, object value)` | Sets/overwrites a variable in the dictionary |
-
-> Full deep-dive: [action-context-model.md](action-context-model.md)
-
----
 
 ### Profile
 

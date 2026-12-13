@@ -21,11 +21,8 @@ Complete listing of all service interfaces in the application.
 |---|---|---|
 | `IProfileService` | `src/VyralBot.Core/Services/Profiles/IProfileService.cs` | `GetCurrentProfileName`, `GetCurrentProfileAsync`, `GetProfilesAsync`, `CreateProfileAsync`, `SwitchProfileAsync`, `DeleteProfileAsync`, `ValidatePinAsync`, `UpdateProfilePinAsync`, `ExportProfileAsync`, `ImportProfileAsync` |
 
-### Action/Trigger
 | Interface | File | Key Methods |
 |---|---|---|
-| `IActionDispatcher` | `src/VyralBot.Core/Services/ActionDispatcher/IActionDispatcher.cs` | `ExecuteActionAsync`, `ExecuteSequenceAsync`, `CancelTriggerActions`, `ActiveActionCount` |
-| `ITriggerEngine` | `src/VyralBot.Core/Services/TriggerEngine/ITriggerEngine.cs` | `StartAsync`, `StopAsync`, `FireTriggerAsync`, `ReloadTriggersAsync`, `ActiveTriggerCount` |
 
 ### Chat
 | Interface | File | Key Methods |

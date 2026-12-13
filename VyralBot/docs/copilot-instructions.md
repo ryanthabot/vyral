@@ -195,8 +195,8 @@ dotnet build src/VyralBot.sln
 
 ### Services (`docs/services/`)
 - `interfaces.md` - All service interfaces (Core + Integrations)
-- `trigger-engine.md` - Event → Action automation (ITriggerEngine, TriggerEngine)
-- `action-dispatcher.md` - Action execution with timeout/cancellation
+- `trigger-engine.md` - Removed in #255 (KI-18); trigger automation is the Workflows engine — see `workflow-runtime.md`
+- `action-dispatcher.md` - Removed in #255 (KI-18); action execution is the Workflows engine — see `workflow-runtime.md`
 - `profile-service.md` - ProfileService file-based profile management
 - `data-service.md` - IDataService/DapperDataService/ProfileAwareDataService overview
 - `data-services-detailed.md` - Detailed DapperDataService method reference
@@ -221,7 +221,7 @@ dotnet build src/VyralBot.sln
 ### Models (`docs/models/`)
 - `entities.md` - All 23 data entities with Guid IDs
 - `trigger-and-action-entities.md` - Trigger, BotAction entities
-- `action-context-model.md` - ActionContext for trigger execution
+- `action-context-model.md` - Removed in #255 (KI-18); `ActionContext` was deleted with the stub services
 - `platform-events.md` - All event records (3 core + 8 Kick + 9 Twitch)
 
 **Update when:** Adding entity properties, creating new event types, changing database schema
@@ -266,7 +266,7 @@ dotnet build src/VyralBot.sln
 ```
 VyralBot/
 ├── src/
-│   ├── VyralBot.Core/           # Domain logic, EventBus, TriggerEngine, ActionDispatcher
+│   ├── VyralBot.Core/           # Domain logic, EventBus
 │   ├── VyralBot.UI/             # WPF ViewModels, Views, Converters, Theme
 │   ├── VyralBot.Data/           # SQLite + Dapper, Entity definitions
 │   ├── VyralBot.Integrations/   # Platform adapters (Twitch, Kick, YouTube, etc.)
@@ -322,8 +322,6 @@ VyralBot/
 ┌─────────────────┴───────────────────────────┐
 │ VyralBot.Core                               │
 │ ├─ EventBus (pub/sub)                       │
-│ ├─ TriggerEngine (event → action)           │
-│ ├─ ActionDispatcher (action execution)      │
 │ ├─ ProfileService (profile CRUD)            │
 │ └─ ProcessManager (background processes)    │
 └─────────────────┬───────────────────────────┘
@@ -721,13 +719,10 @@ var response = await _httpClient.GetAsync("https://api.example.com");
 
 ### Adding a New Trigger Type
 
-**Code Changes:**
-1. Add to `TriggerEngine.cs` event subscription logic
-2. Add to `ActionDispatcher.cs` if special handling needed
-3. Create event class in `Events/` if new event type
+Trigger automation lives in the Workflows engine (`WorkflowRuntime`/`WorkflowTriggerService`) — the former `TriggerEngine`/`ActionDispatcher` stubs were removed in #255 (KI-18) and must not be revived. Add new trigger sources/nodes there instead, and create an event class in `Events/` if a new event type is needed.
 
 **Documentation Updates:**
-1. **Update** `docs/services/trigger-engine.md` (add trigger type, conditions)
+1. **Update** `docs/services/workflow-runtime.md` (add trigger type, conditions)
 2. **Update** `docs/features/event-system.md` (add examples)
 3. **Update** `docs/models/platform-events.md` (if new event)
 4. **Update** `docs/services/action-dispatcher.md` (if dispatch logic changed)
