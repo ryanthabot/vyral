@@ -31,15 +31,27 @@ through PIN pairing.
 - Push channels: `config` (layout changed on either side), `state` (a platform
   went live/offline via `IStreamLiveRegistry`, plus a deduped 20s pump for the
   context keys), `press_result`, `pong`, `error`.
-- **Broadcast/close bounds (issue #392):** `BroadcastAsync` encodes the payload
-  to bytes once, then fans out concurrently with a per-client 2s timeout
-  covering both the send-lock (`_sendLock`) wait and the socket send. A
-  timeout or fault is logged (Warning) per client and the client is evicted
-  (removed from the set, socket aborted/disposed best-effort) so later
-  broadcasts don't repay its timeout — the same shape as the `/audio-ws`
-  broadcast (#365/#380). `StopAsync` closes clients concurrently and each
-  close is bounded the same way (abort/dispose on timeout), so a stalled
-  phone can no longer hang state pushes or shutdown.
+- **Broadcast/close bounds (issues #392, #402):** `BroadcastAsync` encodes the
+  payload to bytes once, then fans out concurrently with a per-client 2s
+  timeout covering both the send-lock (`_sendLock`) wait and the socket
+  send. A timeout or fault is logged (Warning) per client and the client is
+  evicted (removed from the set, socket aborted/disposed best-effort) so
+  later broadcasts don't repay its timeout — the same shape as the
+  `/audio-ws` broadcast (#365/#380). `StopAsync` closes clients concurrently
+  and each close is bounded the same way (abort/dispose on timeout), so a
+  stalled phone can no longer hang state pushes or shutdown. The remaining
+  adjacent paths carry the same bounds (#402): direct per-connection sends
+  (welcome, `press_result`, `pong`, `error`, `config_saved`)
+  route through `SendDirectAsync` — the socket layer links the caller's
+  token with the per-send 2s timeout for every send, and a timeout/fault
+  logs per client and evicts (a caller-cancelled send still propagates as a
+  normal disconnect); unpair (`DisconnectDeviceAsync`) fans its closes out
+  concurrently instead of awaiting them one by one; and `StopAsync` bounds
+  the Kestrel host disposal itself at 5s (`DisposeAppBoundedAsync`, mirroring
+  `WebServerService` #347/#366) — on timeout it warns, tracks the abandoned
+  disposal per port (continuation observes any eventual fault), refuses a
+  same-port restart until it settles, and does not claim a clean
+  "Server stopped" while the listener may still be held.
 - **Stream-context keys:** the state map also carries optional strings the
   mobile app renders as status chips — `nowPlaying` (current song-request
   title via `ISongRequestService.GetCurrentSongRequestAsync`), `uptimeText`
@@ -132,5 +144,7 @@ reuses the socket and drops it on any failure so the next press reconnects.
 - Desktop: `tests/VyralBot.UI.Tests/StreamDeckServiceTests.cs` (URI-action
   store: scheme allowlist enforcement, upsert/delete, trigger dispatch);
   `Issue392DeckServerBroadcastStallTests.cs` (bounded/evicting broadcast and
-  close with stalled/faulting fake sockets).
+  close with stalled/faulting fake sockets);
+  `Issue402DeckServerBoundedPathsTests.cs` (bounded host disposal with
+  pending tracking, concurrent unpair closes, bounded direct sends).
 - Mobile: `mobile/vyral_deck/test/widget_test.dart` (`flutter test`).

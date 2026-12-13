@@ -82,6 +82,13 @@ public sealed class DeckServer : IDisposable
     private volatile bool _isRunning;
 
     private readonly ConcurrentDictionary<DeckClientConnection, byte> _clients = new();
+
+    // Abandoned host disposals still in flight after a bounded stop
+    // timed out (issue #402, mirroring WebServerService #366/#377):
+    // keyed by port, cleared by an identity-guarded continuation.
+    private readonly Dictionary<int, Task> _pendingDisposals = new();
+    private readonly object _pendingDisposalLock = new();
+
     private readonly object _stateLock = new();
     private string _lastStateJson = "";
 
@@ -126,6 +133,16 @@ public sealed class DeckServer : IDisposable
         if (_isRunning)
         {
             return true;
+        }
+
+        // A previous host's disposal may still be pending after a bounded
+        // stop timed out (issue #402) — its listener may not yet be
+        // released, so refuse the same port honestly until it settles
+        // instead of binding against a half-disposed host.
+        if (IsDisposalPendingForPort(port))
+        {
+            Log($"Port {port} is still being released (previous server disposal pending) — try again in a moment.");
+            return false;
         }
 
         if (!IsTcpPortFree(port))
@@ -299,15 +316,17 @@ public sealed class DeckServer : IDisposable
 
         StopDiscoveryResponder();
 
+        // Bounded host disposal (issue #402, mirroring WebServerService
+        // #347/#366): a hung DisposeAsync must not hang shutdown forever.
+        // On timeout the disposal is abandoned but tracked as pending for
+        // this port (see DisposeAppBoundedAsync), StartAsync refuses the
+        // same port until it settles, and this stop does not claim a clean
+        // "Server stopped" while the listener may still be held.
+        var port = _port;
+        var disposalSettled = true;
         if (_app is not null)
         {
-            try
-            {
-                await _app.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-            }
+            disposalSettled = await DisposeAppBoundedAsync(_app, port).ConfigureAwait(false);
         }
 
         _cts.Dispose();
@@ -315,7 +334,115 @@ public sealed class DeckServer : IDisposable
         _runTask = null;
         _app = null;
         IsRunningChanged?.Invoke(this, false);
-        Log("Server stopped.");
+        if (disposalSettled)
+        {
+            Log("Server stopped.");
+        }
+        else
+        {
+            Log($"Server stop requested; host disposal for port {port} is still pending — the listener may not yet be released.");
+        }
+    }
+
+    // Bounded host disposal (issue #402, mirroring WebServerService
+    // #347/#366/#377): returns true when the disposal settled (completed
+    // or faulted — a fault is logged here), false when it is still
+    // pending after the bound. An abandoned disposal is tracked per
+    // port: an observation continuation logs its eventual fault (instead
+    // of leaving it unobserved) and clears the pending entry, and until
+    // it settles StartAsync refuses the same port honestly.
+    private async Task<bool> DisposeAppBoundedAsync(WebApplication app, int port)
+    {
+        var disposalTask = app.DisposeAsync().AsTask();
+        try
+        {
+            await disposalTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning(
+                "VyralDeck host disposal did not complete within 5s; disposal is still pending and the listener on port {Port} may still be held (the abandoned disposal continues in the background and any eventual fault will be logged)",
+                port);
+            TrackPendingDisposal(disposalTask, port);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "VyralDeck host disposal failed on port {Port}", port);
+            return true;
+        }
+    }
+
+    private void TrackPendingDisposal(Task disposalTask, int port)
+    {
+        lock (_pendingDisposalLock)
+        {
+            _pendingDisposals[port] = disposalTask;
+        }
+
+        _ = disposalTask.ContinueWith(
+            completed =>
+            {
+                // Finally-clear around the fault logging: the clear runs
+                // even when the logger throws, so a logging fault can
+                // never strand this port's pending state forever.
+                try
+                {
+                    if (completed.IsFaulted)
+                    {
+                        try
+                        {
+                            // Reading Exception observes the fault so it
+                            // cannot surface as an unobserved task exception.
+                            _logger.LogError(completed.Exception,
+                                "Abandoned VyralDeck host disposal faulted (port {Port}); the listener release failed",
+                                port);
+                        }
+                        catch
+                        {
+                            // A logging fault must not strand the pending
+                            // tracking cleared in the finally below.
+                        }
+                    }
+                }
+                finally
+                {
+                    lock (_pendingDisposalLock)
+                    {
+                        // Identity-guarded: only this disposal's own entry
+                        // is removed — a newer disposal tracked for the
+                        // same port in the meantime keeps its entry.
+                        if (_pendingDisposals.TryGetValue(port, out var tracked)
+                            && ReferenceEquals(tracked, completed))
+                        {
+                            _pendingDisposals.Remove(port);
+                        }
+                    }
+                }
+            },
+            TaskScheduler.Default);
+    }
+
+    private bool IsDisposalPendingForPort(int port)
+    {
+        lock (_pendingDisposalLock)
+        {
+            if (_pendingDisposals.TryGetValue(port, out var pending))
+            {
+                if (!pending.IsCompleted)
+                {
+                    return true;
+                }
+
+                // Self-heal a completed entry whose continuation clear has
+                // not run yet; the continuation's identity check makes the
+                // double-clear harmless.
+                _pendingDisposals.Remove(port);
+            }
+
+            return false;
+        }
     }
 
     // ── client session ───────────────────────────────────────────────────
@@ -331,7 +458,7 @@ public sealed class DeckServer : IDisposable
         {
             var layout = await _layout.LoadAsync().ConfigureAwait(false);
             var state = await LiveStateAsync().ConfigureAwait(false);
-            await connection.SendAsync(new
+            await SendDirectAsync(connection, new
             {
                 type = "welcome",
                 serverName = Environment.MachineName,
@@ -384,7 +511,7 @@ public sealed class DeckServer : IDisposable
         }
         catch (JsonException)
         {
-            await connection.SendAsync(new { type = "error", message = "Malformed JSON." }, ct).ConfigureAwait(false);
+            await SendDirectAsync(connection, new { type = "error", message = "Malformed JSON." }, ct).ConfigureAwait(false);
             return;
         }
 
@@ -399,7 +526,7 @@ public sealed class DeckServer : IDisposable
                     var button = buttonId is null ? null : _layout.Cached.FindButton(buttonId);
                     if (button is null)
                     {
-                        await connection.SendAsync(new
+                        await SendDirectAsync(connection, new
                         {
                             type = "press_result",
                             buttonId,
@@ -410,7 +537,7 @@ public sealed class DeckServer : IDisposable
                     }
 
                     var result = await _executor.ExecuteAsync(button).ConfigureAwait(false);
-                    await connection.SendAsync(new
+                    await SendDirectAsync(connection, new
                     {
                         type = "press_result",
                         buttonId,
@@ -429,14 +556,14 @@ public sealed class DeckServer : IDisposable
 
                     if (!Enum.TryParse<DeckActionType>(actionName, ignoreCase: true, out var actionType))
                     {
-                        await connection.SendAsync(new { type = "press_result", ok = false, message = $"Unknown action '{actionName}'." }, ct)
+                        await SendDirectAsync(connection, new { type = "press_result", ok = false, message = $"Unknown action '{actionName}'." }, ct)
                             .ConfigureAwait(false);
                         return;
                     }
 
                     var temp = new DeckButton { Label = actionName, ActionType = actionType, Param1 = param1, Param2 = param2 };
                     var result = await _executor.ExecuteAsync(temp).ConfigureAwait(false);
-                    await connection.SendAsync(new
+                    await SendDirectAsync(connection, new
                     {
                         type = "press_result",
                         ok = result.Ok,
@@ -458,11 +585,11 @@ public sealed class DeckServer : IDisposable
 
                         // Persisting fires LayoutChanged → rebroadcast to every client.
                         await _layout.SaveAsync(layout).ConfigureAwait(false);
-                        await connection.SendAsync(new { type = "config_saved", ok = true }, ct).ConfigureAwait(false);
+                        await SendDirectAsync(connection, new { type = "config_saved", ok = true }, ct).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (ex is JsonException or KeyNotFoundException)
                     {
-                        await connection.SendAsync(new { type = "error", message = "Could not apply the layout: " + ex.Message }, ct)
+                        await SendDirectAsync(connection, new { type = "error", message = "Could not apply the layout: " + ex.Message }, ct)
                             .ConfigureAwait(false);
                     }
 
@@ -470,11 +597,11 @@ public sealed class DeckServer : IDisposable
                 }
 
                 case "ping":
-                    await connection.SendAsync(new { type = "pong" }, ct).ConfigureAwait(false);
+                    await SendDirectAsync(connection, new { type = "pong" }, ct).ConfigureAwait(false);
                     return;
 
                 default:
-                    await connection.SendAsync(new { type = "error", message = $"Unknown message type '{type}'." }, ct)
+                    await SendDirectAsync(connection, new { type = "error", message = $"Unknown message type '{type}'." }, ct)
                         .ConfigureAwait(false);
                     return;
             }
@@ -488,15 +615,33 @@ public sealed class DeckServer : IDisposable
     /// <summary>Closes every live session belonging to a just-unpaired device.</summary>
     private async Task DisconnectDeviceAsync(string token)
     {
-        foreach (var client in _clients.Keys.Where(c => c.Token == token).ToList())
+        var targets = _clients.Keys.Where(c => c.Token == token).ToList();
+        if (targets.Count == 0)
         {
-            await client.CloseAsync().ConfigureAwait(false);
+            return;
+        }
+
+        // Concurrent best-effort closes (issue #402): each CloseAsync is
+        // internally bounded (#392), but awaiting them sequentially let
+        // one stalled phone serialize unpair behind every other close —
+        // N stalled phones paid N × the per-close bound. Fan out instead,
+        // then remove and notify once with the settled count.
+        await Task.WhenAll(targets.Select(client => client.CloseAsync())).ConfigureAwait(false);
+
+        var removedAny = false;
+        foreach (var client in targets)
+        {
             if (_clients.TryRemove(client, out _))
             {
-                ClientsChanged?.Invoke(this, _clients.Count);
+                removedAny = true;
             }
 
             Log($"Closed the session of unpaired device '{client.DeviceName}'.");
+        }
+
+        if (removedAny)
+        {
+            ClientsChanged?.Invoke(this, _clients.Count);
         }
     }
 
@@ -725,6 +870,40 @@ public sealed class DeckServer : IDisposable
                 param2Placeholder = a.Param2Placeholder,
             })
             .ToList();
+
+    /// <summary>
+    /// Direct per-connection send (welcome / press_result / pong / error /
+    /// config_saved replies — everything outside the broadcast fan-out),
+    /// issue #402: the socket-layer send is bounded by
+    /// <c>ClientSocketTimeout</c> regardless of the caller's token (see
+    /// <c>DeckClientConnection.SendRawAsync</c>); a timeout or fault here
+    /// logs per client and evicts the client (mirroring
+    /// <see cref="BroadcastAsync"/> #392) instead of stalling the session's
+    /// receive loop forever behind a phone that stopped reading. A
+    /// caller-cancelled send (session token / shutdown) still propagates
+    /// so the session loop takes its normal disconnect path.
+    /// </summary>
+    private async Task SendDirectAsync(DeckClientConnection client, object payload, CancellationToken ct)
+    {
+        try
+        {
+            await client.SendAsync(payload, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex,
+                "VyralDeck direct send timed out after {TimeoutSeconds}s to stalled client '{DeviceName}'; evicting it",
+                ClientSocketTimeout.TotalSeconds, client.DeviceName);
+            EvictFailedClient(client);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex,
+                "VyralDeck direct send to client '{DeviceName}' failed; evicting it",
+                client.DeviceName);
+            EvictFailedClient(client);
+        }
+    }
 
     private async Task BroadcastAsync(object payload)
     {
@@ -992,13 +1171,22 @@ public sealed class DeckServer : IDisposable
 
         /// <summary>
         /// Sends already-encoded bytes (the broadcast path encodes once
-        /// per fan-out, issue #392). The caller's token bounds both the
-        /// send-lock wait and the socket send: a lock held by a hung send
-        /// therefore times out here instead of queueing unbounded.
+        /// per fan-out, issue #392). The caller's token is linked with the
+        /// per-send <c>ClientSocketTimeout</c> (issue #402) so EVERY send
+        /// path — broadcast, direct replies, welcome — is bounded at the
+        /// socket layer even when the caller passes an unbounded token
+        /// (e.g. a session RequestAborted that never fires for a phone
+        /// that stopped reading): the linked token bounds both the
+        /// send-lock wait and the socket send, so a lock held by a hung
+        /// send or a hung socket send times out here instead of queueing
+        /// unbounded.
         /// </summary>
         public async Task SendRawAsync(ArraySegment<byte> payload, CancellationToken ct)
         {
-            await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linkedCts.CancelAfter(ClientSocketTimeout);
+            var token = linkedCts.Token;
+            await _sendLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
                 if (_socket.State != WebSocketState.Open)
@@ -1010,7 +1198,7 @@ public sealed class DeckServer : IDisposable
                     payload,
                     WebSocketMessageType.Text,
                     true,
-                    ct).ConfigureAwait(false);
+                    token).ConfigureAwait(false);
             }
             finally
             {
