@@ -483,9 +483,13 @@ public class YouTubeChatStoreBoundedChannelTests
 
         SetYoutubeChatEnabled(service, enabled: false);
         await ProcessOneAsync(service, "msg-disabled", "seq-00");
-        await Task.Delay(300);
-        Assert.Empty(store.ReceivedSnapshot());
 
+        // FIFO sentinel instead of a fixed sleep (#228): the store consumer
+        // drains its channel in order, so once the enabled message (seq-01)
+        // has landed, every item enqueued before it — including the
+        // disabled one, had gating wrongly let it through — has already
+        // been processed. Exact-sequence assertion below therefore proves
+        // the disabled write never landed.
         SetYoutubeChatEnabled(service, enabled: true);
         await ProcessOneAsync(service, "msg-enabled", "seq-01");
         await WaitUntilAsync(() => store.ReceivedSnapshot().Length >= 1, timeoutMs: 10000);

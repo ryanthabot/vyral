@@ -100,7 +100,12 @@ public class EventBusSyncSubscribeTests
         Assert.Equal(1, bus.SubscriptionCount);
 
         await bus.PublishAsync(new TestEvent { Source = "test", Value = 42 });
-        await WaitUntilAsync(() => Volatile.Read(ref received) >= 1);
+        // Poll the VALUE, not the receipt counter (#228-adjacent race found
+        // in the full-suite runs): the handler increments `received`
+        // before exchanging `lastValue`, so waking on the counter can
+        // observe lastValue still unset when the handler thread is
+        // preempted between the two writes under parallel load.
+        await WaitUntilAsync(() => Volatile.Read(ref lastValue) == 42);
         Assert.Equal(42, Volatile.Read(ref lastValue));
 
         bus.Unsubscribe(id);
@@ -305,11 +310,12 @@ public class EventBusSyncSubscribeTests
         Assert.Contains("await SubscribeAsync", ex.Message);
 
         // Let the in-flight SubscribeAsync run to completion (its await
-        // elapses and it registers), plus a margin for any roll-back the
-        // fail-fast path performs when that registration lands.
+        // elapses and it registers), then poll for the roll-back the
+        // fail-fast path performs when that registration lands (#228:
+        // signal-wait on the count, not a fixed post-registration sleep).
         await WaitUntilAsync(() => fakeImpl.RegistrationCompleted);
         Assert.True(fakeImpl.RegistrationCompleted);
-        await Task.Delay(300);
+        await WaitUntilAsync(() => fakeImpl.SubscriptionCount == 0);
 
         Assert.Equal(0, fakeImpl.SubscriptionCount);
 
@@ -326,6 +332,10 @@ public class EventBusSyncSubscribeTests
     /// </summary>
     private sealed class FaultingAfterAwaitFakeBus : IEventBus
     {
+        /// <summary>Completes just before the in-flight SubscribeAsync faults (#228 signal).</summary>
+        public TaskCompletionSource FaultSignal { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public Task PublishAsync<TEvent>(TEvent @event, CancellationToken cancellationToken = default)
             where TEvent : IEvent => Task.CompletedTask;
 
@@ -333,6 +343,7 @@ public class EventBusSyncSubscribeTests
             where TEvent : IEvent
         {
             await Task.Delay(50, cancellationToken);
+            FaultSignal.TrySetResult();
             throw new InvalidOperationException("registration blew up after the await");
         }
 
@@ -344,14 +355,17 @@ public class EventBusSyncSubscribeTests
     [Fact]
     public async Task LegacyFake_FaultingAfterAwait_SubscribeFailsFastAndFaultIsContained()
     {
-        IEventBus fake = new FaultingAfterAwaitFakeBus();
+        var fakeImpl = new FaultingAfterAwaitFakeBus();
+        IEventBus fake = fakeImpl;
 
         Assert.Throws<NotSupportedException>(
             () => fake.Subscribe<TestEvent>(_ => Task.CompletedTask));
 
-        // Give the in-flight task time to fault and the roll-back
-        // continuation time to observe it; nothing may escape or crash.
-        await Task.Delay(300);
+        // Signal-wait for the in-flight task to reach its fault (#228):
+        // the roll-back continuation is attached ExecuteSynchronously, so
+        // by the time the faulting thread has thrown and unwound, the
+        // exception has been observed; nothing may escape or crash.
+        await fakeImpl.FaultSignal.Task.WaitAsync(TimeSpan.FromSeconds(15));
         Assert.Equal(0, fake.SubscriptionCount);
     }
 

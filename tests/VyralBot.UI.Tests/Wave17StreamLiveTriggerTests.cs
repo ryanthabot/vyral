@@ -171,11 +171,29 @@ public class Wave17StreamLiveTriggerTests
         var sent = await h.Twitch.NextSend.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal("wrapping up: streamoffline", sent);
 
-        // Bounded negative window: the live-direction twin must stay silent —
-        // an offline transition must never fire a "streamlive" workflow.
-        await Task.Delay(300);
+        // Sentinel instead of a bounded negative window (#228): fire the
+        // live direction on KICK and await its positive delivery. Dispatch
+        // selects matches synchronously per event, so any erroneous
+        // "streamlive" twin for the offline event was launched alongside
+        // the streamend execution — by the time the sentinel's full
+        // dispatch+execution cycle has completed, that twin (had it
+        // existed) would have sent on Twitch and recorded an execution.
+        // Exact totals below therefore prove the twin stayed silent
+        // without a wall-clock sleep.
+        await h.Bus.PublishAsync(new StreamLiveChangedEvent
+        {
+            Source = "Kick",
+            Platform = "Kick",
+            IsLive = true
+        });
+        await WaitUntilAsync(
+            () => h.Kick.SentMessages.Count == 1 && h.Data.WorkflowExecutions.Count == 2,
+            TimeSpan.FromSeconds(10),
+            "the Kick streamlive sentinel workflow to fire");
+
+        Assert.Equal("we are live: streamlive", Assert.Single(h.Kick.SentMessages));
         Assert.Single(h.Twitch.SentMessages);
-        Assert.Single(h.Data.WorkflowExecutions);
+        Assert.Equal(2, h.Data.WorkflowExecutions.Count);
     }
 
     // ------------------------------------------------------------------

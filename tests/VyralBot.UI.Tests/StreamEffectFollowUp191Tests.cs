@@ -67,10 +67,15 @@ public class StreamEffectFollowUp191Tests
         var probesAfterFirstPut = Volatile.Read(ref probeReads);
         Assert.True(readsAfterFirstPut >= 1, "expected the start-of-flash snapshot read");
 
-        // Let several ≤50ms delay slices elapse with the provider
-        // unchanged: the provider-only probe keeps polling (prompt
-        // abort preserved), but the full snapshot is not re-read.
-        await Task.Delay(300);
+        // Poll until several ≤50ms delay slices have demonstrably elapsed
+        // with the provider unchanged (#228: the probe counter is the
+        // signal — each slice probes once): the provider-only probe keeps
+        // polling (prompt abort preserved), but the full snapshot is not
+        // re-read across those slices.
+        await WaitUntilAsync(
+            () => Volatile.Read(ref probeReads) >= probesAfterFirstPut + 3, timeoutMs: 10000);
+        Assert.True(Volatile.Read(ref probeReads) >= probesAfterFirstPut + 3,
+            $"expected several probe polls during the delay wait, got {Volatile.Read(ref probeReads)} (baseline {probesAfterFirstPut})");
         Assert.Equal(readsAfterFirstPut, Volatile.Read(ref snapshotReads));
         Assert.True(Volatile.Read(ref probeReads) > probesAfterFirstPut,
             "expected the provider-only probe to poll during the delay wait");
@@ -172,6 +177,16 @@ public class StreamEffectFollowUp191Tests
 
         Assert.Empty(bus.Published);
         Assert.Empty(data.ModActions);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition()) return;
+            await Task.Delay(10);
+        }
     }
 
     // ── fakes ────────────────────────────────────────────────────────────
