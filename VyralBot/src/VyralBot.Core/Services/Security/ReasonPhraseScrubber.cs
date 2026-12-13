@@ -86,12 +86,23 @@ namespace VyralBot.Core.Services.Security;
 /// value when it ends in a separator run or a wrapped bare scheme, so the
 /// skip continues through it exactly as it does through a bare scheme.
 /// Issue #344: the bare-tail check also recognises a compound sensitive
-/// name as that trailing segment ("foo:access_token &lt;value&gt;",
-/// "a:b:client_secret &lt;value&gt;", delimited / camelCase / encoded forms),
-/// with the same contains-based sensitivity as the assignment scan —
-/// except a tail glued after a multi-unit separator run ("==SECRET…"
-/// segments, #328), where only an auth scheme still expects a spaced
-/// value, so a glued value never over-skips the following benign word.
+/// name as the trailing segment after a non-sensitive separator
+/// ("foo:access_token &lt;value&gt;", "a:b:client_secret &lt;value&gt;", delimited /
+/// camelCase / encoded forms), as does its spaced-separator and
+/// spaced-auth-scheme continuation. Issue #362 completes that family:
+/// a sensitive tail immediately after a separator run ("foo==access_token
+/// &lt;value&gt;", "foo;==access_token &lt;value&gt;") scrubs its spaced value when
+/// the tail's trailing word segment is itself sensitive, while a glued
+/// value after a run ("token;==SECRET… trailing", #328) never over-skips
+/// — the same trailing-segment rule then applies to a later
+/// multi-segment segment already after a dropped sensitive segment
+/// ("access_token;SECRET… trailing"); and sensitive-key matching is
+/// now word/segment-boundary aware at every recognition site instead
+/// of substring-contains, so tokenizer-like
+/// benign stems ("foo:tokenizer failed", "auth-tokenize=…", "secretary=…")
+/// do not trigger scrubbing while delimited/camelCase/glued-suffix
+/// credential names ("access_token", "accessToken", "accesstoken",
+/// "auth_token") still do.
 ///
 /// Shared by <c>HttpRequestNode</c> (workflow error branch) and
 /// <c>DiscordService.ValidateTokenAsync</c> (rejection log warning) so every
@@ -377,11 +388,26 @@ public static class ReasonPhraseScrubber
             // assignment ("==SECRET…" in "token;==SECRET…") is a glued
             // value, not a bare key expecting a spaced one, so the
             // following benign word must not be over-skipped (#328).
-            if (!hasAssignment && segments.Count > 1 && IsSensitiveKey(ExtractKey(segments[s])))
+            // Issue #362: a later segment after an already-dropped
+            // sensitive segment is in value position, so it arms the
+            // spaced-value skip only when its trailing word segment is
+            // itself sensitive ("token;access_token <value>"); a glued
+            // value segment that merely starts with a sensitive piece
+            // ("access_token;SECRET… trailing") is the first segment's
+            // value in this token, not a new bare key. The first
+            // sensitive segment ("foo;password_hint <value>") keeps the
+            // original any-piece behaviour.
+            if (!hasAssignment && segments.Count > 1)
             {
-                drop = true;
-                if (s == lastNonEmpty)
-                    skipValueToken = true;
+                var bareKey = ExtractKey(segments[s]);
+                if (IsSensitiveKey(bareKey))
+                {
+                    var alreadyDropped = drop;
+                    drop = true;
+                    if (s == lastNonEmpty &&
+                        (!alreadyDropped || HasTrailingSensitiveSegment(bareKey)))
+                        skipValueToken = true;
+                }
             }
         }
 
@@ -561,7 +587,8 @@ public static class ReasonPhraseScrubber
     /// "%253D"/"%253A" forms, issue #234, the triple-encoded
     /// "%25253D"/"%25253A" forms, issue #250, or the quadruple-encoded
     /// "%2525253D"/"%2525253A" forms, issue #307) — and returns the
-    /// normalised key before it and the raw value after it. Issue #308:
+    /// (percent-decoded, boundary-preserving) key before it and the raw
+    /// value after it. Issue #308:
     /// EVERY separator in the segment is scanned (in order, keyed by the
     /// run immediately preceding each separator) and the first sensitive
     /// assignment wins; when no assignment is sensitive the earliest
@@ -579,12 +606,12 @@ public static class ReasonPhraseScrubber
     /// token) and a run before a bare auth scheme reports the scheme
     /// itself, while a run before a glued value reports that value.
     /// </summary>
-    private static bool TryFindAssignment(string segment, out string normalizedKey, out string value)
+    private static bool TryFindAssignment(string segment, out string key, out string value)
     {
         var separators = FindAssignmentSeparators(segment);
         if (separators.Count == 0)
         {
-            normalizedKey = string.Empty;
+            key = string.Empty;
             value = string.Empty;
             return false;
         }
@@ -594,7 +621,7 @@ public static class ReasonPhraseScrubber
             var precedingKey = ExtractPrecedingKey(segment, index);
             if (IsSensitiveKey(precedingKey))
             {
-                normalizedKey = precedingKey;
+                key = precedingKey;
                 value = segment[ConsumeSeparatorRun(segment, index + length)..];
                 return true;
             }
@@ -605,14 +632,14 @@ public static class ReasonPhraseScrubber
             var leadingKey = ExtractKey(segment[..index]);
             if (IsSensitiveKey(leadingKey))
             {
-                normalizedKey = leadingKey;
+                key = leadingKey;
                 value = segment[ConsumeSeparatorRun(segment, index + length)..];
                 return true;
             }
         }
 
         var (firstIndex, firstLength) = separators[0];
-        normalizedKey = ExtractKey(segment[..firstIndex]);
+        key = ExtractKey(segment[..firstIndex]);
         value = segment[ConsumeSeparatorRun(segment, firstIndex + firstLength)..];
         return true;
     }
@@ -686,11 +713,12 @@ public static class ReasonPhraseScrubber
     }
 
     /// <summary>
-    /// Normalised key immediately preceding a separator at
-    /// <paramref name="index"/>: percent-decoded, the last
-    /// letter/digit/'_'/'-'/'.' run before the separator taken, then
-    /// lowercased with '_', '-' and '.' removed ("foo:token=" → "token",
-    /// "\"error\":\"token" → "token", "access%5Ftoken=" → "accesstoken").
+    /// Key immediately preceding a separator at <paramref name="index"/>:
+    /// percent-decoded (bounded, #350), the last
+    /// letter/digit/'_'/'-'/'.' run before the separator taken verbatim —
+    /// case and delimiters preserved so <see cref="IsSensitiveKey"/> can
+    /// apply word/segment boundaries (issue #362: "foo:token=" → "token",
+    /// "\"error\":\"token" → "token", "access%5Ftoken=" → "access_token").
     /// Taking the run before the separator (rather than from the segment
     /// start) is what lets a later sensitive key be recognised behind an
     /// earlier non-sensitive separator (issue #308).
@@ -710,8 +738,7 @@ public static class ReasonPhraseScrubber
                (char.IsLetterOrDigit(decoded[start - 1]) || decoded[start - 1] is '_' or '-' or '.'))
             start--;
 
-        return decoded[start..end].ToLowerInvariant()
-            .Replace("_", string.Empty).Replace("-", string.Empty).Replace(".", string.Empty);
+        return decoded[start..end];
     }
 
     /// <summary>
@@ -724,17 +751,22 @@ public static class ReasonPhraseScrubber
     /// separator, or whose tail is a non-sensitive word
     /// ("Bad Request:" / "foo:bar"), is false.
     /// Issue #344: the tail may be a compound sensitive name — the
-    /// sensitive key as the trailing segment of a compound name
+    /// sensitive key as a whole word segment of the tail
     /// ("foo:access_token", "a:b:client_secret", "foo:accessToken",
-    /// "foo:access%5Ftoken") — recognised with the same contains-based
-    /// sensitivity as the assignment scan, so a compound tail triggers
-    /// the spaced-value scrub exactly like an exact canonical name.
-    /// The one exception keeps the #328 counterexample: a tail glued
-    /// after a multi-unit separator run ("==SECRET…" in
-    /// "token;==SECRET… trailing") is a value in this token, not a bare
-    /// key expecting a spaced one, so only an auth scheme (which still
-    /// expects its spaced value, "token;==Bearer &lt;value&gt;") qualifies
-    /// there and the following benign word is never over-skipped.
+    /// "foo:access%5Ftoken") — recognised with the same boundary-aware
+    /// sensitivity as the assignment scan (<see cref="IsSensitiveKey"/>),
+    /// so a compound tail triggers the spaced-value scrub exactly like
+    /// an exact canonical name, while tokenizer-like stems
+    /// ("foo:tokenizer", "foo:auth-tokenize", issue #362) do not.
+    /// Issue #362: a tail glued immediately after a multi-unit separator
+    /// run ("foo==access_token", "foo;==access_token", encoded runs
+    /// likewise) is the trailing segment after that run — it arms the
+    /// spaced-value skip only when its trailing word segment is itself
+    /// sensitive (or it is a bare auth scheme, which still expects its
+    /// spaced value). The #328 glued-value counterexample is preserved:
+    /// a run tail that is a value in this token ("==SECRET…" in
+    /// "token;==SECRET… trailing", whose last word segment is not a
+    /// sensitive key) never over-skips the following benign word.
     /// </summary>
     private static bool HasBareSensitiveTail(string segment)
     {
@@ -757,25 +789,68 @@ public static class ReasonPhraseScrubber
         if (IsAuthScheme(decodedTail))
             return true;
 
-        // A tail after a multi-unit separator run is a glued value
-        // (#328), not a bare key expecting a spaced one — only the auth
-        // scheme above qualifies there.
+        // A tail immediately after a multi-unit separator run is glued
+        // to the run: only a sensitive trailing word segment (issue
+        // #362) qualifies there, never a glued value (#328).
         foreach (var (otherIndex, otherLength) in separators)
         {
             if (otherIndex + otherLength == index || otherIndex == index + length)
-                return false;
+                return HasTrailingSensitiveSegment(decodedTail);
         }
 
-        var normalized = decodedTail.ToLowerInvariant()
-            .Replace("_", string.Empty).Replace("-", string.Empty).Replace(".", string.Empty);
-        return IsSensitiveKey(normalized);
+        return IsSensitiveKey(decodedTail);
     }
 
     /// <summary>
-    /// Normalised credential-name key: percent-decoded, leading wrapper
-    /// punctuation skipped, the leading letter/digit/'_'/'-'/'.' run taken,
-    /// then lowercased with '_', '-' and '.' removed ("api_key" → "apikey",
-    /// "\"token\"" → "token", "access%5Ftoken" → "accesstoken").
+    /// True when the trailing word segment of a (decoded) bare tail is
+    /// itself a sensitive key name (issue #362): the last
+    /// letter-containing piece is a strong stem ("access_token" →
+    /// "token", "accessToken" → "token"), an "api_key"-style pair
+    /// ("api" + "key"), a glued strong suffix ("accesstoken"), or the
+    /// whole tail is an exact sensitive name ("auth", "key"). A glued
+    /// value tail ("SECRET_REASON_362" → last piece "reason") is false,
+    /// so the word after it is never over-skipped (#328).
+    /// </summary>
+    private static bool HasTrailingSensitiveSegment(string decodedTail)
+    {
+        var pieces = SplitKeyPieces(decodedTail);
+        if (pieces.Count == 0)
+            return false;
+
+        if (string.Concat(pieces) is "auth" or "authorization" or "cookie" or "session"
+                or "credentials" or "credential" or "key" or "pass"
+                or "bearer" or "basic" or "oauth")
+            return true;
+
+        int last = pieces.Count - 1;
+        while (last > 0 && !ContainsLetter(pieces[last]))
+            last--;
+        var lastPiece = pieces[last];
+        if (lastPiece is "token" or "password" or "passwd" or "secret" or "apikey")
+            return true;
+        if (HasStrongSuffix(lastPiece))
+            return true;
+        return last > 0 && pieces[last - 1] + lastPiece == "apikey";
+    }
+
+    private static bool ContainsLetter(string piece)
+    {
+        foreach (var c in piece)
+        {
+            if (char.IsLetter(c))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Credential-name key: percent-decoded (bounded, #350), leading
+    /// wrapper punctuation skipped, the leading
+    /// letter/digit/'_'/'-'/'.' run taken verbatim — case and
+    /// delimiters preserved so <see cref="IsSensitiveKey"/> can apply
+    /// word/segment boundaries (issue #362: "api_key" stays "api_key",
+    /// "\"token\"" → "token", "access%5Ftoken" → "access_token").
     /// </summary>
     private static string ExtractKey(string text)
     {
@@ -792,19 +867,118 @@ public static class ReasonPhraseScrubber
                (char.IsLetterOrDigit(decoded[end]) || decoded[end] is '_' or '-' or '.'))
             end++;
 
-        return decoded[start..end].ToLowerInvariant()
-            .Replace("_", string.Empty).Replace("-", string.Empty).Replace(".", string.Empty);
+        return decoded[start..end];
     }
 
-    private static bool IsSensitiveKey(string normalizedKey)
-        => normalizedKey.Contains("token") ||
-           normalizedKey.Contains("password") ||
-           normalizedKey.Contains("passwd") ||
-           normalizedKey.Contains("secret") ||
-           normalizedKey.Contains("apikey") ||
-           normalizedKey is "auth" or "authorization" or "cookie" or "session"
-               or "credentials" or "credential" or "key" or "pass"
-               or "bearer" or "basic" or "oauth";
+    /// <summary>
+    /// True when a credential-name key is sensitive, judged on word
+    /// boundaries rather than substrings (issue #362). The key is split
+    /// into pieces on '_', '-', '.' and camelCase/digit transitions
+    /// (<see cref="SplitKeyPieces"/>, lowercased), and is sensitive when:
+    /// the pieces joined are exactly a canonical name ("auth",
+    /// "authorization", "cookie", "session", "credentials", "credential",
+    /// "key", "pass", "bearer", "basic", "oauth"); any piece is a strong
+    /// stem ("token", "password", "passwd", "secret") or "apikey", or
+    /// two consecutive pieces join to "apikey" ("api_key", "APIKey"); or
+    /// a piece carries a strong stem as a glued suffix ("accesstoken",
+    /// "mysecret", "myapikey"). A stem that is only a prefix with
+    /// letters glued after it carries no boundary and does not count:
+    /// "tokenizer" / "auth-tokenize" (tokenize ✗, and "auth" is not the
+    /// whole key) and "secretary" stay benign, while delimited or
+    /// camelCase compounds ("access_token", "accessToken",
+    /// "client_secret", "auth_token", "password_hint") still scrub.
+    /// </summary>
+    private static bool IsSensitiveKey(string key)
+    {
+        if (key.Length == 0)
+            return false;
+
+        var pieces = SplitKeyPieces(key);
+        if (pieces.Count == 0)
+            return false;
+
+        if (string.Concat(pieces) is "auth" or "authorization" or "cookie" or "session"
+                or "credentials" or "credential" or "key" or "pass"
+                or "bearer" or "basic" or "oauth")
+            return true;
+
+        for (var i = 0; i < pieces.Count; i++)
+        {
+            var piece = pieces[i];
+            if (piece is "token" or "password" or "passwd" or "secret" or "apikey")
+                return true;
+            if (HasStrongSuffix(piece))
+                return true;
+            if (i + 1 < pieces.Count && piece + pieces[i + 1] == "apikey")
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when a single (already lowercased) piece ends with a strong
+    /// sensitive stem and has a non-empty prefix glued before it
+    /// ("accesstoken", "mysecret", "myapikey" — the glued-lowercase
+    /// compound spellings, issue #362). A stem used as a prefix with
+    /// letters after it ("tokenizer", "secretary") is not a suffix and
+    /// stays benign.
+    /// </summary>
+    private static bool HasStrongSuffix(string piece)
+        => (piece.Length > "token".Length && piece.EndsWith("token", StringComparison.Ordinal)) ||
+           (piece.Length > "password".Length && piece.EndsWith("password", StringComparison.Ordinal)) ||
+           (piece.Length > "passwd".Length && piece.EndsWith("passwd", StringComparison.Ordinal)) ||
+           (piece.Length > "secret".Length && piece.EndsWith("secret", StringComparison.Ordinal)) ||
+           (piece.Length > "apikey".Length && piece.EndsWith("apikey", StringComparison.Ordinal));
+
+    /// <summary>
+    /// Splits a credential-name key into lowercased word pieces
+    /// (issue #362): boundaries are '_', '-', '.' (and any other
+    /// non-alphanumeric char), camelCase transitions (lower/digit →
+    /// upper, and acronym → word as in "APIKey" → "api", "key"), and
+    /// letter ↔ digit transitions ("token123" → "token", "123").
+    /// </summary>
+    private static List<string> SplitKeyPieces(string key)
+    {
+        var pieces = new List<string>();
+        var current = new StringBuilder();
+
+        void Flush()
+        {
+            if (current.Length > 0)
+            {
+                pieces.Add(current.ToString().ToLowerInvariant());
+                current.Clear();
+            }
+        }
+
+        for (var i = 0; i < key.Length; i++)
+        {
+            var c = key[i];
+            if (!char.IsLetterOrDigit(c))
+            {
+                Flush();
+                continue;
+            }
+
+            if (current.Length > 0)
+            {
+                var prev = key[i - 1];
+                bool boundary =
+                    ((char.IsLower(prev) || char.IsDigit(prev)) && char.IsUpper(c)) ||
+                    (char.IsUpper(prev) && char.IsUpper(c) && i + 1 < key.Length && char.IsLower(key[i + 1])) ||
+                    (char.IsLetter(prev) && char.IsDigit(c)) ||
+                    (char.IsDigit(prev) && char.IsLetter(c));
+                if (boundary)
+                    Flush();
+            }
+
+            current.Append(c);
+        }
+
+        Flush();
+        return pieces;
+    }
 
     /// <summary>Auth schemes whose following value is a credential.</summary>
     private static bool IsAuthScheme(string core)
