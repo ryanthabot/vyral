@@ -77,6 +77,9 @@ public interface ICurrencyRewardsService
 
     /// <summary>
     /// Check if a user can redeem a reward (cooldown, limits, balance).
+    /// A negative <c>Cost</c> (corrupt legacy/imported row) is rejected
+    /// explicitly, mirroring <see cref="RedeemRewardAsync"/>; a zero cost
+    /// stays redeemable (its charge step is a no-op success, #253/#312).
     /// </summary>
     Task<(bool CanRedeem, string? Reason)> CanRedeemAsync(string rewardId, string username, string platform);
 
