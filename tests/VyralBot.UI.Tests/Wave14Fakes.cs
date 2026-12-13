@@ -226,7 +226,12 @@ public sealed class Wave14StreamControlBridge : IStreamControlWorkflowBridge
 /// behavior for <see cref="ICurrencyService.GetLeaderboardAsync"/> (records
 /// the effective limit/platform and returns one entry) and
 /// <see cref="ICurrencyService.GetSettingsAsync"/>; every other member throws
-/// (the read-only controller never touches them).
+/// (the read-only controller never touches them). That includes
+/// Add/RemoveCurrencyAsync: on any amount — amount &lt;= 0 included — they
+/// throw NotImplementedException instead of production's false/no-change.
+/// Intentional, loud divergence (#274, pinned in
+/// CurrencyFakeNonPositiveAmountPinTests): this stub must never silently
+/// accept a balance move production would reject.
 /// </summary>
 public sealed class Wave14CurrencyService : ICurrencyService
 {

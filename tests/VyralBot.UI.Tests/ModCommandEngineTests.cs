@@ -1014,7 +1014,9 @@ public class FakeDataService : IDataService
     public Task UpdateVariableValueAsync(string name, string? value) => throw new NotImplementedException(NotImplemented);
 }
 
-/// <summary>Records currency operations against an in-memory balance table.</summary>
+/// <summary>Records currency operations against an in-memory balance table.
+/// Add/Remove reject amount &lt;= 0 exactly like production (#274; pinned in
+/// CurrencyFakeNonPositiveAmountPinTests).</summary>
 public class FakeCurrencyService : ICurrencyService
 {
     public Dictionary<string, int> Balances { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -1033,6 +1035,10 @@ public class FakeCurrencyService : ICurrencyService
 
     public Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
     {
+        // #274: mirror production CurrencyService amount<=0 guard (false, no
+        // credit/record) — see CurrencyFakeNonPositiveAmountPinTests.
+        if (amount <= 0)
+            return Task.FromResult(false);
         Adds.Add((username, platform, amount, transactionType));
         Balances[Key(username, platform)] = GetSync(username, platform) + amount;
         return Task.FromResult(true);
@@ -1040,6 +1046,8 @@ public class FakeCurrencyService : ICurrencyService
 
     public Task<bool> RemoveCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Spend")
     {
+        if (amount <= 0)
+            return Task.FromResult(false);
         if (GetSync(username, platform) < amount)
         {
             return Task.FromResult(false);

@@ -147,6 +147,9 @@ public class Issue222RedemptionGateEvictionTests
 
         public Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
         {
+            // #274: production amount<=0 guard (false, no credit/record).
+            if (amount <= 0)
+                return Task.FromResult(false);
             lock (_lock)
             {
                 SuccessfulAdds.Add((username, platform, amount, transactionType));
@@ -157,6 +160,8 @@ public class Issue222RedemptionGateEvictionTests
 
         public Task<bool> RemoveCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Spend")
         {
+            if (amount <= 0)
+                return Task.FromResult(false); // #274: production guard
             lock (_lock)
             {
                 if (GetSync(username, platform) < amount) return Task.FromResult(false);
