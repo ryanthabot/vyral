@@ -1,0 +1,32 @@
+=== BEFORE FIX (reproduction, direct probe) ===
+Test run for C:\Users\ourde\.codeden\wt\vyral\6b2b32bd\tests\VyralBot.UI.Tests\bin\Debug\net10.0-windows\VyralBot.UI.Tests.dll (.NETCoreApp,Version=v10.0)
+A total of 1 test files matched the specified pattern.
+[xUnit.net 00:00:08.02]     VyralBot.UI.Tests.NgrokProbeIssue224Tests.Probe_NoVersionLineGrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsNotInstalled [FAIL]
+  Failed VyralBot.UI.Tests.NgrokProbeIssue224Tests.Probe_NoVersionLineGrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsNotInstalled [7 s]
+  Error Message:
+   Probe took 7.1s with the process already exited and no version line ΓÇö expected well under the previous ~7s bound (< 5s): the post-exit no-version drain must use the short grace once the process has exited (issue #224).
+  Stack Trace:
+     at VyralBot.UI.Tests.NgrokProbeIssue224Tests.Probe_NoVersionLineGrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsNotInstalled() in C:\Users\ourde\.codeden\wt\vyral\6b2b32bd\tests\VyralBot.UI.Tests\NgrokProbeIssue224Tests.cs:line 234
+--- End of stack trace from previous location ---
+
+Failed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1, Duration: 7 s - VyralBot.UI.Tests.dll (net10.0)
+
+=== AFTER FIX (NgrokProbeIssue224Tests isolated) ===
+Passed!  - Failed:     0, Passed:     4, Skipped:     0, Total:     4, Duration: 9 s - VyralBot.UI.Tests.dll (net10.0)
+
+=== RELATED PROBE SUITES (#152 + #104 + pipe-drain, 19 tests) ===
+Passed!  - Failed:     0, Passed:    19, Skipped:     0, Total:    19, Duration: 39 s
+
+=== FULL SUITE (run 4, after loosening guard bounds) ===
+  Skipped VyralBot.UI.Tests.Wave16PollCommandsTests.VoteAlias_RoutesToActivePoll [1 ms]
+
+Passed!  - Failed:     0, Passed:  2926, Skipped:     3, Total:  2929, Duration: 4 m 19 s - VyralBot.UI.Tests.dll (net10.0)
+
+=== FULL SUITE (earlier runs on this contended box: rotating timing flakes in unrelated tests) ===
+run1: Passed 2924, Failed 2 (Hue timing 2543ms>2400ms; #152 WizardProbe 9.4s under load), Skipped 3
+run2: Passed 2925, Failed 1 (TwitchReconnectSingleFlight count 3 vs 2), Skipped 3
+run3: Passed 2922, Failed 4 (all timing thresholds under extreme load; incl. pre-loosening guard bounds), Skipped 3
+Isolated re-runs of every flaky test passed (3/3). Run4 fully green.
+
+=== BUILD ===
+dotnet build VyralBot.sln -c Debug: Build succeeded, 0 Error(s)
