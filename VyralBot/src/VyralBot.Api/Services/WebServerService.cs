@@ -21,6 +21,12 @@ public class WebServerService : IDisposable
     private Task? _runTask;
     private int _currentPort;
     private bool _isRunning;
+    // The broadcast delegate this instance installed into the static
+    // AudioWebSocketBroadcaster slot, kept so StopAsync (and a failed-start
+    // teardown) can uninstall exactly that delegate — and only that one —
+    // instead of leaving a stale closure over this instance's audioClients
+    // set installed after the app instance is gone (issue #257).
+    private Func<string, Task>? _audioBroadcast;
 
     public bool IsRunning => _isRunning;
     public int Port => _currentPort;
@@ -268,8 +274,11 @@ public class WebServerService : IDisposable
                 }
             });
 
-            // Expose a static method to broadcast to all audio clients
-            VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.BroadcastAsync = async (string message) =>
+            // Expose a static method to broadcast to all audio clients.
+            // Kept in _audioBroadcast so StopAsync / a failed start can
+            // uninstall this exact delegate (issue #257); a successful
+            // restart overwrites it with a delegate over the new client set.
+            _audioBroadcast = async (string message) =>
             {
                 var tasks = audioClients.Keys
                     .Where(ws => ws.State == System.Net.WebSockets.WebSocketState.Open)
@@ -280,6 +289,7 @@ public class WebServerService : IDisposable
                         System.Threading.CancellationToken.None));
                 await Task.WhenAll(tasks);
             };
+            VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.BroadcastAsync = _audioBroadcast;
 
             _cts = new CancellationTokenSource();
             _currentPort = port;
@@ -361,6 +371,17 @@ public class WebServerService : IDisposable
             _runTask = null;
             _app = null;
             _appLifetime = null;
+
+            // A start that got as far as installing the audio broadcast
+            // delegate must not leave its stale closure (over the now-disposed
+            // app instance's client set) in the static slot (issue #257).
+            if (_audioBroadcast != null)
+            {
+                VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClearBroadcast(_audioBroadcast);
+                VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ResetClientCount();
+                _audioBroadcast = null;
+            }
+
             return false;
         }
     }
@@ -443,8 +464,19 @@ public class WebServerService : IDisposable
             _app = null;
             _appLifetime = null;
 
-            // The audio client set died with the app instance; reset the public counter
+            // The audio client set died with the app instance; reset the public
+            // counter and uninstall the broadcast delegate this instance
+            // installed (issue #257). Leaving it in the static slot would keep
+            // dead socket references alive in the captured audioClients set
+            // and make SoundService await the stale closure (Task.WhenAll over
+            // disposed-app sockets, faulting/logging per sound event) instead
+            // of taking its clean null-delegate warning path. ClearBroadcast
+            // only clears if the slot still holds this instance's delegate,
+            // and the next successful Start installs a fresh one bound to the
+            // new client set.
             VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ResetClientCount();
+            VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClearBroadcast(_audioBroadcast);
+            _audioBroadcast = null;
         }
     }
 

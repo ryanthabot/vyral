@@ -341,9 +341,14 @@ public class SoundService : ISoundService
                     volume = broadcastVolume
                 };
                 var json = System.Text.Json.JsonSerializer.Serialize(payload);
-                if (AudioWebSocketBroadcaster.BroadcastAsync != null)
+                // Snapshot the static slot once: the web server's stop path
+                // clears it (issue #257), so re-reading the field between the
+                // null check and the invoke could turn a live broadcast into
+                // a null-reference fault instead of the warning path below.
+                var broadcastAsync = AudioWebSocketBroadcaster.BroadcastAsync;
+                if (broadcastAsync != null)
                 {
-                    await AudioWebSocketBroadcaster.BroadcastAsync(json);
+                    await broadcastAsync(json);
                 }
                 else
                 {
