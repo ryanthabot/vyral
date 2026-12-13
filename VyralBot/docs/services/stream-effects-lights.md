@@ -14,7 +14,7 @@ LIFX cloud style).
 - `src/VyralBot.Integrations/Lights/LightsFailureSanitizer.cs` — shared lights failure-text scrubber (issue #249): `ScrubDescription` (`ReasonPhraseScrubber.Scrub` plus dropping any remaining URL/path-shaped token) and `StripSecrets` (verbatim configured-secret stripping), used by Hue bridge descriptions, webhook body descriptions and the service adapter's unexpected-throw text so all three scrub identically
 - `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token; failures never echo raw exception text (issue #249, mirroring Hue #216): transport failures collapse to a generic reason, a numeric HTTP status is kept, the reason phrase is never read, and a non-2xx body description (JSON `error`/`message`/`description`/`detail`, or plain text) is surfaced only scrubbed. The body read itself is bounded (issue #270): the request is sent with `ResponseHeadersRead` (the default `ResponseContentRead` would buffer the whole body inside `SendAsync`) and the error body is then streamed with a 16384-byte cap (4× the 4096-char cap, aborting past it), decoded and sliced to the first 4096 chars — a huge/hostile webhook response can no longer buffer unboundedly before the cap applies. A body that faults mid-read surfaces the numeric status alone, as before. Caller cancellation propagates as `OperationCanceledException` instead of collapsing into a failure string (issue #309 — the Flash/SetPower catch-alls and the error-body read all rethrow when the caller's token is cancelled, so `LightsServiceAdapter`'s run-cancellation contract holds for the webhook provider too); an HttpClient timeout (token not cancelled) still collapses to the generic failure string
 - `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the one-effect lock (one flash **or** power change at a time — concurrent triggers are dropped, not queued, issue #348); **enforces the device guardrails** (Provider=None kill — including aborting a Hue flash already running, via a live provider check handed to the Hue client that probes the provider only (single-key read) on the hot path, never the full snapshot per ≤50ms delay slice (issue #191) — offline gate, per-action flash cooldown, SetPower debounce, Settings-test exemption — see **Device guardrails** below) for every gated entry point, since they all funnel through this singleton; its `CheckGateAsync` peek is the non-consuming preflight the Discord dispatch runs before audit/publish
-- `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`; the snapshot is ONE `GetConfigsByCategoryAsync("StreamEffects")` query mapped in memory (issue #368), and `GetProviderAsync` (the mid-effect probe) is a single-key read served from a 250ms-TTL cache that `SetAsync(LightsProviderKey, …)` invalidates immediately — repeated polls inside the TTL cost one SQLite read total, a faulting read is never cached (fail-closed, #139/#191)
+- `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`; the snapshot is ONE `GetConfigsByCategoryAsync("StreamEffects")` query mapped in memory (issue #368), and `GetProviderAsync` (the mid-effect probe) is a single-key read served from a 250ms-TTL cache that `SetAsync(LightsProviderKey, …)` invalidates immediately — repeated polls inside the TTL cost one SQLite read total, a faulting read is never cached (fail-closed, #139/#191). Issue #382: the constructor also subscribes to `ProfileSwitchedEvent` (shared `IEventBus` singleton, same hook as CurrencyService/WatchtimeService/ChatEventSettingsService) and drops the cache via `InvalidateCaches()` on every switch, so the previous profile's provider/config is never served to the new profile's effects until TTL expiry; the snapshot read stays uncached, so it already re-reads the new profile's values
 - `src/VyralBot.UI/Services/StreamEffectSubscriber.cs` — EventBus subscriber: `StreamEffectEvent` → `ILightsClient` / `IStreamDeckService`; started once at app startup, never throws
 - `src/VyralBot.Core/Services/StreamEffects/` — `StreamEffectEvent`, `StreamEffectPayloads` (verb list, anchored `TryMatchVerb` detection, the pinned Discord-only reply, and the pinned ⛔ blocked reply for gate-refused lights verbs), `StreamEffectCommandRouter` (`!flashlights` requires Mod, `!lightson`/`!lightsoff` require SeniorMod, `!streamdeck` requires Admin — see Discord gating below; audited to ModActions; Discord mod channels only; both entry points expose a `LightsGateCheck` seam the composition root wires to the lights gate). On Twitch/Kick/YouTube the same verbs never fire: the unified chat handler replies once (`'!<verb>' runs only in Discord mod channels.`) and publishes/audits nothing
 - `src/VyralBot.Core/Services/StreamEffects/ILightsService.cs` — Core-side lights seam (`FlashAsync` / `SetPowerAsync` → `LightsResult`) resolved by the workflow lights nodes; mirrors the `ISoundService` pattern so VyralBot.Workflows needs no Integrations reference
@@ -194,7 +194,12 @@ an attempt is admitted). Defaults are the PM-decided #89 values
   — the only production writers of `Lights.Provider`) invalidates the
   cache immediately so the kill still bites on the next poll. A
   faulting probe read propagates and is never cached, preserving the
-  fail-closed abort above.
+  fail-closed abort above. Since issue #382 a **profile switch**
+  invalidates the same cache the same way (`ProfileSwitchedEvent` →
+  `InvalidateCaches()`, bumping the cache generation so an in-flight
+  pre-switch read cannot re-cache the previous profile's provider):
+  within a single profile the TTL contract is unchanged, but the first
+  probe after a switch always re-reads the new profile's database.
   The same probe gates each SetPower toggle, and a mid-batch kill
   restores the already-switched lights per their pre-batch snapshot
   (see **Error handling**).
@@ -518,3 +523,11 @@ store read; the first poll after TTL expiry re-reads (fake clock); a
 `SetAsync` provider change is seen on the next poll; an in-flight probe
 read racing a kill write never caches its pre-write value; and a
 faulting probe read propagates uncached.
+`tests/VyralBot.UI.Tests/StreamEffectsProfileSwitch382Tests.cs` — issue #382:
+a profile switch (store mutated to profile B + `ProfileSwitchedEvent`
+on the shared bus, fake clock frozen inside the TTL window) makes the
+next provider probe and snapshot read profile B, never the cached
+profile-A provider; an in-flight probe read racing the switch never
+re-caches the previous profile's value; `InvalidateCaches()` forces a
+re-read; and within a single profile repeated polls still cost one
+store read (the #368 TTL contract preserved).

@@ -1,3 +1,4 @@
+using VyralBot.Core.Services.EventBus;
 using VyralBot.Data;
 
 namespace VyralBot.UI.Services;
@@ -72,7 +73,11 @@ public sealed class StreamEffectsConfigService
     // service writes Lights.Provider (scout-verified: SetAsync /
     // SaveSnapshotCoreSettingsAsync are the sole writers), so the cache
     // can never go stale behind a write that bypasses it — the worst
-    // case for any other hypothetical writer is one TTL window.
+    // case for any other hypothetical writer is one TTL window. Issue
+    // #382: a profile switch is the other invalidation trigger — the
+    // ctor subscribes to ProfileSwitchedEvent and drops the cache, so
+    // the previous profile's provider/config can never be served to the
+    // new profile's effects.
     private static readonly TimeSpan ProviderCacheTtl = TimeSpan.FromMilliseconds(250);
 
     private readonly IDataService _data;
@@ -80,21 +85,58 @@ public sealed class StreamEffectsConfigService
     private readonly object _providerCacheLock = new();
     private string? _cachedProvider;
     private DateTimeOffset _providerCacheExpiresAt;
-    // Bumped on every invalidation; a probe read that started before a
-    // concurrent kill-switch write must not store its (pre-write) value
-    // into the cache after the invalidation has already run.
+    // Bumped on every invalidation (kill-switch write or profile switch);
+    // a probe read that started before a concurrent invalidation must not
+    // store its (pre-invalidation) value into the cache afterwards.
     private long _providerCacheGeneration;
 
-    public StreamEffectsConfigService(IDataService data)
-        : this(data, () => DateTimeOffset.UtcNow)
+    public StreamEffectsConfigService(IDataService data, IEventBus? eventBus = null)
+        : this(data, () => DateTimeOffset.UtcNow, eventBus)
     {
     }
 
     /// <summary>Clock-seam ctor for tests (TTL expiry without wall-clock sleeps).</summary>
-    internal StreamEffectsConfigService(IDataService data, Func<DateTimeOffset> utcNow)
+    internal StreamEffectsConfigService(IDataService data, Func<DateTimeOffset> utcNow, IEventBus? eventBus = null)
     {
         _data = data ?? throw new ArgumentNullException(nameof(data));
         _utcNow = utcNow ?? throw new ArgumentNullException(nameof(utcNow));
+
+        // Issue #382: the provider TTL cache (and any future snapshot cache)
+        // is keyed to the active profile's database — ProfileAwareDataService
+        // re-points on a switch, but the cached provider value does not.
+        // Drop the caches on every ProfileSwitchedEvent (the same hook
+        // CurrencyService / WatchtimeService / ChatEventSettingsService use)
+        // so the next probe re-reads the new profile instead of serving the
+        // previous profile's provider until the TTL expires. Synchronous
+        // Subscribe: this is a constructor, and the production EventBus
+        // registers synchronously (see IEventBus.Subscribe remarks).
+        if (eventBus != null)
+        {
+            eventBus.Subscribe<ProfileSwitchedEvent>(_ =>
+            {
+                InvalidateCaches();
+                return Task.CompletedTask;
+            });
+        }
+    }
+
+    /// <summary>
+    /// Drops every in-memory Stream FX cache (issue #382). Currently the
+    /// only cached value is the provider probe's TTL entry; the snapshot
+    /// read (<see cref="GetSnapshotAsync"/>) is a single uncached category
+    /// query, so there is no snapshot cache to drop — this seam exists so
+    /// a future snapshot cache hooks the same profile-switch invalidation
+    /// instead of silently going stale across profiles. Bumping the
+    /// generation also stops a probe read that started before the switch
+    /// from caching its pre-switch (previous-profile) value.
+    /// </summary>
+    public void InvalidateCaches()
+    {
+        lock (_providerCacheLock)
+        {
+            _cachedProvider = null;
+            _providerCacheGeneration++;
+        }
     }
 
     // Secrets at rest: exactly these two config keys round-trip through
@@ -145,11 +187,7 @@ public sealed class StreamEffectsConfigService
 
         if (key == LightsProviderKey)
         {
-            lock (_providerCacheLock)
-            {
-                _cachedProvider = null;
-                _providerCacheGeneration++;
-            }
+            InvalidateCaches();
         }
     }
 
