@@ -5,7 +5,8 @@ File: `VyralBot/src/VyralBot.Core/Services/Security/ReasonPhraseScrubber.cs`
 added by issue #204; `%0B`/`%0C` and double-encoded separators added by
 issue #234; repeated separator runs and triple-encoded separators added
 by issue #250; shared lights failure-text scrubbing built on it by issues
-#216/#249).
+#216/#249; source-audit bypass hardening — raw-string holes and
+whitespace-split member access — by issue #293).
 
 ## Overview
 
@@ -108,6 +109,21 @@ no longer smuggle a raw echo past the pin, and a multi-line `Scrub(…)` wrap
 passes). Indirect shapes (assign the phrase to a local, scrub the local) are
 flagged on purpose. The scrubber's own definition file is excluded.
 
+Issue #293 closes two remaining bypasses of that audit, both verified
+absent from `src/` when pinned (audit-only change; no call site needed
+scrubbing). Whitespace-split member access (`response . ReasonPhrase`,
+split by spaces/tabs/newlines or a stripped comment around the dot) is
+normalised for detection — a dot followed by any whitespace run before
+`ReasonPhrase` counts, and a scrub qualification may likewise be split
+around its dots — while argument containment is unchanged. Raw-string
+interpolation holes are kept as code like regular-string holes: with
+`n` `$` prefixes a hole opens/closes on `n` braces (a shorter brace run
+is literal text; the last `n` braces of a longer opening run open the
+hole, and the first `n` closing braces at hole depth close it, matching
+the compiler's legal shapes), so
+`$"""…{response.ReasonPhrase}…"""` and `$$"""…{{…}}…"""` echoes are seen
+while literal raw text mentioning the property is not.
+
 ## Testing
 
 - `tests/VyralBot.UI.Tests/HttpRequestNodeSecurityTests.cs` — #161 cases plus
@@ -137,6 +153,13 @@ flagged on purpose. The scrubber's own definition file is excluded.
   multi-line/single-line `Scrub(…)` wraps, the `ScrubReasonPhrase` delegate,
   interpolation-hole wraps, comment/string mentions and the scrubber
   definition shape are accepted.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing293Tests.cs` — #293 audit
+  regression tests: raw-string interpolation-hole echoes (`$`/`$$`/`$$$`,
+  nested braces, multi-line and four-quote raw strings, raw/regular holes
+  nested in each other) and whitespace-split `. ReasonPhrase` echoes
+  (spaces/tabs/newlines/comment-split, in code and in holes) are flagged;
+  wrapped echoes in those shapes, literal mentions in non-interpolated or
+  short-brace-run raw text, and comment/string mentions are accepted.
 - `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing250Tests.cs` — #250 direct
   helper tests: repeated standalone encoded punctuation runs
   (`token %3D%3D …`, `token %253D%253D …`, mixed runs, after a bare key /

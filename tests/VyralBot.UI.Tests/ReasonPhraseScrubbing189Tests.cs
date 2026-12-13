@@ -157,11 +157,30 @@ public class ReasonPhraseScrubbing189Tests
 /// shapes (assign <c>response.ReasonPhrase</c> to a local, scrub the
 /// local later) are flagged on purpose: the audit requires the scrub call
 /// to wrap the <c>.ReasonPhrase</c> expression itself.
+///
+/// Issue #293 hardens two bypasses of that audit: member access split by
+/// whitespace around the dot (<c>response . ReasonPhrase</c>, also across
+/// lines or a stripped comment) is normalised for detection — the dot may
+/// be followed by any whitespace run before <c>ReasonPhrase</c>, and a
+/// scrub qualification may likewise be split around its dots — while the
+/// argument-containment check itself is unchanged; and raw-string
+/// interpolation holes are kept as code exactly like regular-string
+/// holes (see <c>TryStripString</c>), so an echo inside
+/// <c>$"""…{response.ReasonPhrase}…"""</c> is seen while literal raw text
+/// mentioning the property is not.
 /// </summary>
 internal static class ReasonPhraseEchoAudit
 {
     private static readonly Regex ScrubCallPattern = new(
-        @"(?<![A-Za-z0-9_.])(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:ScrubReasonPhrase|Scrub)\s*\(",
+        @"(?<![A-Za-z0-9_.])(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)*(?:ScrubReasonPhrase|Scrub)\s*\(",
+        RegexOptions.Compiled);
+
+    // #293: whitespace (including newlines, and comments already blanked
+    // to spaces by the stripping pass) may split the dot from the member
+    // name — `response . ReasonPhrase`, `response.\nReasonPhrase`. The
+    // match index is the dot, which is what argument containment tests.
+    private static readonly Regex ReasonPhraseAccessPattern = new(
+        @"\.\s*ReasonPhrase",
         RegexOptions.Compiled);
 
     internal sealed record Violation(int Line, string LineText);
@@ -179,12 +198,9 @@ internal static class ReasonPhraseEchoAudit
 
         var originalLines = sourceText.Split('\n');
         var violations = new List<Violation>();
-        int idx = 0;
-        while (true)
+        foreach (Match match in ReasonPhraseAccessPattern.Matches(cleaned))
         {
-            idx = cleaned.IndexOf(".ReasonPhrase", idx, StringComparison.Ordinal);
-            if (idx < 0)
-                break;
+            int idx = match.Index;
 
             bool wrapped = spans.Any(s => idx > s.Open && idx < s.Close);
             if (!wrapped)
@@ -193,8 +209,6 @@ internal static class ReasonPhraseEchoAudit
                 string lineText = line - 1 < originalLines.Length ? originalLines[line - 1].Trim() : string.Empty;
                 violations.Add(new Violation(line, lineText));
             }
-
-            idx += ".ReasonPhrase".Length;
         }
 
         return violations;
@@ -267,17 +281,25 @@ internal static class ReasonPhraseEchoAudit
     // Strips a string literal starting at `start`: regular, verbatim
     // (@""), interpolated ($"" / $@"" / @$"") and raw ("""…""") forms.
     // Interpolation holes are kept as code (the braces themselves are
-    // blanked); raw-string holes are not preserved — a documented
-    // limitation, raw strings are not an echo shape used in src/.
+    // blanked), including raw-string holes (#293): with n '$' prefixes a
+    // hole opens/closes on n braces — a brace run shorter than n is
+    // literal text, the last n braces of a longer opening run open the
+    // hole (any preceding braces in the run are literal), and the first
+    // n closing braces at hole depth close it (any excess in the run is
+    // literal text after the hole). This matches the compiler's legal
+    // shapes (n <= run < 2n; longer runs are CS9006/CS9007-illegal and
+    // cannot occur in compilable source).
     private static bool TryStripString(char[] buf, string text, int start, out int after)
     {
         after = start;
         int j = start;
         bool verbatim = false;
         bool interpolated = false;
+        int dollarCount = 0;
         while (j < text.Length && text[j] is '$' or '@')
         {
-            if (text[j] == '@') verbatim = true; else interpolated = true;
+            if (text[j] == '@') verbatim = true;
+            else { interpolated = true; dollarCount++; }
             j++;
         }
 
@@ -293,18 +315,43 @@ internal static class ReasonPhraseEchoAudit
             int k = j + quotes;
             while (k < text.Length)
             {
-                int run = 0;
-                while (k + run < text.Length && text[k + run] == '"')
-                    run++;
-                if (run >= quotes)
+                if (text[k] == '"')
                 {
+                    int run = CountRun(text, k, '"');
+                    if (run >= quotes)
+                    {
+                        Blank(buf, k, run);
+                        after = k + run;
+                        return true;
+                    }
+
                     Blank(buf, k, run);
-                    after = k + run;
-                    return true;
+                    k += run;
+                    continue;
                 }
 
-                Blank(buf, k, Math.Max(run, 1));
-                k += Math.Max(run, 1);
+                if (dollarCount > 0 && text[k] == '{')
+                {
+                    int run = CountRun(text, k, '{');
+                    if (run < dollarCount)
+                    {
+                        // Shorter than the $ count: literal braces.
+                        Blank(buf, k, run);
+                        k += run;
+                        continue;
+                    }
+
+                    // Last dollarCount braces of the run open the hole;
+                    // preceding braces in the run are literal text.
+                    // Blank the whole run (literal + delimiter); the
+                    // hole content that follows stays as code.
+                    Blank(buf, k, run);
+                    k = StripRawInterpolationHole(buf, text, k + run, dollarCount);
+                    continue;
+                }
+
+                Blank(buf, k, 1);
+                k++;
             }
 
             after = k;
@@ -389,6 +436,68 @@ internal static class ReasonPhraseEchoAudit
         }
 
         return i;
+    }
+
+    // Raw-string hole (#293): content stays as code until dollarCount
+    // consecutive '}' at hole depth close it; those delimiter braces are
+    // blanked and scanning resumes right after them, so any excess
+    // braces in the closing run are literal text handled by the caller.
+    // Nested code braces ('{' … '}') adjust depth one at a time, and
+    // nested strings/comments/chars are stripped recursively so a '}'
+    // inside them cannot affect depth — same contract as
+    // StripInterpolationHole, with the multi-brace delimiter.
+    private static int StripRawInterpolationHole(char[] buf, string text, int contentStart, int dollarCount)
+    {
+        int depth = 1;
+        int i = contentStart;
+        while (i < text.Length)
+        {
+            if (IsLineCommentAt(text, i)) { i = BlankLineComment(buf, text, i); continue; }
+            if (IsBlockCommentAt(text, i)) { i = BlankBlockComment(buf, text, i); continue; }
+            if (TryStripString(buf, text, i, out int afterString)) { i = afterString; continue; }
+            if (text[i] == '\'' && TryStripCharLiteral(buf, text, i, out int afterChar)) { i = afterChar; continue; }
+
+            if (text[i] == '{')
+            {
+                depth++;
+                i++;
+                continue;
+            }
+
+            if (text[i] == '}')
+            {
+                if (depth == 1)
+                {
+                    int run = CountRun(text, i, '}');
+                    if (run >= dollarCount)
+                    {
+                        Blank(buf, i, dollarCount);
+                        return i + dollarCount;
+                    }
+
+                    // Shorter than the $ count: not a legal hole close
+                    // (CS9005); keep scanning the hole as code.
+                    i += run;
+                    continue;
+                }
+
+                depth--;
+                i++;
+                continue;
+            }
+
+            i++;
+        }
+
+        return i;
+    }
+
+    private static int CountRun(string text, int start, char c)
+    {
+        int run = 0;
+        while (start + run < text.Length && text[start + run] == c)
+            run++;
+        return run;
     }
 
     private static bool TryStripCharLiteral(char[] buf, string text, int start, out int after)
