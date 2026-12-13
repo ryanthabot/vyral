@@ -35,6 +35,18 @@ public sealed class WebhookLightsClient(
 
     /// <summary>Bounds the error body considered for a description; the scrubber caps the surfaced text further.</summary>
     private const int MaxErrorBodyChars = 4096;
+
+    /// <summary>
+    /// Byte cap for the error-body read itself (issue #270): the stream is
+    /// aborted once past this many bytes instead of being buffered whole
+    /// and sliced afterwards, so a huge/hostile webhook response cannot
+    /// OOM the client before the char cap applies. 4x the char cap covers
+    /// the worst case bytes-per-char of the encodings a webhook body can
+    /// declare (UTF-8/UTF-16/UTF-32), so the decoded prefix still spans
+    /// the first <see cref="MaxErrorBodyChars"/> chars exactly as the
+    /// previous slice-after-read did.
+    /// </summary>
+    private const int MaxErrorBodyBytes = MaxErrorBodyChars * 4;
     // Fail fast against an unreachable endpoint (default HttpClient timeout is 100s).
     private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -116,7 +128,13 @@ public sealed class WebhookLightsClient(
         };
         if (!string.IsNullOrWhiteSpace(token))
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        // ResponseHeadersRead is load-bearing for the bounded error-body
+        // read (issue #270): the default ResponseContentRead buffers the
+        // ENTIRE response body into memory inside SendAsync (LoadIntoBuffer)
+        // before control returns here, which would reintroduce the unbounded
+        // read the cap in ReadErrorBodyAsync exists to prevent.
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+            .ConfigureAwait(false);
         if (response.IsSuccessStatusCode) return;
 
         // Non-2xx: keep only the numeric status plus the server's own
@@ -134,8 +152,39 @@ public sealed class WebhookLightsClient(
     {
         try
         {
-            var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            return body.Length > MaxErrorBodyChars ? body[..MaxErrorBodyChars] : body;
+            // Bound the read itself (issue #270): pull at most
+            // MaxErrorBodyBytes from the content stream and stop there —
+            // never ReadAsStringAsync the whole body and slice afterwards,
+            // which let a huge/hostile response buffer unboundedly first.
+            // Each chunk is clamped to the remaining budget, so the bytes
+            // consumed never overshoot the cap. The parameterless
+            // ReadAsStreamAsync() is load-bearing here: the CancellationToken
+            // overload buffers the entire content into memory to honour the
+            // token, which would defeat the cap before the loop starts —
+            // ct is instead passed to our own clamped reads below.
+            var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+            var buffer = new byte[4096];
+            using var body = new MemoryStream();
+            while (body.Length < MaxErrorBodyBytes)
+            {
+                var toRead = (int)Math.Min(buffer.Length, MaxErrorBodyBytes - body.Length);
+                var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+                if (read == 0) break;
+                body.Write(buffer, 0, read);
+            }
+
+            var bytes = body.ToArray();
+            var encoding = GetErrorBodyEncoding(response);
+            // Skip a byte-order mark the way ReadAsStringAsync's reader did,
+            // so a BOM'd body decodes (and extracts) identically.
+            var preamble = encoding.GetPreamble();
+            var offset = preamble.Length > 0
+                && bytes.Length >= preamble.Length
+                && bytes.AsSpan(0, preamble.Length).SequenceEqual(preamble)
+                ? preamble.Length
+                : 0;
+            var text = encoding.GetString(bytes, offset, bytes.Length - offset);
+            return text.Length > MaxErrorBodyChars ? text[..MaxErrorBodyChars] : text;
         }
         catch (Exception)
         {
@@ -143,6 +192,23 @@ public sealed class WebhookLightsClient(
             // must not mask the numeric status: surface the status alone.
             return null;
         }
+    }
+
+    /// <summary>
+    /// Decoding for the bounded error-body read: the response charset when
+    /// declared (as <c>ReadAsStringAsync</c> honoured it), else UTF-8. An
+    /// unrecognised charset label falls back to UTF-8.
+    /// </summary>
+    private static Encoding GetErrorBodyEncoding(HttpResponseMessage response)
+    {
+        var charSet = response.Content.Headers.ContentType?.CharSet;
+        if (!string.IsNullOrWhiteSpace(charSet))
+        {
+            try { return Encoding.GetEncoding(charSet.Trim('"')); }
+            catch (ArgumentException) { /* fall through to UTF-8 */ }
+        }
+
+        return Encoding.UTF8;
     }
 
     /// <summary>
