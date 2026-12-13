@@ -27,6 +27,16 @@ namespace VyralBot.UI.Tests;
 ///  - <c>SafeStoreAsync</c> is a non-blocking TryWrite enqueue (no Task.Run).
 /// These tests fail on the pre-fix code: the latency store completes
 /// later messages first and observes many concurrent writes.
+///
+/// Issue #209 deflake: every wait here gates on a SIGNAL (per-seq entered /
+/// release gates, consumer-drained TCS, dispose-completion TCS) with only a
+/// 60s diagnostic backstop (#151/#165 pattern) that fires solely if the
+/// signal truly never arrives. The pre-deflake version raced wall-clock
+/// bounds (5s Dispose WhenAny, 10-15s silent WaitUntil polls, Task.Delay
+/// latency discrimination), so full-suite parallel scheduling delay alone
+/// could fail a correct build. No production change was needed: the
+/// consumer/Dispose behaviour under test was already correct (proven by
+/// the saturation probe: Dispose completed immediately once scheduled).
 /// </summary>
 public class ChatStoreBoundedChannelTests
 {
@@ -37,17 +47,41 @@ public class ChatStoreBoundedChannelTests
     // ------------------------------------------------------------------
 
     /// <summary>
-    /// Store whose write latency DEcreases with sequence number: if writes
-    /// run concurrently, later messages finish first; if a single consumer
-    /// serializes them, completion order equals arrival order regardless.
+    /// Store whose writes block on PER-SEQUENCE gates (#209 deflake,
+    /// replacing Task.Delay latencies): the test releases gates in REVERSE
+    /// sequence order, so if writes ran concurrently they would complete
+    /// reversed (9..0) with max concurrency &gt; 1; the single production
+    /// consumer instead completes them in arrival order (0..9) regardless
+    /// of release order. Waits are signals only: <see cref="Entered"/>
+    /// (write entered) and <see cref="Drained"/> (expected count recorded).
     /// Also records the max number of simultaneously-executing writes.
     /// </summary>
-    private sealed class SequencedLatencyStore : IChatMessageStore
+    private sealed class GatedSequencedStore : IChatMessageStore
     {
         private readonly object _gate = new();
         private readonly List<int> _completions = new();
+        private readonly TaskCompletionSource[] _entered;
+        private readonly TaskCompletionSource[] _releaseGates;
         private int _current;
         private int _maxConcurrent;
+
+        public GatedSequencedStore(int expected)
+        {
+            _entered = new TaskCompletionSource[expected];
+            _releaseGates = new TaskCompletionSource[expected];
+            for (var i = 0; i < expected; i++)
+            {
+                _entered[i] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _releaseGates[i] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+
+        /// <summary>Completes once exactly the expected number of writes have been recorded.</summary>
+        public TaskCompletionSource Drained { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Entered(int seq) => _entered[seq].Task;
+
+        public void ReleaseGate(int seq) => _releaseGates[seq].TrySetResult();
 
         public int[] CompletionsSnapshot()
         {
@@ -65,6 +99,7 @@ public class ChatStoreBoundedChannelTests
         public async Task<bool> AddAsync(string platform, string channel, IEvent evt)
         {
             var seq = ExtractSeq(evt);
+            _entered[seq].TrySetResult();
             var now = Interlocked.Increment(ref _current);
             lock (_gate)
             {
@@ -73,11 +108,14 @@ public class ChatStoreBoundedChannelTests
 
             try
             {
-                // Earlier messages are slower: concurrency => reversed order.
-                await Task.Delay((MessageCount - seq) * 20).ConfigureAwait(false);
+                await _releaseGates[seq].Task.ConfigureAwait(false);
                 lock (_gate)
                 {
                     _completions.Add(seq);
+                    if (_completions.Count == _entered.Length)
+                    {
+                        Drained.TrySetResult();
+                    }
                 }
 
                 return true;
@@ -146,9 +184,20 @@ public class ChatStoreBoundedChannelTests
     {
         private readonly object _gate = new();
         private readonly List<int> _completions = new();
+        private readonly int? _expectedCompletions;
+
+        public GatedStore(int? expectedCompletions = null) => _expectedCompletions = expectedCompletions;
 
         public TaskCompletionSource FirstEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>
+        /// Completes once <see cref="_expectedCompletions"/> writes have been
+        /// recorded (overload tests only; null = never awaited). Replaces the
+        /// old poll-until-count WaitUntil (#209): when Drained fires, the
+        /// retained set is final — the queue held exactly the expected items.
+        /// </summary>
+        public TaskCompletionSource Drained { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public int[] CompletionsSnapshot()
         {
@@ -166,6 +215,10 @@ public class ChatStoreBoundedChannelTests
             lock (_gate)
             {
                 _completions.Add(seq);
+                if (_expectedCompletions is { } expected && _completions.Count >= expected)
+                {
+                    Drained.TrySetResult();
+                }
             }
 
             return true;
@@ -194,11 +247,21 @@ public class ChatStoreBoundedChannelTests
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
     }
 
-    /// <summary>Store that faults on seq 0 and records every later write.</summary>
+    /// <summary>
+    /// Store that faults on seq 0 and records every later write. Synchronous
+    /// fault/completion (no Task.Yield reschedule) plus a Drained signal at
+    /// the expected recorded count (#209): the consumer logs the seq-0 fault
+    /// before processing seq 1.., so by Drained the log entry provably exists.
+    /// </summary>
     private sealed class FaultOnFirstStore : IChatMessageStore
     {
         private readonly object _gate = new();
         private readonly List<int> _completions = new();
+        private readonly int _expectedCompletions;
+
+        public FaultOnFirstStore(int expectedCompletions = 2) => _expectedCompletions = expectedCompletions;
+
+        public TaskCompletionSource Drained { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public int[] CompletionsSnapshot()
         {
@@ -208,10 +271,9 @@ public class ChatStoreBoundedChannelTests
             }
         }
 
-        public async Task<bool> AddAsync(string platform, string channel, IEvent evt)
+        public Task<bool> AddAsync(string platform, string channel, IEvent evt)
         {
-            var seq = SequencedLatencyStore.ExtractSeqForTests(evt);
-            await Task.Yield();
+            var seq = GatedSequencedStore.ExtractSeqForTests(evt);
             if (seq == 0)
             {
                 throw new InvalidOperationException("chat store exploded");
@@ -220,9 +282,13 @@ public class ChatStoreBoundedChannelTests
             lock (_gate)
             {
                 _completions.Add(seq);
+                if (_completions.Count >= _expectedCompletions)
+                {
+                    Drained.TrySetResult();
+                }
             }
 
-            return true;
+            return Task.FromResult(true);
         }
 
         public Task<IReadOnlyList<IEvent>> GetRecentAsync(string platform, string channel, int limit = 200)
@@ -232,7 +298,7 @@ public class ChatStoreBoundedChannelTests
     }
 
     private static int ExtractSeq(IEvent evt)
-        => SequencedLatencyStore.ExtractSeqForTests(evt);
+        => GatedSequencedStore.ExtractSeqForTests(evt);
 
     // ------------------------------------------------------------------
     // Behavioural: Twitch writes are serialized in arrival order
@@ -241,7 +307,7 @@ public class ChatStoreBoundedChannelTests
     [Fact]
     public async Task TwitchStoreWrites_AreSerializedInArrivalOrder()
     {
-        var store = new SequencedLatencyStore();
+        var store = new GatedSequencedStore(MessageCount);
         var oauth = new TwitchOAuthService(
             NullLogger<TwitchOAuthService>.Instance, new Wave2TestDataService(), new StubProfileService54());
         using var service = new TwitchService(
@@ -271,7 +337,16 @@ public class ChatStoreBoundedChannelTests
             });
         }
 
-        await WaitUntilAsync(() => store.CompletionsSnapshot().Length >= MessageCount, timeoutMs: 15000);
+        // Consumer is inside the seq-0 write (blocked on gate 0). Release
+        // gates in REVERSE order: concurrent writers would complete 9..0;
+        // the single consumer completes 0..9 regardless (#209 gates, no clocks).
+        await WaitSignalAsync(store.Entered(0), "store consumer entering seq 0");
+        for (var seq = MessageCount - 1; seq >= 0; seq--)
+        {
+            store.ReleaseGate(seq);
+        }
+
+        await WaitSignalAsync(store.Drained.Task, "all sequenced store writes drained");
 
         Assert.Equal(
             Enumerable.Range(0, MessageCount).ToArray(),
@@ -286,7 +361,7 @@ public class ChatStoreBoundedChannelTests
     [Fact]
     public async Task KickStoreWrites_AreSerializedInArrivalOrder()
     {
-        var store = new SequencedLatencyStore();
+        var store = new GatedSequencedStore(MessageCount);
         using var service = new KickLibChatService(
             NullLogger<KickLibChatService>.Instance,
             new Wave2TestDataService(),
@@ -315,7 +390,16 @@ public class ChatStoreBoundedChannelTests
             onChatMessage.Invoke(service, new object?[] { null, args });
         }
 
-        await WaitUntilAsync(() => store.CompletionsSnapshot().Length >= MessageCount, timeoutMs: 15000);
+        // Consumer is inside the seq-0 write (blocked on gate 0). Release
+        // gates in REVERSE order: concurrent writers would complete 9..0;
+        // the single consumer completes 0..9 regardless (#209 gates, no clocks).
+        await WaitSignalAsync(store.Entered(0), "store consumer entering seq 0");
+        for (var seq = MessageCount - 1; seq >= 0; seq--)
+        {
+            store.ReleaseGate(seq);
+        }
+
+        await WaitSignalAsync(store.Drained.Task, "all sequenced store writes drained");
 
         Assert.Equal(
             Enumerable.Range(0, MessageCount).ToArray(),
@@ -332,7 +416,7 @@ public class ChatStoreBoundedChannelTests
     public async Task TwitchStoreWrites_UnderOverload_DropOldestPendingWithoutBlocking()
     {
         const int total = 1100; // capacity (1024) + in-flight (1) + overflow (75 dropped)
-        var store = new GatedStore();
+        var store = new GatedStore(expectedCompletions: 1025);
         var oauth = new TwitchOAuthService(
             NullLogger<TwitchOAuthService>.Instance, new Wave2TestDataService(), new StubProfileService54());
         using var service = new TwitchService(
@@ -361,7 +445,7 @@ public class ChatStoreBoundedChannelTests
 
         // First write occupies the single consumer and blocks in the store.
         Send(0);
-        await store.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitSignalAsync(store.FirstEntered.Task, "first gated store write entered");
 
         // Flood past capacity: every enqueue must return immediately even
         // though the consumer is blocked (DropOldest, never Wait).
@@ -371,7 +455,7 @@ public class ChatStoreBoundedChannelTests
         }
 
         store.Release.TrySetResult();
-        await WaitUntilAsync(() => store.CompletionsSnapshot().Length >= 1025, timeoutMs: 15000);
+        await WaitSignalAsync(store.Drained.Task, "1025 retained store writes drained after gate release");
 
         var completions = store.CompletionsSnapshot();
         Assert.Equal(1025, completions.Length); // 1 in-flight + 1024 queued; 75 dropped
@@ -420,9 +504,9 @@ public class ChatStoreBoundedChannelTests
             });
         }
 
-        await WaitUntilAsync(
-            () => store.CompletionsSnapshot().Length >= 2 && logger.HasErrorContaining("chat store exploded"),
-            timeoutMs: 10000);
+        // Drained fires when seq 2 is recorded; the consumer logs the seq-0
+        // fault before processing seq 1, so the log entry provably exists (#209).
+        await WaitSignalAsync(store.Drained.Task, "post-fault store writes drained");
 
         Assert.Equal(new[] { 1, 2 }, store.CompletionsSnapshot());
         Assert.True(logger.HasErrorContaining("chat store exploded"),
@@ -439,7 +523,7 @@ public class ChatStoreBoundedChannelTests
     public async Task KickStoreWrites_UnderOverload_DropOldestPendingWithoutBlocking()
     {
         const int total = 1100; // capacity (1024) + in-flight (1) + overflow (75 dropped)
-        var store = new GatedStore();
+        var store = new GatedStore(expectedCompletions: 1025);
         using var service = new KickLibChatService(
             NullLogger<KickLibChatService>.Instance,
             new Wave2TestDataService(),
@@ -470,7 +554,7 @@ public class ChatStoreBoundedChannelTests
 
         // First write occupies the single consumer and blocks in the store.
         Send(0);
-        await store.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitSignalAsync(store.FirstEntered.Task, "first gated store write entered");
 
         // Flood past capacity: every enqueue must return immediately even
         // though the consumer is blocked (DropOldest, never Wait).
@@ -480,7 +564,7 @@ public class ChatStoreBoundedChannelTests
         }
 
         store.Release.TrySetResult();
-        await WaitUntilAsync(() => store.CompletionsSnapshot().Length >= 1025, timeoutMs: 15000);
+        await WaitSignalAsync(store.Drained.Task, "1025 retained store writes drained after gate release");
 
         var completions = store.CompletionsSnapshot();
         Assert.Equal(1025, completions.Length); // 1 in-flight + 1024 queued; 75 dropped
@@ -528,9 +612,9 @@ public class ChatStoreBoundedChannelTests
             onChatMessage.Invoke(service, new object?[] { null, args });
         }
 
-        await WaitUntilAsync(
-            () => store.CompletionsSnapshot().Length >= 2 && logger.HasErrorContaining("chat store exploded"),
-            timeoutMs: 10000);
+        // Drained fires when seq 2 is recorded; the consumer logs the seq-0
+        // fault before processing seq 1, so the log entry provably exists (#209).
+        await WaitSignalAsync(store.Drained.Task, "post-fault store writes drained");
 
         Assert.Equal(new[] { 1, 2 }, store.CompletionsSnapshot());
         Assert.True(logger.HasErrorContaining("chat store exploded"),
@@ -573,13 +657,20 @@ public class ChatStoreBoundedChannelTests
                     Channel = "somechannel"
                 }
             });
-            await store.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await WaitSignalAsync(store.FirstEntered.Task, "first gated store write entered");
 
-            var disposeTask = Task.Run(service.Dispose);
-            var winner = await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(5)));
-
-            Assert.True(winner == disposeTask,
-                "Twitch Dispose hung (>5s) waiting on the gated store consumer — shutdown must not wait for the store loop (#54).");
+            // Signal-gated (#209): completion is awaited on a TCS with only
+            // the 60s diagnostic backstop in WaitSignalAsync, so parallel-load
+            // scheduling delay can never fail this — only a genuine Dispose
+            // hang (waiting on the gated consumer) trips the backstop.
+            var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var disposeTask = Task.Run(() =>
+            {
+                service.Dispose();
+                disposed.TrySetResult();
+            });
+            await WaitSignalAsync(disposed.Task,
+                "Twitch Dispose completing while a store write is gated — shutdown must not wait for the store loop (#54/#209)");
             await disposeTask;
         }
         finally
@@ -619,13 +710,17 @@ public class ChatStoreBoundedChannelTests
                 }
             };
             onChatMessage.Invoke(service, new object?[] { null, args });
-            await store.FirstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await WaitSignalAsync(store.FirstEntered.Task, "first gated store write entered");
 
-            var disposeTask = Task.Run(service.Dispose);
-            var winner = await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(5)));
-
-            Assert.True(winner == disposeTask,
-                "Kick Dispose hung (>5s) waiting on the gated store consumer — shutdown must not wait for the store loop (#54).");
+            // Signal-gated (#209): see the Twitch dispose test above.
+            var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var disposeTask = Task.Run(() =>
+            {
+                service.Dispose();
+                disposed.TrySetResult();
+            });
+            await WaitSignalAsync(disposed.Task,
+                "Kick Dispose completing while a store write is gated — shutdown must not wait for the store loop (#54/#209)");
             await disposeTask;
         }
         finally
@@ -633,6 +728,77 @@ public class ChatStoreBoundedChannelTests
             // Let the stuck write unwind so the discarded consumer can end.
             store.Release.TrySetResult();
             service.Dispose();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // #209 regression: Dispose completes even when it is not scheduled
+    // until well past the old 5s WhenAny bound. The pre-deflake assertion
+    // raced Task.Run(Dispose) against Task.Delay(5s) and failed whenever
+    // full-suite parallel load delayed scheduling beyond 5s, although
+    // Dispose itself is correct — proven by the #209 reproduction probe
+    // (real pool saturation: 5s bound beaten, DisposeCompleted=True once
+    // a worker freed). The delay is injected at the delegate here (#151
+    // style) rather than by saturating the shared pool: saturation setup
+    // is itself load-sensitive under a real full run and starves parallel
+    // neighbour tests. With the signal-gated await, a ~6.5s delay — past
+    // the old bound — must pass; the old WhenAny assertion would fail.
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task TwitchDispose_CompletesWhenSchedulingDelayedBeyondOldBound()
+    {
+        var store = new GatedStore();
+        var oauth = new TwitchOAuthService(
+            NullLogger<TwitchOAuthService>.Instance, new Wave2TestDataService(), new StubProfileService54());
+        var service = new TwitchService(
+            NullLogger<TwitchService>.Instance,
+            NullLoggerFactory.Instance,
+            new NoOpBus(),
+            oauth,
+            chatMessageStore: store);
+
+        Task? disposeTask = null;
+        try
+        {
+            var onMessage = typeof(TwitchService).GetMethod(
+                "OnMessageReceived", BindingFlags.NonPublic | BindingFlags.Instance)
+                ?? throw new InvalidOperationException("OnMessageReceived moved — update the #209 tests");
+            onMessage.Invoke(service, new object?[]
+            {
+                null,
+                new TwitchMessageEventArgs
+                {
+                    Username = "alice",
+                    DisplayName = "Alice",
+                    UserId = "42",
+                    Message = "seq-00",
+                    Channel = "somechannel"
+                }
+            });
+            await WaitSignalAsync(store.FirstEntered.Task, "first gated store write entered");
+
+            var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            disposeTask = Task.Run(() =>
+            {
+                // Simulate load-delayed scheduling: the Dispose delegate
+                // only runs ~6.5s after being queued, past the old 5s bound.
+                Thread.Sleep(TimeSpan.FromSeconds(6.5));
+                service.Dispose();
+                disposed.TrySetResult();
+            });
+            await WaitSignalAsync(disposed.Task,
+                "Dispose under simulated scheduling delay beyond the old 5s bound (#209 regression)");
+            await disposeTask;
+        }
+        finally
+        {
+            store.Release.TrySetResult();
+            service.Dispose();
+            if (disposeTask is not null)
+            {
+                try { await disposeTask.WaitAsync(SignalBackstop); } catch { /* cleanup only */ }
+            }
         }
     }
 
@@ -724,17 +890,26 @@ public class ChatStoreBoundedChannelTests
         return null;
     }
 
-    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs)
-    {
-        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
-        while (DateTime.UtcNow < deadline)
-        {
-            if (condition())
-            {
-                return;
-            }
+    // #209: every wait in this file gates on a signal (Entered/Drained/
+    // FirstEntered/disposed TCS). This 60s bound is a diagnostic backstop
+    // in the #151/#165 style: it fires only if the signal truly never
+    // arrives (wedged consumer/Dispose), never because parallel-load
+    // scheduling delayed a continuation by seconds. The pre-deflake
+    // WaitUntilAsync polled a wall-clock deadline and silently returned
+    // on expiry, turning load delay into bogus collection assertions.
+    private static readonly TimeSpan SignalBackstop = TimeSpan.FromSeconds(60);
 
-            await Task.Delay(10);
+    private static async Task WaitSignalAsync(Task signal, string what)
+    {
+        try
+        {
+            await signal.WaitAsync(SignalBackstop);
+        }
+        catch (TimeoutException)
+        {
+            throw new TimeoutException(
+                $"{what} did not signal within the {SignalBackstop.TotalSeconds:0}s diagnostic backstop — " +
+                "the store consumer/Dispose appears wedged (correctness is gated on the signal, #209).");
         }
     }
 }
