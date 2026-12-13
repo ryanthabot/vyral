@@ -24,6 +24,15 @@ namespace VyralBot.UI.Tests;
 ///    the 0 default. A negative penalty must never mint points (net
 ///    credit larger than the bank deduction).
 /// </summary>
+/// <remarks>
+/// Runs in <see cref="CurrencyGateCollectionDefinition"/> (#290): these
+/// tests assert the process-wide static bank gate for their viewer is
+/// balanced, so no parallel collection may pin the same gate (or sweep
+/// the map) mid-assertion. The viewer is also class-unique ("saver196",
+/// not the shared "saver" Issue162/Issue213 used) so the gate key itself
+/// can never collide with another class's.
+/// </remarks>
+[Collection(CurrencyGateCollectionDefinition.Name)]
 public class Issue196DepositMirrorAndPenaltyValidationTests
 {
     private sealed class CapturingLogger<T> : ILogger<T>
@@ -189,82 +198,82 @@ public class Issue196DepositMirrorAndPenaltyValidationTests
     public async Task Deposit_HappyPath_DebitsWalletAndCreditsBank()
     {
         var t = new Harness();
-        t.SeedWallet("saver", 500);
-        t.SeedBank("saver", 1000);
+        t.SeedWallet("saver196", 500);
+        t.SeedBank("saver196", 1000);
 
-        var result = await t.Bank.DepositAsync("saver", "Twitch", 100);
+        var result = await t.Bank.DepositAsync("saver196", "Twitch", 100);
 
         Assert.True(result.Success, result.Message);
-        Assert.Equal(400, t.WalletOf("saver"));
-        Assert.Equal(1100, t.BankBalanceOf("saver"));
-        Assert.Equal(100, t.Data.BankAccounts["saver|Twitch"].TotalDeposited);
-        AssertBankGateBalanced("saver", "Twitch");
+        Assert.Equal(400, t.WalletOf("saver196"));
+        Assert.Equal(1100, t.BankBalanceOf("saver196"));
+        Assert.Equal(100, t.Data.BankAccounts["saver196|Twitch"].TotalDeposited);
+        AssertBankGateBalanced("saver196", "Twitch");
     }
 
     [Fact]
     public async Task Deposit_WhenWalletDebitReturnsFalse_NoBankCreditAndNeverSuccess()
     {
         var t = new Harness();
-        t.SeedWallet("saver", 500);
-        t.SeedBank("saver", 1000);
+        t.SeedWallet("saver196", 500);
+        t.SeedBank("saver196", 1000);
         t.Currency.RemoveMode = OpMode.ReturnFalse;
 
-        var result = await t.Bank.DepositAsync("saver", "Twitch", 100);
+        var result = await t.Bank.DepositAsync("saver196", "Twitch", 100);
 
         Assert.False(result.Success, result.Message);
-        Assert.Equal(500, t.WalletOf("saver"));
-        Assert.Equal(1000, t.BankBalanceOf("saver"));
+        Assert.Equal(500, t.WalletOf("saver196"));
+        Assert.Equal(1000, t.BankBalanceOf("saver196"));
         Assert.DoesNotContain(t.Data.Transactions, tx => tx.TransactionType == "BankDeposit");
-        AssertBankGateBalanced("saver", "Twitch");
+        AssertBankGateBalanced("saver196", "Twitch");
     }
 
     [Fact]
     public async Task Deposit_WhenWalletDebitThrows_NoBankCreditNeverSuccessAndRetrySucceeds()
     {
         var t = new Harness();
-        t.SeedWallet("saver", 500);
-        t.SeedBank("saver", 1000);
+        t.SeedWallet("saver196", 500);
+        t.SeedBank("saver196", 1000);
         t.Currency.RemoveMode = OpMode.Throw;
 
-        var result = await t.Bank.DepositAsync("saver", "Twitch", 100);
+        var result = await t.Bank.DepositAsync("saver196", "Twitch", 100);
 
         Assert.False(result.Success, result.Message);
-        Assert.Equal(500, t.WalletOf("saver"));
-        Assert.Equal(1000, t.BankBalanceOf("saver"));
+        Assert.Equal(500, t.WalletOf("saver196"));
+        Assert.Equal(1000, t.BankBalanceOf("saver196"));
         Assert.DoesNotContain(t.Data.Transactions, tx => tx.TransactionType == "BankDeposit");
-        AssertBankGateBalanced("saver", "Twitch");
+        AssertBankGateBalanced("saver196", "Twitch");
 
         t.Currency.RemoveMode = OpMode.Normal;
-        var retry = await t.Bank.DepositAsync("saver", "Twitch", 100);
+        var retry = await t.Bank.DepositAsync("saver196", "Twitch", 100);
         Assert.True(retry.Success, retry.Message);
-        Assert.Equal(400, t.WalletOf("saver"));
-        Assert.Equal(1100, t.BankBalanceOf("saver"));
-        AssertBankGateBalanced("saver", "Twitch");
+        Assert.Equal(400, t.WalletOf("saver196"));
+        Assert.Equal(1100, t.BankBalanceOf("saver196"));
+        AssertBankGateBalanced("saver196", "Twitch");
     }
 
     [Fact]
     public async Task Deposit_WhenBankCreditSaveThrows_WalletIsRefundedAndRetrySucceeds()
     {
         var t = new Harness();
-        t.SeedWallet("saver", 500);
-        t.SeedBank("saver", 1000);
+        t.SeedWallet("saver196", 500);
+        t.SeedBank("saver196", 1000);
         t.Data.ThrowOnBankSaveCalls.Add(1); // the bank-credit save itself faults (account pre-seeded: no create-save)
 
-        var result = await t.Bank.DepositAsync("saver", "Twitch", 100);
+        var result = await t.Bank.DepositAsync("saver196", "Twitch", 100);
 
         Assert.False(result.Success, result.Message);
-        Assert.Equal(500, t.WalletOf("saver"));   // debit refunded — points not destroyed
-        Assert.Equal(1000, t.BankBalanceOf("saver"));
-        Assert.Equal(0, t.Data.BankAccounts["saver|Twitch"].TotalDeposited);
+        Assert.Equal(500, t.WalletOf("saver196"));   // debit refunded — points not destroyed
+        Assert.Equal(1000, t.BankBalanceOf("saver196"));
+        Assert.Equal(0, t.Data.BankAccounts["saver196|Twitch"].TotalDeposited);
         Assert.Contains(t.Logger.Entries, e => e.Level >= LogLevel.Error);
-        AssertBankGateBalanced("saver", "Twitch");
+        AssertBankGateBalanced("saver196", "Twitch");
 
         t.Data.ThrowOnBankSaveCalls.Clear();
-        var retry = await t.Bank.DepositAsync("saver", "Twitch", 100);
+        var retry = await t.Bank.DepositAsync("saver196", "Twitch", 100);
         Assert.True(retry.Success, retry.Message);
-        Assert.Equal(400, t.WalletOf("saver"));
-        Assert.Equal(1100, t.BankBalanceOf("saver"));
-        AssertBankGateBalanced("saver", "Twitch");
+        Assert.Equal(400, t.WalletOf("saver196"));
+        Assert.Equal(1100, t.BankBalanceOf("saver196"));
+        AssertBankGateBalanced("saver196", "Twitch");
     }
 
     [Theory]
@@ -273,19 +282,19 @@ public class Issue196DepositMirrorAndPenaltyValidationTests
     public async Task Deposit_WhenBankCreditSaveThrowsAndRefundFails_CriticalLogAndNeverSuccess(OpMode refundMode)
     {
         var t = new Harness();
-        t.SeedWallet("saver", 500);
-        t.SeedBank("saver", 1000);
+        t.SeedWallet("saver196", 500);
+        t.SeedBank("saver196", 1000);
         t.Data.ThrowOnBankSaveCalls.Add(1);
         t.Currency.AddMode = refundMode; // the wallet refund cannot land
 
-        var result = await t.Bank.DepositAsync("saver", "Twitch", 100);
+        var result = await t.Bank.DepositAsync("saver196", "Twitch", 100);
 
         Assert.False(result.Success, result.Message);
-        Assert.Equal(400, t.WalletOf("saver"));   // debit landed, refund did not — CRITICAL/manual case
-        Assert.Equal(1000, t.BankBalanceOf("saver"));
-        Assert.Equal(0, t.Data.BankAccounts["saver|Twitch"].TotalDeposited);
+        Assert.Equal(400, t.WalletOf("saver196"));   // debit landed, refund did not — CRITICAL/manual case
+        Assert.Equal(1000, t.BankBalanceOf("saver196"));
+        Assert.Equal(0, t.Data.BankAccounts["saver196|Twitch"].TotalDeposited);
         AssertCritical(t.Logger, "refund");
-        AssertBankGateBalanced("saver", "Twitch");
+        AssertBankGateBalanced("saver196", "Twitch");
     }
 
     // ==================================================================
@@ -324,15 +333,15 @@ public class Issue196DepositMirrorAndPenaltyValidationTests
     {
         var t = new Harness();
         t.Currency.Settings.BankWithdrawalPenalty = -50.0;
-        t.SeedBank("saver", 1000);
+        t.SeedBank("saver196", 1000);
 
-        var result = await t.Bank.WithdrawAsync("saver", "Twitch", 100);
+        var result = await t.Bank.WithdrawAsync("saver196", "Twitch", 100);
 
         Assert.True(result.Success, result.Message);
         // Clamped to a 0% penalty: exactly the withdrawn 100 lands in the
         // wallet — pre-validation this credited 150 (50 minted from nothing).
-        Assert.Equal(100, t.WalletOf("saver"));
-        Assert.Equal(900, t.BankBalanceOf("saver"));
+        Assert.Equal(100, t.WalletOf("saver196"));
+        Assert.Equal(900, t.BankBalanceOf("saver196"));
     }
 
     [Fact]
@@ -340,13 +349,13 @@ public class Issue196DepositMirrorAndPenaltyValidationTests
     {
         var t = new Harness();
         t.Currency.Settings.BankWithdrawalPenalty = 150.0;
-        t.SeedBank("saver", 1000);
+        t.SeedBank("saver196", 1000);
 
-        var result = await t.Bank.WithdrawAsync("saver", "Twitch", 100);
+        var result = await t.Bank.WithdrawAsync("saver196", "Twitch", 100);
 
         Assert.True(result.Success, result.Message);
-        Assert.Equal(0, t.WalletOf("saver"));       // 100% penalty consumes the withdrawal
-        Assert.Equal(900, t.BankBalanceOf("saver"));
+        Assert.Equal(0, t.WalletOf("saver196"));       // 100% penalty consumes the withdrawal
+        Assert.Equal(900, t.BankBalanceOf("saver196"));
         Assert.Contains("100", result.Message);     // penalty reported is the capped 100, not 150
     }
 
@@ -357,13 +366,13 @@ public class Issue196DepositMirrorAndPenaltyValidationTests
     {
         var t = new Harness();
         t.Currency.Settings.BankWithdrawalPenalty = configured;
-        t.SeedBank("saver", 1000);
+        t.SeedBank("saver196", 1000);
 
-        var result = await t.Bank.WithdrawAsync("saver", "Twitch", 100);
+        var result = await t.Bank.WithdrawAsync("saver196", "Twitch", 100);
 
         Assert.True(result.Success, result.Message);
-        Assert.Equal(100, t.WalletOf("saver"));     // default 0% penalty
-        Assert.Equal(900, t.BankBalanceOf("saver"));
+        Assert.Equal(100, t.WalletOf("saver196"));     // default 0% penalty
+        Assert.Equal(900, t.BankBalanceOf("saver196"));
     }
 
     // ==================================================================

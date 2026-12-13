@@ -139,14 +139,14 @@ public class Issue213TrailingSettingsAndPenaltyNotifyTests
     public async Task Deposit_UsesSinglePreTransferSettingsSnapshot_NoTrailingReRead()
     {
         var t = new Harness();
-        t.SeedWallet("saver", 500);
-        t.SeedBank("saver", 1000);
+        t.SeedWallet("saver213", 500);
+        t.SeedBank("saver213", 1000);
 
-        var result = await t.Bank.DepositAsync("saver", "Twitch", 100);
+        var result = await t.Bank.DepositAsync("saver213", "Twitch", 100);
 
         Assert.True(result.Success, result.Message);
-        Assert.Equal(400, t.WalletOf("saver"));
-        Assert.Equal(1100, t.BankBalanceOf("saver"));
+        Assert.Equal(400, t.WalletOf("saver213"));
+        Assert.Equal(1100, t.BankBalanceOf("saver213"));
         // Exactly one settings read for the whole operation: the trailing
         // post-transfer re-read must not happen (it swaps OldCoins->NewCoins).
         Assert.Equal(1, t.Currency.GetSettingsCallCount);
@@ -158,15 +158,15 @@ public class Issue213TrailingSettingsAndPenaltyNotifyTests
     public async Task Withdraw_UsesSinglePreTransferSettingsSnapshot_NoTrailingReRead()
     {
         var t = new Harness();
-        t.SeedBank("saver", 1000);
+        t.SeedBank("saver213", 1000);
 
-        var result = await t.Bank.WithdrawAsync("saver", "Twitch", 100);
+        var result = await t.Bank.WithdrawAsync("saver213", "Twitch", 100);
 
         Assert.True(result.Success, result.Message);
         // Penalty math pinned to the pre-transfer snapshot: 10% of 100 = 10,
         // so exactly 90 lands — never the trailing snapshot's 90% penalty.
-        Assert.Equal(90, t.WalletOf("saver"));
-        Assert.Equal(900, t.BankBalanceOf("saver"));
+        Assert.Equal(90, t.WalletOf("saver213"));
+        Assert.Equal(900, t.BankBalanceOf("saver213"));
         Assert.Equal(1, t.Currency.GetSettingsCallCount);
         Assert.Contains("OldCoins", result.Message);
         Assert.DoesNotContain("NewCoins", result.Message);
