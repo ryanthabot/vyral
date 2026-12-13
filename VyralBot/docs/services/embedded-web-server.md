@@ -195,8 +195,23 @@ KickWebhookValidationMiddleware → controllers → `/audio-ws` map.
   logged (warning) and skipped instead of hanging the broadcast
   (`SoundService` awaits the delegate inline) or faulting the sends to
   the remaining clients.
+- Per-client send serialization (issue #393): broadcasts arrive from
+  independent concurrent paths (sound playback, workflow PlaySound
+  nodes, alerts) and a `WebSocket` allows only one outstanding
+  `SendAsync`, so each socket has a send gate (`audioSendGates`, a
+  `SemaphoreSlim(1, 1)` per client) acquired before sending; a second
+  racing broadcast queues on it instead of faulting with the
+  outstanding-send `InvalidOperationException`. After acquiring, the
+  send rechecks set membership/state and drops the frame if the client
+  was evicted or disconnected while queued. Gates are dropped with
+  their socket on disconnect (endpoint finally) and on eviction. As a
+  backstop, an outstanding-send `InvalidOperationException` from a
+  sender outside the gate (`IsOutstandingSendFault`) drops only the
+  frame — it is a concurrency fault on a healthy socket, not a dead
+  one, and must never evict.
 - Timed-out-client eviction (issue #380): a client whose send times
-  out or faults is evicted from the broadcast set
+  out or faults (other than the #393 outstanding-send concurrency
+  fault above) is evicted from the broadcast set
   (`EvictFailedAudioClient`: thread-safe `ConcurrentDictionary`
   removal, then best-effort `Abort()`/`Dispose()` by the removal
   winner alone), so later broadcasts skip it immediately instead of

@@ -422,6 +422,19 @@ public class WebServerService : IDisposable
 
             // Minimal API for /audio-ws WebSocket endpoint
             var audioClients = new System.Collections.Concurrent.ConcurrentDictionary<System.Net.WebSockets.WebSocket, bool>();
+            // Per-client send gates (issue #393): broadcasts reach this
+            // fan-out from independent concurrent paths (SoundService
+            // awaits the delegate inline from sound playback, workflow
+            // PlaySound nodes and alerts) with nothing serializing them,
+            // and a WebSocket allows only one outstanding SendAsync — a
+            // second racing send throws InvalidOperationException. Gates
+            // keyed by socket serialize sends per client (one stalled
+            // client still only delays its own queue; other clients'
+            // sends proceed in parallel). Entries are dropped on
+            // disconnect/eviction below so reconnects do not accumulate
+            // gates; a broadcast already queued on a dropped gate holds
+            // its own reference and rechecks membership before sending.
+            var audioSendGates = new System.Collections.Concurrent.ConcurrentDictionary<System.Net.WebSockets.WebSocket, SemaphoreSlim>();
             const int MaxAudioWebSocketClients = 16; // OBS browser sources (a handful) — anything more is abuse
             _app.Map("/audio-ws", async context =>
             {
@@ -477,6 +490,10 @@ public class WebServerService : IDisposable
                     finally
                     {
                         audioClients.TryRemove(ws, out _);
+                        // Drop the send gate with the socket (issue #393):
+                        // a broadcast queued on it rechecks membership
+                        // after acquiring and drops its frame instead.
+                        audioSendGates.TryRemove(ws, out _);
                         VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClientDisconnected();
                         try
                         {
@@ -522,34 +539,83 @@ public class WebServerService : IDisposable
                     .Where(ws => ws.State == System.Net.WebSockets.WebSocketState.Open)
                     .Select(async ws =>
                     {
-                        // Each send gets its own bounded timeout and its
-                        // own fault handling: SoundService awaits this
-                        // delegate inline, so one stuck socket must
-                        // neither hang every sound play nor fault the
-                        // sends to the remaining clients. The token is
-                        // captured from a source created for this send
-                        // only — never shared across clients.
-                        using var sendCts = new System.Threading.CancellationTokenSource(sendTimeout);
+                        // Serialize sends per client (issue #393): a
+                        // WebSocket permits only one outstanding SendAsync,
+                        // so overlapping broadcasts on one healthy socket
+                        // faulted the loser with InvalidOperationException
+                        // — which the generic catch below treated as a dead
+                        // socket and permanently evicted the client. The
+                        // gate is taken with no token (the holder's own 2s
+                        // send bound guarantees it is released), and the
+                        // membership/state recheck after acquiring drops
+                        // the frame if the client was evicted or
+                        // disconnected while this broadcast queued, instead
+                        // of sending on a dead socket or paying a second
+                        // stall for it.
+                        var sendGate = audioSendGates.GetOrAdd(
+                            ws, static _ => new SemaphoreSlim(1, 1));
+                        await sendGate.WaitAsync().ConfigureAwait(false);
                         try
                         {
-                            await ws.SendAsync(
-                                segment,
-                                System.Net.WebSockets.WebSocketMessageType.Text,
-                                true,
-                                sendCts.Token).ConfigureAwait(false);
+                            if (!audioClients.ContainsKey(ws)
+                                || ws.State != System.Net.WebSockets.WebSocketState.Open)
+                            {
+                                // Drop our gate entry too: it may have been
+                                // (re)created by GetOrAdd above after the
+                                // disconnect/eviction removal already ran.
+                                // Anyone else queued holds its own reference
+                                // and fails this same recheck.
+                                audioSendGates.TryRemove(ws, out _);
+                                return;
+                            }
+
+                            // Each send gets its own bounded timeout and its
+                            // own fault handling: SoundService awaits this
+                            // delegate inline, so one stuck socket must
+                            // neither hang every sound play nor fault the
+                            // sends to the remaining clients. The token is
+                            // captured from a source created for this send
+                            // only — never shared across clients.
+                            using var sendCts = new System.Threading.CancellationTokenSource(sendTimeout);
+                            try
+                            {
+                                await ws.SendAsync(
+                                    segment,
+                                    System.Net.WebSockets.WebSocketMessageType.Text,
+                                    true,
+                                    sendCts.Token).ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException ex)
+                            {
+                                _logger.LogWarning(ex,
+                                    "Audio WebSocket broadcast send timed out after {TimeoutSeconds}s to a stalled client; evicting it and continuing with remaining clients",
+                                    sendTimeout.TotalSeconds);
+                                EvictFailedAudioClient(audioClients, audioSendGates, ws);
+                            }
+                            catch (InvalidOperationException ex) when (IsOutstandingSendFault(ex))
+                            {
+                                // Concurrency fault, not a dead socket
+                                // (issue #393): another send was already
+                                // outstanding on this healthy socket (the
+                                // per-client gate above should serialize
+                                // broadcasts, but a sender outside the gate
+                                // can still race us). Drop this frame and
+                                // keep the client — evicting it for losing
+                                // a send race permanently kills a healthy
+                                // OBS browser source until it reconnects.
+                                _logger.LogWarning(ex,
+                                    "Audio WebSocket broadcast send raced an already-outstanding send on a client; dropping this frame and keeping the client");
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogWarning(ex,
+                                    "Audio WebSocket broadcast send to a client failed; evicting it and continuing with remaining clients");
+                                EvictFailedAudioClient(audioClients, audioSendGates, ws);
+                            }
                         }
-                        catch (OperationCanceledException ex)
+                        finally
                         {
-                            _logger.LogWarning(ex,
-                                "Audio WebSocket broadcast send timed out after {TimeoutSeconds}s to a stalled client; evicting it and continuing with remaining clients",
-                                sendTimeout.TotalSeconds);
-                            EvictFailedAudioClient(audioClients, ws);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogWarning(ex,
-                                "Audio WebSocket broadcast send to a client failed; evicting it and continuing with remaining clients");
-                            EvictFailedAudioClient(audioClients, ws);
+                            sendGate.Release();
                         }
                     });
                 await Task.WhenAll(tasks).ConfigureAwait(false);
@@ -735,15 +801,35 @@ public class WebServerService : IDisposable
     // the ConnectedClientCount decrement, so eviction must not decrement
     // here (that would double-count against the endpoint for real
     // clients, and steal a healthy client's count for injected ones).
+    // The client's send gate is dropped with it (issue #393): broadcasts
+    // already queued on that gate object recheck membership after
+    // acquiring it and drop their frame instead of sending.
     private static void EvictFailedAudioClient(
         System.Collections.Concurrent.ConcurrentDictionary<System.Net.WebSockets.WebSocket, bool> audioClients,
+        System.Collections.Concurrent.ConcurrentDictionary<System.Net.WebSockets.WebSocket, SemaphoreSlim> audioSendGates,
         System.Net.WebSockets.WebSocket ws)
     {
         if (!audioClients.TryRemove(ws, out _))
             return;
 
+        audioSendGates.TryRemove(ws, out _);
+
         try { ws.Abort(); } catch { }
         try { ws.Dispose(); } catch { }
+    }
+
+    // The outstanding-send concurrency fault (issue #393): when a second
+    // SendAsync is attempted while one is already outstanding, a real
+    // WebSocket faults it with InvalidOperationException ("There is
+    // already one outstanding 'SendAsync' call for this WebSocket
+    // instance.") — there is no typed exception for this shape, so the
+    // runtime's message is the only signal. It proves a send race, not a
+    // dead socket, so the broadcast drops the frame without evicting.
+    // Other InvalidOperationExceptions (e.g. a send fault on a dead
+    // socket) keep the #388 eviction path.
+    private static bool IsOutstandingSendFault(InvalidOperationException ex)
+    {
+        return ex.Message.Contains("one outstanding", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
