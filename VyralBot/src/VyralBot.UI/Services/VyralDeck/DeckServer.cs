@@ -51,6 +51,12 @@ public sealed class DeckServer : IDisposable
         DictionaryKeyPolicy = null,
     };
 
+    // Per-client socket bound (issue #392, mirroring the /audio-ws 2s
+    // bound from #365): deck payloads are tiny JSON frames over a LAN
+    // socket, so a send/close that cannot finish inside this window is
+    // stalled (half-open or never-reading phone), not slow.
+    private static readonly TimeSpan ClientSocketTimeout = TimeSpan.FromSeconds(2);
+
     private readonly ILogger<DeckServer> _logger;
     private readonly DeckPairingStore _pairing;
     private readonly DeckLayoutStore _layout;
@@ -272,10 +278,10 @@ public sealed class DeckServer : IDisposable
 
         StopStatePump();
 
-        foreach (var client in _clients.Keys)
-        {
-            await client.CloseAsync().ConfigureAwait(false);
-        }
+        // Close concurrently (issue #392): each close is internally
+        // bounded, but awaiting them sequentially still let one stalled
+        // phone serialize shutdown behind every other client's close.
+        await Task.WhenAll(_clients.Keys.Select(client => client.CloseAsync())).ConfigureAwait(false);
         _clients.Clear();
         ClientsChanged?.Invoke(this, 0);
 
@@ -722,17 +728,66 @@ public sealed class DeckServer : IDisposable
 
     private async Task BroadcastAsync(object payload)
     {
-        var json = JsonSerializer.Serialize(payload, Json);
-        foreach (var client in _clients.Keys)
+        // Encode once per broadcast (issue #392): the previous fan-out
+        // re-encoded the same payload inside the per-client send, once
+        // per connected phone.
+        var payloadBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload, Json));
+        var segment = new ArraySegment<byte>(payloadBytes);
+
+        // Bounded per-client fan-out (issue #392, mirroring the
+        // /audio-ws fix shape from #365/#380): each client's send gets
+        // its own timeout covering both the _sendLock wait and the
+        // socket send, and its own fault handling, so one stalled phone
+        // neither blocks later clients in this broadcast nor hangs
+        // PushStateAsync (which awaits this) indefinitely. The token is
+        // captured from a source created for this send only — never
+        // shared across clients.
+        var tasks = _clients.Keys.Select(async client =>
         {
+            using var sendCts = new CancellationTokenSource(ClientSocketTimeout);
             try
             {
-                await client.SendRawAsync(json, CancellationToken.None).ConfigureAwait(false);
+                await client.SendRawAsync(segment, sendCts.Token).ConfigureAwait(false);
             }
-            catch (Exception)
+            catch (OperationCanceledException ex)
             {
+                _logger.LogWarning(ex,
+                    "VyralDeck broadcast send timed out after {TimeoutSeconds}s to stalled client '{DeviceName}'; evicting it and continuing with remaining clients",
+                    ClientSocketTimeout.TotalSeconds, client.DeviceName);
+                EvictFailedClient(client);
             }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "VyralDeck broadcast send to client '{DeviceName}' failed; evicting it and continuing with remaining clients",
+                    client.DeviceName);
+                EvictFailedClient(client);
+            }
+        });
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    // Evicts a client whose broadcast send timed out (on the send-lock
+    // wait or the socket send) or faulted (issue #392, following the
+    // /audio-ws eviction from #380): without this the dead socket stayed
+    // in the client set and every later broadcast paid the full timeout
+    // for it again. Whoever wins the ConcurrentDictionary removal owns
+    // the teardown, so concurrent broadcasts racing to evict the same
+    // client abort/dispose it exactly once. Synchronous best-effort
+    // Abort/Dispose (never a graceful close, which could itself stall
+    // on the dead peer) unblocks the session's receive loop, whose
+    // finally still re-invokes ClientsChanged — there is no separate
+    // client counter to double-count because ClientCount derives from
+    // the set itself.
+    private void EvictFailedClient(DeckClientConnection client)
+    {
+        if (!_clients.TryRemove(client, out _))
+        {
+            return;
         }
+
+        client.AbortSocket();
+        ClientsChanged?.Invoke(this, _clients.Count);
     }
 
     // ── UDP discovery ────────────────────────────────────────────────────
@@ -932,7 +987,16 @@ public sealed class DeckServer : IDisposable
         public async Task SendAsync(object payload, CancellationToken ct) =>
             await SendRawAsync(JsonSerializer.Serialize(payload, Json), ct).ConfigureAwait(false);
 
-        public async Task SendRawAsync(string json, CancellationToken ct)
+        public async Task SendRawAsync(string json, CancellationToken ct) =>
+            await SendRawAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes(json)), ct).ConfigureAwait(false);
+
+        /// <summary>
+        /// Sends already-encoded bytes (the broadcast path encodes once
+        /// per fan-out, issue #392). The caller's token bounds both the
+        /// send-lock wait and the socket send: a lock held by a hung send
+        /// therefore times out here instead of queueing unbounded.
+        /// </summary>
+        public async Task SendRawAsync(ArraySegment<byte> payload, CancellationToken ct)
         {
             await _sendLock.WaitAsync(ct).ConfigureAwait(false);
             try
@@ -942,9 +1006,8 @@ public sealed class DeckServer : IDisposable
                     return;
                 }
 
-                var bytes = Encoding.UTF8.GetBytes(json);
                 await _socket.SendAsync(
-                    new ArraySegment<byte>(bytes),
+                    payload,
                     WebSocketMessageType.Text,
                     true,
                     ct).ConfigureAwait(false);
@@ -955,17 +1018,35 @@ public sealed class DeckServer : IDisposable
             }
         }
 
+        /// <summary>Best-effort synchronous teardown of a dead/stalled socket (issue #392).</summary>
+        public void AbortSocket()
+        {
+            try { _socket.Abort(); } catch { }
+            try { _socket.Dispose(); } catch { }
+        }
+
         public async Task CloseAsync()
         {
             try
             {
                 if (_socket.State == WebSocketState.Open)
                 {
+                    // Bounded close (issue #392): an unbounded token
+                    // here let one stalled phone hang StopAsync (and
+                    // Dispose, which awaits it) indefinitely.
+                    using var closeCts = new CancellationTokenSource(ClientSocketTimeout);
                     await _socket.CloseAsync(
                         WebSocketCloseStatus.NormalClosure,
                         "Server stopping",
-                        CancellationToken.None).ConfigureAwait(false);
+                        closeCts.Token).ConfigureAwait(false);
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                // Graceful close timed out on a stalled peer — tear the
+                // socket down synchronously instead of leaving shutdown
+                // (or an unpair) waiting on a handshake that never comes.
+                AbortSocket();
             }
             catch (Exception)
             {
