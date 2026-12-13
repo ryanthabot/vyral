@@ -132,7 +132,7 @@ public class ChatMessageBadgeAsyncTests
             // gated — so the list deterministically starts empty. It is
             // published later via PropertyChanged("BadgeImages").
             Assert.Equal(0, immediateCount);
-            Assert.Equal(0, message!.BadgeImages.Count);
+            Assert.Empty(message!.BadgeImages);
             Assert.Equal(1, handler.CallCount);
 
             gate.SetResult();
@@ -410,7 +410,7 @@ public class ChatMessageBadgeAsyncTests
             Assert.False(gate.Task.IsCompleted,
                 "Test bug: gate released before the non-blocking assertions ran.");
             Assert.Equal(0, immediateCount);
-            Assert.Equal(0, message!.BadgeImages.Count);
+            Assert.Empty(message!.BadgeImages);
 
             gate.SetResult();
             Assert.True(
