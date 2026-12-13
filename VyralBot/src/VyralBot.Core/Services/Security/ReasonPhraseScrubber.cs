@@ -72,6 +72,13 @@ namespace VyralBot.Core.Services.Security;
 /// token and its spaced value. Sensitivity for a separator is the union
 /// of the preceding-run key and the leading-run key, so a sensitive name
 /// broken by a quote/dot before a second name run still counts.
+/// Issue #350: letters inside the sensitive name / auth scheme itself
+/// are percent-decoded up to the same quadruple bound before
+/// recognition ("t%256Fken=…", "api%255Fkey=…", "Bear%65r …",
+/// "token: Bear%65r …") — bounded to four decode passes, recognition
+/// only, so benign encoded text stays untouched and quintuple-encoded
+/// name/scheme letters stay past the accepted-risk bound (pinned in
+/// ReasonPhraseScrubbing350Tests).
 ///
 /// Shared by <c>HttpRequestNode</c> (workflow error branch) and
 /// <c>DiscordService.ValidateTokenAsync</c> (rejection log warning) so every
@@ -269,7 +276,7 @@ public static class ReasonPhraseScrubber
             if (core.Length == 0)
                 continue;
 
-            if (IsAuthScheme(core))
+            if (IsAuthScheme(DecodePercentEscapesBounded(core)))
             {
                 drop = true;
                 if (s == lastNonEmpty)
@@ -667,7 +674,7 @@ public static class ReasonPhraseScrubber
     /// </summary>
     private static string ExtractPrecedingKey(string segment, int index)
     {
-        var decoded = DecodePercentEscapes(segment[..index]);
+        var decoded = DecodePercentEscapesBounded(segment[..index]);
         int end = decoded.Length;
         while (end > 0 &&
                !(char.IsLetterOrDigit(decoded[end - 1]) || decoded[end - 1] is '_' or '-' or '.'))
@@ -710,7 +717,7 @@ public static class ReasonPhraseScrubber
         if (tail.Length == 0)
             return false;
 
-        var decodedTail = DecodePercentEscapes(tail);
+        var decodedTail = DecodePercentEscapesBounded(tail);
         foreach (var c in decodedTail)
         {
             if (!(char.IsLetterOrDigit(c) || c is '_' or '-' or '.'))
@@ -743,7 +750,7 @@ public static class ReasonPhraseScrubber
     /// </summary>
     private static string ExtractKey(string text)
     {
-        var decoded = DecodePercentEscapes(text);
+        var decoded = DecodePercentEscapesBounded(text);
         int start = 0;
         while (start < decoded.Length &&
                !(char.IsLetterOrDigit(decoded[start]) || decoded[start] is '_' or '-' or '.'))
@@ -789,7 +796,10 @@ public static class ReasonPhraseScrubber
     /// scheme value spelled with an encoded separator still continues the
     /// skip to its own value. Leading separator runs of any encoded
     /// punctuation/whitespace or literal separators ("%25253DBearer",
-    /// issue #250) are stripped the same way.
+    /// issue #250) are stripped the same way. Percent-encoded letters
+    /// inside the scheme itself are decoded (bounded, issue #350)
+    /// before the comparison, so "Bear%65r" / "%42earer" continue the
+    /// skip exactly like the plain scheme.
     /// </summary>
     private static bool IsBareAuthSchemeToken(string token)
     {
@@ -834,7 +844,7 @@ public static class ReasonPhraseScrubber
             break;
         }
 
-        return IsAuthScheme(core);
+        return IsAuthScheme(DecodePercentEscapesBounded(core));
     }
 
     /// <summary>
@@ -942,6 +952,38 @@ public static class ReasonPhraseScrubber
 
     private static string TrimWrappers(string text)
         => text.Trim('"', '\'', '(', ')', '<', '>', '[', ']', '{', '}');
+
+    /// <summary>
+    /// Bounded repeated percent-decoding for name/scheme recognition
+    /// (issue #350): up to four single-decode passes over
+    /// <see cref="DecodePercentEscapes"/>, so single- ("%XX"),
+    /// double- ("%25XX"), triple- ("%2525XX") and quadruple-
+    /// ("%252525XX") encoded letters/underscore inside a sensitive key
+    /// name or auth scheme are recognised ("t%256Fken" → "token",
+    /// "Bear%65r" → "Bearer", "api%255Fkey" → "api_key") — the same
+    /// quadruple bound the separator logic uses (#307), pinned from
+    /// both sides in ReasonPhraseScrubbing350Tests. There is no
+    /// unbounded decode loop: quintuple-encoded-and-beyond forms stay
+    /// (partially) encoded after four passes and therefore
+    /// unrecognised, the accepted-risk bound. Recognition-only —
+    /// never used to build output, so benign text that merely
+    /// contains encoded text passes through byte-identical.
+    /// </summary>
+    private static string DecodePercentEscapesBounded(string text)
+    {
+        var decoded = text;
+        for (var pass = 0; pass < 4; pass++)
+        {
+            if (!decoded.Contains('%'))
+                break;
+            var next = DecodePercentEscapes(decoded);
+            if (next == decoded)
+                break; // only invalid escapes left; they stay as-is
+            decoded = next;
+        }
+
+        return decoded;
+    }
 
     /// <summary>
     /// Decodes "%XX" escapes (ASCII-focused: only used to recognise
