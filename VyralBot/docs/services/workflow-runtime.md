@@ -188,8 +188,11 @@ the public internet:
   quoted values, percent-encoded separators (`token%3A…`, `token%3D…`), or
   an auth-scheme prefix (`Bearer …`, `Basic:…`, `Authorization:Bearer …`) —
   including the encoded-whitespace (`%20`/`%09`/`%0B`/`%0C`), double-encoded
-  (`%2520`-style, #204/#234) and triple-encoded (`%252520`-style, #250)
-  separator forms, and repeated separator runs standalone
+  (`%2520`-style, #204/#234), triple-encoded (`%252520`-style, #250) and
+  quadruple-encoded (`%25252520`-style, #307) separator forms — recognised
+  escape lengths are 3, 5, 7 or 9 chars, so quintuple-encoded forms
+  (`%25252525XX`) stay beyond the bound and untouched — and repeated
+  separator runs standalone
   (`token %3D%3D …`, #250) or glued to the name (`token== …`,
   `token:= …`, `token;== …`, #328) —
   whitespace collapsed, and the phrase capped at
