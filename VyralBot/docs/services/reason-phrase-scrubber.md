@@ -15,7 +15,9 @@ scan added by issue #308; bounded repeated decoding of encoded
 letters inside sensitive names/auth schemes added by issue #350;
 run-adjacent bare tails and word-boundary sensitive-key matching
 added by issue #362; prefix-glued lowercase credential names pinned
-as the accepted-risk bound by issue #370).
+as the accepted-risk bound by issue #370; Unicode-whitespace,
+multi-encoded `?`/`#`/`@` delimiters and `\uXXXX` escapes added by
+issue #369).
 
 ## Overview
 
@@ -40,7 +42,7 @@ reference Core).
 1. Control chars become spaces; empty/whitespace-only input yields empty.
 2. Embedded `scheme://…` URLs lose user-info/query/fragment
    (`ScrubUrlTokens`).
-3. A bare `?`/`#` (or percent-encoded `%3F`/`%23`) truncates the rest.
+3. A bare `?`/`#` (or percent-encoded `%3F`/`%23`, laddered to quadruple encoding per issue #369) truncates the rest.
 4. Credential-shaped assignments are dropped (below).
 5. Whitespace is collapsed, the result trimmed and capped at `maxLength`.
 
@@ -246,6 +248,33 @@ trailing benign words preserved. Both sides are pinned in
 bound signals there instead of changing silently; the #362
 tokenizer pins remain the benign side of the same boundary.
 
+Issue #369: Unicode whitespace is now a token separator in the bare scan.
+NBSP (U+00A0) normalises to a plain space before tokenising, so benign
+phrases keep their words space-normalised (`Token<NBSP>Expired` →
+`Token Expired`) while `Bearer<NBSP>…` drops its spaced value exactly
+like the ASCII-space form. Other Unicode whitespace glued inside a
+token (U+2003 em space, U+202F, U+3000, …) is a segment separator like
+`%20`, and its percent-encoded UTF-8 forms (`%C2%A0` for NBSP,
+`%E2%80%83`-style for U+2003, each byte re-encoded to the same
+quadruple bound) delimit identically; benign glued-Unicode phrases
+between non-sensitive words are normalised to single spaces, not
+dropped. The bare `?`/`#` delimiter search and the `'@'` userinfo
+searches (URL authority and bare `user:pass@`) ladder to the same
+quadruple percent-encoding as `:` (`%253F`, `%2525253F`, `%2523`,
+`%40`…`%25252540`), so `https://example.com/path%253F…` truncates and
+`user:SECRET%40host` keeps only `host`. Literal `\uXXXX` escapes
+(either hex case, including percent-encoded-backslash `%5CuXXXX` forms
+to the same bound) are recognised for the separators `=`, `:`, `;`,
+`,` and whitespace at every separator site (segment splitting,
+standalone runs, leading-separator stripping, bare-scheme wrapping,
+assignment search) and — through the bounded recognition decode
+(four operations total, percent and `\u` passes) — for letters inside
+sensitive names/schemes (`Bear\u0065r …`, `tok\u0065n …`,
+`foo:\u0074oken …`, `api\u005Fkey=`), including the spaced-value form
+of a `\u`-escaped bare key. Quintuple-and-beyond encoding stays past
+the accepted-risk bound (#354), pinned from both sides in
+`ReasonPhraseScrubbing369Tests`.
+
 ## Callers
 
 | Caller | Echo |
@@ -399,6 +428,22 @@ while literal raw text mentioning the property is not.
   redacted with trailing-word preservation. A neutral marker
   (`ZZMARKER370`) is used throughout so the value side cannot trigger
   scrubbing itself.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing369Tests.cs` — #369 direct
+  helper tests: Unicode-whitespace credentials (`Bearer<NBSP/EM/NARROW
+  NBSP/IDEOGRAPHIC>…`, `token<EM>…`, `Bearer%C2%A0…` incl.
+  double-/quadruple-encoded UTF-8) redacted with trailing-word
+  preservation, benign Unicode phrases normalised not dropped
+  (`Token<NBSP>Expired` → `Token Expired`); double-/triple-/quadruple-
+  encoded `?`/`#` delimiters truncating in URLs and bare text and
+  encoded `@` (`%40`…quadruple) acting as userinfo delimiter in URLs
+  and bare `user:…@…` tokens; `\uXXXX` separator escapes
+  (`token\u003D…`, `token\u003A…`, `token\u003B…`, `Bearer\u0020…`,
+  `Authorization\u003ABearer\u0020…`, `%5CuXXXX` variants, either hex
+  case) and `\uXXXX`-escaped letters in bare keys/schemes/tails
+  (`Bear\u0065r …`, `tok\u0065n …`, `foo:\u0074oken …`) redacted in
+  `Scrub` and `ScrubDescription`, glued-value counterexamples keeping
+  the following benign word; benign `\u`/encoded text and
+  quintuple-encoded forms pinned unchanged (the bounded quadruple cap).
 - `tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — #249 lights
   tests driven through the webhook handler seam and the adapter's throwing
   client fake (credential-bearing transport/status/body/reason-phrase

@@ -115,6 +115,19 @@ namespace VyralBot.Core.Services.Security;
 /// an arbitrary glued-suffix allow-list over an unbounded space
 /// of invented names; the scrubber is a
 /// canonical-name defence-in-depth, not a general secret detector.
+/// Issue #369: Unicode whitespace is a token separator in the bare scan —
+/// NBSP (U+00A0) normalises to a plain space ("Token&lt;NBSP&gt;Expired" →
+/// "Token Expired", words kept; "Bearer&lt;NBSP&gt;…" drops its spaced value as
+/// a scheme), while other Unicode whitespace glued inside a token and its
+/// percent-encoded UTF-8 forms ("%C2%A0", U+2000–U+200A/U+202F/… at the
+/// same quadruple bound) are segment separators like "%20". The ?/#
+/// delimiter and '@' userinfo searches ladder to the same quadruple
+/// encoding as ':' ("%253F", "%2525253F", "%40"…), and literal
+/// \uXXXX escapes (either hex case, incl. percent-encoded-backslash
+/// "%5CuXXXX" forms to the same bound) are recognised for the
+/// separators =, :, ;, ',' and whitespace and — via the bounded
+/// recognition decode — for letters inside sensitive names/schemes.
+/// Quintuple-and-beyond stays past the accepted-risk bound (#354).
 ///
 /// Shared by <c>HttpRequestNode</c> (workflow error branch) and
 /// <c>DiscordService.ValidateTokenAsync</c> (rejection log warning) so every
@@ -189,11 +202,48 @@ public static class ReasonPhraseScrubber
         return builder.ToString();
     }
 
+    /// <summary>
+    /// Earliest index of a '?'/'#' delimiter at any rung of the
+    /// quadruple percent-encoding ladder (issue #369: "%3F"/"%23",
+    /// "%253F"/"%2523", "%25253F"/"%252523", "%2525253F"/"%25252523"),
+    /// the same bound ':' uses in <see cref="StripBareUserInfo"/>;
+    /// quintuple-and-beyond forms never match.
+    /// </summary>
     private static int IndexOfEncodedDelimiter(string text)
     {
-        int query = text.IndexOf("%3F", StringComparison.OrdinalIgnoreCase);
-        int fragment = text.IndexOf("%23", StringComparison.OrdinalIgnoreCase);
-        return query < 0 ? fragment : fragment < 0 ? query : Math.Min(query, fragment);
+        var best = -1;
+        foreach (var form in new[]
+                 {
+                     "%3F", "%253F", "%25253F", "%2525253F",
+                     "%23", "%2523", "%252523", "%25252523",
+                 })
+        {
+            int at = text.IndexOf(form, StringComparison.OrdinalIgnoreCase);
+            if (at >= 0 && (best < 0 || at < best))
+                best = at;
+        }
+
+        return best;
+    }
+
+    /// <summary>Last encoded-'@' form (issue #369) starting in [start, authorityEnd).</summary>
+    private static (int Index, int Length) LastEncodedAt(string text, int start, int authorityEnd)
+    {
+        var best = (-1, 0);
+        int count = authorityEnd - start;
+        if (count <= 0)
+            return best;
+        foreach (var (form, length) in new[]
+                 {
+                     ("@", 1), ("%40", 3), ("%2540", 5), ("%252540", 7), ("%25252540", 9),
+                 })
+        {
+            int at = text.LastIndexOf(form, authorityEnd - 1, count, StringComparison.OrdinalIgnoreCase);
+            if (at >= start && at > best.Item1)
+                best = (at, length);
+        }
+
+        return best;
     }
 
     // Note: '[' and ']' are deliberately NOT boundaries — a bracketed IPv6
@@ -214,13 +264,22 @@ public static class ReasonPhraseScrubber
         int start = text.IndexOf("://", StringComparison.Ordinal) + 3;
         int slash = text.IndexOf('/', start);
         int authorityEnd = slash >= 0 ? slash : text.Length;
-        int at = text.LastIndexOf('@', authorityEnd - 1);
-        return at >= start ? text[..start] + text[(at + 1)..] : text;
+        // Encoded '@' ("%40" up to quadruple, issue #369) is a userinfo
+        // delimiter exactly like the literal '@'.
+        var (at, atLength) = LastEncodedAt(text, start, authorityEnd);
+        return at >= start ? text[..start] + text[(at + atLength)..] : text;
     }
 
     private static string ScrubBareCredentials(string text)
     {
-        var tokens = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        // Issue #369: NBSP (U+00A0) is an ordinary word separator here —
+        // normalise it to a plain space before tokenising, so benign
+        // phrases keep their words ("Token<NBSP>Expired" → "Token
+        // Expired") while a scheme's spaced value is still dropped
+        // ("Bearer<NBSP>…" behaves exactly like "Bearer …"). Other
+        // Unicode whitespace glued inside a token is a segment
+        // separator (see SegmentDelimiterLengthAt / EncodedWhitespaceLengthAt).
+        var tokens = text.Replace('\u00A0', ' ').Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var builder = new StringBuilder(text.Length);
         var skipNext = false;
 
@@ -276,6 +335,20 @@ public static class ReasonPhraseScrubber
                                (IsCredentialToken(gluedValue, out var gluedSkip) && gluedSkip);
                     continue;
                 }
+
+                // Issue #369: a bare sensitive key whose letters are
+                // \uXXXX-escaped ("tok\u0065n <value>") is deliberately
+                // obfuscated — unlike the plain benign word in "Token
+                // Expired" — so the following spaced token is its value.
+                // A consumed bare scheme / credential still expecting its
+                // own spaced value re-arms the skip (#205/#339 continuations).
+                if (HasUnicodeEscapeLetter(rawToken))
+                {
+                    i++; // consume the spaced value token
+                    skipNext = IsBareAuthSchemeToken(next) ||
+                               (IsCredentialToken(next, out var escapedSkip) && escapedSkip);
+                    continue;
+                }
             }
 
             if (IsCredentialToken(rawToken, out var skipValueToken))
@@ -284,12 +357,72 @@ public static class ReasonPhraseScrubber
                 continue;
             }
 
+            // Benign tokens survive whole; glued Unicode whitespace
+            // inside one is normalised to single spaces (issue #369:
+            // "Bad<EM SPACE>Request" → "Bad Request", words kept). A
+            // token that is only such whitespace contributes nothing.
+            var cleaned = NormalizeUnicodeWhitespace(StripBareUserInfo(rawToken));
+            if (cleaned.Length == 0)
+                continue;
             if (builder.Length > 0)
                 builder.Append(' ');
-            builder.Append(StripBareUserInfo(rawToken));
+            builder.Append(cleaned);
         }
 
         return builder.ToString();
+    }
+
+    /// <summary>
+    /// Collapses runs of Unicode whitespace (other than the plain space
+    /// tokens are already split on) to single spaces and trims them —
+    /// benign glued-Unicode phrases are normalised, never dropped (#369).
+    /// </summary>
+    private static string NormalizeUnicodeWhitespace(string text)
+    {
+        if (text.Length == 0)
+            return text;
+        var builder = new StringBuilder(text.Length);
+        var inRun = false;
+        foreach (var c in text)
+        {
+            if (c != ' ' && char.IsWhiteSpace(c))
+            {
+                if (!inRun && builder.Length > 0)
+                    builder.Append(' ');
+                inRun = true;
+            }
+            else
+            {
+                builder.Append(c);
+                inRun = false;
+            }
+        }
+
+        return builder.ToString().TrimEnd(' ');
+    }
+
+    /// <summary>
+    /// True when the token contains a \uXXXX escape for a letter/digit/
+    /// '_'-style key character, directly or after up to three percent
+    /// passes revealing one ("tok\u0065n", "tok%5Cu0065n", #369) — the
+    /// bounded recognition budget shared with <see cref="DecodeEscapesBounded"/>.
+    /// </summary>
+    private static bool HasUnicodeEscapeLetter(string token)
+    {
+        var stage = token;
+        for (var pass = 0; pass < 4; pass++)
+        {
+            if (DecodeUnicodeEscapes(stage) != stage)
+                return true;
+            if (!stage.Contains('%'))
+                return false;
+            var next = DecodePercentEscapes(stage);
+            if (next == stage)
+                return false;
+            stage = next;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -322,7 +455,7 @@ public static class ReasonPhraseScrubber
             if (core.Length == 0)
                 continue;
 
-            if (IsAuthScheme(DecodePercentEscapesBounded(core)))
+            if (IsAuthScheme(DecodeEscapesBounded(core)))
             {
                 drop = true;
                 if (s == lastNonEmpty)
@@ -468,6 +601,16 @@ public static class ReasonPhraseScrubber
     {
         if (text[index] is ';' or '&' or ',')
             return 1;
+        // Glued Unicode whitespace inside a token is a segment delimiter
+        // like "%20" (issue #369; NBSP is normalised to a plain space in
+        // ScrubBareCredentials before tokenising, so it never reaches here).
+        if (text[index] != ' ' && char.IsWhiteSpace(text[index]))
+            return 1;
+        // \uXXXX escapes for ';'/'&'/',', and for whitespace, delimit the
+        // same way (issue #369), incl. percent-encoded-backslash forms.
+        int unicodeLength = UnicodeEscapeLengthAt(text, index, out var decoded);
+        if (unicodeLength > 0 && (decoded is ';' or '&' or ',' || char.IsWhiteSpace(decoded)))
+            return unicodeLength;
         if (text[index] != '%')
             return 0;
         int length = EncodedEscapeLengthAt(text, index, "3B");
@@ -525,7 +668,114 @@ public static class ReasonPhraseScrubber
             length = EncodedEscapeLengthAt(text, index, "3B");
         if (length == 0)
             length = EncodedEscapeLengthAt(text, index, "2C");
+        if (length == 0)
+        {
+            // \uXXXX separator escapes (issue #369), incl. the
+            // percent-encoded-backslash "%5CuXXXX" ladder forms.
+            int unicodeLength = UnicodeEscapeLengthAt(text, index, out var decoded);
+            if (unicodeLength > 0 && decoded is '=' or ':' or ';' or ',')
+                length = unicodeLength;
+        }
+
         return length;
+    }
+
+    /// <summary>
+    /// Length of a \uXXXX escape at <paramref name="index"/> decoding to
+    /// <paramref name="decoded"/> (issue #369): 6 for the literal
+    /// "\uXXXX" form (either hex case, 'u'/'U'), or 8/10/12/14 for the
+    /// percent-encoded-backslash forms ("%5CuXXXX", "%255CuXXXX",
+    /// "%25255CuXXXX", "%2525255CuXXXX" — the same quadruple bound as
+    /// the percent ladder); 0 when there is none or the hex is invalid.
+    /// Quintuple-and-beyond backslash encodings never match.
+    /// </summary>
+    private static int UnicodeEscapeLengthAt(string text, int index, out char decoded)
+    {
+        decoded = '\0';
+        if (index + 5 < text.Length && text[index] == '\\' &&
+            (text[index + 1] is 'u' or 'U') &&
+            Uri.IsHexDigit(text[index + 2]) && Uri.IsHexDigit(text[index + 3]) &&
+            Uri.IsHexDigit(text[index + 4]) && Uri.IsHexDigit(text[index + 5]))
+        {
+            decoded = (char)Convert.ToInt32(text.Substring(index + 2, 4), 16);
+            return 6;
+        }
+
+        if (text[index] != '%')
+            return 0;
+        // Percent-encoded backslash: "%" + "25"×extra + "5C", then "uXXXX".
+        for (int extra = 3; extra >= 0; extra--)
+        {
+            int length = 3 + 2 * extra + 5;
+            if (index + length > text.Length)
+                continue;
+            var ok = true;
+            for (int k = 0; k < extra && ok; k++)
+                ok = text[index + 1 + 2 * k] == '2' && text[index + 2 + 2 * k] == '5';
+            if (!ok)
+                continue;
+            int slash = index + 1 + 2 * extra;
+            if (text[slash] != '5' || text[slash + 1] is not ('C' or 'c') ||
+                text[slash + 2] is not ('u' or 'U') ||
+                !Uri.IsHexDigit(text[slash + 3]) || !Uri.IsHexDigit(text[slash + 4]) ||
+                !Uri.IsHexDigit(text[slash + 5]) || !Uri.IsHexDigit(text[slash + 6]))
+                continue;
+            decoded = (char)Convert.ToInt32(text.Substring(slash + 3, 4), 16);
+            return length;
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// Length of a percent-encoded UTF-8 Unicode-whitespace sequence at
+    /// <paramref name="index"/> (issue #369): "%C2%A0" (NBSP), "%C2%85"
+    /// (NEL) and the "%E2%80%80"-style U+2000–U+200A/U+2028/U+2029/U+202F,
+    /// "%E2%81%9F" (U+205F), "%E3%80%80" (U+3000) and "%E1%9A%80" (U+1680)
+    /// forms, each byte re-encoded to the same quadruple bound
+    /// ("%25C2%25A0" … "%252525C2%252525A0"); 0 otherwise. Recognition
+    /// only — benign encoded text is never rewritten.
+    /// </summary>
+    private static int EncodedUtf8WhitespaceLengthAt(string text, int index)
+    {
+        // UTF-8 byte sequences decoding (as chars) to Unicode whitespace.
+        ReadOnlySpan<string> sequences =
+        [
+            "C285", "C2A0",
+            "E19A80",
+            "E28080", "E28081", "E28082", "E28083", "E28084", "E28085",
+            "E28086", "E28087", "E28088", "E28089", "E2808A", "E280A8",
+            "E280A9", "E280AF", "E2819F", "E38080",
+        ];
+        for (int extra = 3; extra >= 0; extra--)
+        {
+            foreach (var sequence in sequences)
+            {
+                int byteCount = sequence.Length / 2;
+                int perByte = 3 + 2 * extra;
+                int length = byteCount * perByte;
+                if (index + length > text.Length)
+                    continue;
+                var ok = true;
+                for (int b = 0; b < byteCount && ok; b++)
+                {
+                    int at = index + b * perByte;
+                    if (text[at] != '%')
+                        ok = false;
+                    for (int k = 0; k < extra && ok; k++)
+                        ok = text[at + 1 + 2 * k] == '2' && text[at + 2 + 2 * k] == '5';
+                    if (!ok)
+                        break;
+                    int codeAt = at + 1 + 2 * extra;
+                    ok = text.AsSpan(codeAt, 2).Equals(sequence.AsSpan(2 * b, 2), StringComparison.OrdinalIgnoreCase);
+                }
+
+                if (ok)
+                    return length;
+            }
+        }
+
+        return 0;
     }
 
     /// <summary>
@@ -538,6 +788,17 @@ public static class ReasonPhraseScrubber
     /// </summary>
     private static int EncodedWhitespaceLengthAt(string text, int index)
     {
+        // Literal glued Unicode whitespace (issue #369) and \uXXXX
+        // escapes decoding to whitespace ("\u0020", "\u0009", "\u00A0",
+        // "\u2003", …), incl. percent-encoded-backslash forms.
+        if (text[index] != ' ' && char.IsWhiteSpace(text[index]))
+            return 1;
+        int unicodeLength = UnicodeEscapeLengthAt(text, index, out var decoded);
+        if (unicodeLength > 0 && char.IsWhiteSpace(decoded))
+            return unicodeLength;
+        int utf8Length = EncodedUtf8WhitespaceLengthAt(text, index);
+        if (utf8Length > 0)
+            return utf8Length;
         if (index + 8 < text.Length && text[index] == '%' &&
             text.AsSpan(index + 1, 2).Equals("25", StringComparison.OrdinalIgnoreCase) &&
             text.AsSpan(index + 3, 2).Equals("25", StringComparison.OrdinalIgnoreCase) &&
@@ -720,6 +981,18 @@ public static class ReasonPhraseScrubber
         AddAll("%25253A", 7);
         AddAll("%2525253D", 9);
         AddAll("%2525253A", 9);
+        // \uXXXX separator escapes (issue #369), either hex case, incl.
+        // the percent-encoded-backslash ladder to the same bound.
+        AddAll("\\u003D", 6);
+        AddAll("\\u003A", 6);
+        AddAll("%5Cu003D", 8);
+        AddAll("%5Cu003A", 8);
+        AddAll("%255Cu003D", 10);
+        AddAll("%255Cu003A", 10);
+        AddAll("%25255Cu003D", 12);
+        AddAll("%25255Cu003A", 12);
+        AddAll("%2525255Cu003D", 14);
+        AddAll("%2525255Cu003A", 14);
         separators.Sort((a, b) => a.Index != b.Index ? a.Index.CompareTo(b.Index) : b.Length.CompareTo(a.Length));
         return separators;
     }
@@ -737,7 +1010,7 @@ public static class ReasonPhraseScrubber
     /// </summary>
     private static string ExtractPrecedingKey(string segment, int index)
     {
-        var decoded = DecodePercentEscapesBounded(segment[..index]);
+        var decoded = DecodeEscapesBounded(segment[..index]);
         int end = decoded.Length;
         while (end > 0 &&
                !(char.IsLetterOrDigit(decoded[end - 1]) || decoded[end - 1] is '_' or '-' or '.'))
@@ -791,7 +1064,7 @@ public static class ReasonPhraseScrubber
         if (tail.Length == 0)
             return false;
 
-        var decodedTail = DecodePercentEscapesBounded(tail);
+        var decodedTail = DecodeEscapesBounded(tail);
         foreach (var c in decodedTail)
         {
             if (!(char.IsLetterOrDigit(c) || c is '_' or '-' or '.'))
@@ -866,7 +1139,7 @@ public static class ReasonPhraseScrubber
     /// </summary>
     private static string ExtractKey(string text)
     {
-        var decoded = DecodePercentEscapesBounded(text);
+        var decoded = DecodeEscapesBounded(text);
         int start = 0;
         while (start < decoded.Length &&
                !(char.IsLetterOrDigit(decoded[start]) || decoded[start] is '_' or '-' or '.'))
@@ -1065,42 +1338,24 @@ public static class ReasonPhraseScrubber
             break;
         }
 
-        return IsAuthScheme(DecodePercentEscapesBounded(core));
+        return IsAuthScheme(DecodeEscapesBounded(core));
     }
 
     /// <summary>
-    /// Length (3, 5, 7 or 9) of the encoded separator (punctuation or
-    /// whitespace, single-, double-, triple- or quadruple-encoded, #307)
-    /// a string ends with; 0 if none.
+    /// Length of the encoded separator (punctuation or whitespace,
+    /// single- through quadruple-encoded, #307; \uXXXX and UTF-8
+    /// Unicode-whitespace forms, #369) a string ends with; 0 if none.
+    /// Tries suffix lengths longest-first (up to the longest possible
+    /// unit, 27) and requires an exact unit match at that position.
     /// </summary>
     private static int TrailingEncodedSeparatorLength(string core)
     {
-        if (core.Length >= 9)
+        for (int length = Math.Min(core.Length, 27); length >= 1; length--)
         {
-            if (EncodedPunctuationSeparatorLengthAt(core, core.Length - 9) == 9 ||
-                EncodedWhitespaceLengthAt(core, core.Length - 9) == 9)
-                return 9;
-        }
-
-        if (core.Length >= 7)
-        {
-            if (EncodedPunctuationSeparatorLengthAt(core, core.Length - 7) == 7 ||
-                EncodedWhitespaceLengthAt(core, core.Length - 7) == 7)
-                return 7;
-        }
-
-        if (core.Length >= 5)
-        {
-            if (EncodedPunctuationSeparatorLengthAt(core, core.Length - 5) == 5 ||
-                EncodedWhitespaceLengthAt(core, core.Length - 5) == 5)
-                return 5;
-        }
-
-        if (core.Length >= 3)
-        {
-            if (EncodedPunctuationSeparatorLengthAt(core, core.Length - 3) == 3 ||
-                EncodedWhitespaceLengthAt(core, core.Length - 3) == 3)
-                return 3;
+            int at = core.Length - length;
+            if (EncodedPunctuationSeparatorLengthAt(core, at) == length ||
+                EncodedWhitespaceLengthAt(core, at) == length)
+                return length;
         }
 
         return 0;
@@ -1175,35 +1430,70 @@ public static class ReasonPhraseScrubber
         => text.Trim('"', '\'', '(', ')', '<', '>', '[', ']', '{', '}');
 
     /// <summary>
-    /// Bounded repeated percent-decoding for name/scheme recognition
-    /// (issue #350): up to four single-decode passes over
-    /// <see cref="DecodePercentEscapes"/>, so single- ("%XX"),
-    /// double- ("%25XX"), triple- ("%2525XX") and quadruple-
-    /// ("%252525XX") encoded letters/underscore inside a sensitive key
-    /// name or auth scheme are recognised ("t%256Fken" → "token",
-    /// "Bear%65r" → "Bearer", "api%255Fkey" → "api_key") — the same
-    /// quadruple bound the separator logic uses (#307), pinned from
-    /// both sides in ReasonPhraseScrubbing350Tests. There is no
-    /// unbounded decode loop: quintuple-encoded-and-beyond forms stay
-    /// (partially) encoded after four passes and therefore
-    /// unrecognised, the accepted-risk bound. Recognition-only —
-    /// never used to build output, so benign text that merely
-    /// contains encoded text passes through byte-identical.
+    /// Bounded repeated percent- and \u-decoding for name/scheme
+    /// recognition (issues #350/#369): up to four decode operations in
+    /// total, each a single pass of <see cref="DecodePercentEscapes"/>
+    /// (while '%' escapes remain) or <see cref="DecodeUnicodeEscapes"/>
+    /// (once percent-stable), so single- ("%XX"), double- ("%25XX"),
+    /// triple- ("%2525XX") and quadruple- ("%252525XX") encoded
+    /// letters/underscore inside a sensitive key name or auth scheme
+    /// are recognised ("t%256Fken" → "token", "Bear%65r" → "Bearer",
+    /// "api%255Fkey" → "api_key") — the same quadruple bound the
+    /// separator logic uses (#307), pinned from both sides in
+    /// ReasonPhraseScrubbing350Tests — and \uXXXX-escaped letters are
+    /// recognised the same way ("Bear\u0065r" → "Bearer",
+    /// "tok\u0065n" → "token", "api\u005Fkey" → "api_key", incl. the
+    /// percent-encoded-backslash "%5Cu0065" form within the budget).
+    /// There is no unbounded decode loop: quintuple-encoded-and-beyond
+    /// forms stay (partially) encoded after four operations and
+    /// therefore unrecognised, the accepted-risk bound.
+    /// Recognition-only — never used to build output, so benign text
+    /// that merely contains encoded text passes through byte-identical.
     /// </summary>
-    private static string DecodePercentEscapesBounded(string text)
+    private static string DecodeEscapesBounded(string text)
     {
         var decoded = text;
-        for (var pass = 0; pass < 4; pass++)
+        for (var op = 0; op < 4; op++)
         {
-            if (!decoded.Contains('%'))
-                break;
             var next = DecodePercentEscapes(decoded);
+            if (next == decoded)
+                next = DecodeUnicodeEscapes(decoded);
             if (next == decoded)
                 break; // only invalid escapes left; they stay as-is
             decoded = next;
         }
 
         return decoded;
+    }
+
+    /// <summary>
+    /// Decodes "\uXXXX" escapes (either hex case; only used to recognise
+    /// credential names/schemes, never to build output). Invalid
+    /// escapes are left as-is; this never throws on untrusted text.
+    /// </summary>
+    private static string DecodeUnicodeEscapes(string text)
+    {
+        if (!text.Contains('\\'))
+            return text;
+
+        var builder = new StringBuilder(text.Length);
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '\\' && i + 5 < text.Length &&
+                (text[i + 1] is 'u' or 'U') &&
+                Uri.IsHexDigit(text[i + 2]) && Uri.IsHexDigit(text[i + 3]) &&
+                Uri.IsHexDigit(text[i + 4]) && Uri.IsHexDigit(text[i + 5]))
+            {
+                builder.Append((char)Convert.ToInt32(text.Substring(i + 2, 4), 16));
+                i += 5;
+            }
+            else
+            {
+                builder.Append(text[i]);
+            }
+        }
+
+        return builder.ToString();
     }
 
     /// <summary>
@@ -1240,7 +1530,20 @@ public static class ReasonPhraseScrubber
         if (token.Contains("://", StringComparison.Ordinal))
             return token; // scheme URLs are already scrubbed by ScrubUrlTokens
 
+        // Encoded '@' ("%40" up to quadruple, issue #369) is the
+        // userinfo delimiter exactly like the literal '@'.
         int at = token.IndexOf('@');
+        int atLength = at >= 0 ? 1 : 0;
+        foreach (var (form, length) in new[] { ("%40", 3), ("%2540", 5), ("%252540", 7), ("%25252540", 9) })
+        {
+            int candidate = token.IndexOf(form, StringComparison.OrdinalIgnoreCase);
+            if (candidate >= 0 && (at < 0 || candidate < at))
+            {
+                at = candidate;
+                atLength = length;
+            }
+        }
+
         if (at < 0)
             return token;
         int colon = token.IndexOf(':');
@@ -1254,9 +1557,20 @@ public static class ReasonPhraseScrubber
         int quadrupleEncodedColon = token.IndexOf("%2525253A", StringComparison.OrdinalIgnoreCase);
         if (quadrupleEncodedColon >= 0 && (encodedColon < 0 || quadrupleEncodedColon < encodedColon))
             encodedColon = quadrupleEncodedColon;
+        // \u003A colon escapes (issue #369), incl. the "%5Cu003A" ladder.
+        foreach (var form in new[]
+                 {
+                     "\\u003A", "%5Cu003A", "%255Cu003A", "%25255Cu003A", "%2525255Cu003A",
+                 })
+        {
+            int candidate = token.IndexOf(form, StringComparison.OrdinalIgnoreCase);
+            if (candidate >= 0 && (encodedColon < 0 || candidate < encodedColon))
+                encodedColon = candidate;
+        }
+
         int separator = colon < 0 ? encodedColon
             : encodedColon < 0 ? colon
             : Math.Min(colon, encodedColon);
-        return separator >= 0 && separator < at ? token[(at + 1)..] : token;
+        return separator >= 0 && separator < at ? token[(at + atLength)..] : token;
     }
 }
