@@ -143,7 +143,7 @@ The trigger call sites sit inside the same event handlers that produce the chat 
 
 ### Uploads and de-duplication
 
-`SoundService.UploadSoundAsync` validates the extension (.wav/.mp3/.ogg/.m4a), then copies the file into the sounds folder, renaming on collision (SoundService.cs:49-83):
+`SoundService.UploadSoundAsync` validates the extension (.wav/.mp3/.ogg/.m4a), then copies the file into the sounds folder, renaming on collision (SoundService.cs:164-223):
 
 Every name that reaches the file system — upload, delete, play, exists — goes through the central `ResolveSoundPath`, which accepts plain file names only (rejects empty/rooted names, any `/` or `\` separator, `:` volume separators and `.`/`..`) and verifies the resolved full path stays inside the sounds directory. This matters because names can come from imported workflow content (a `play_sound` block's variable-substituted `SoundName`): previously `../` traversal or a rooted path escaped the library entirely. Each API keeps its existing failure mode for a rejected name — upload throws `ArgumentException`, delete/exists return `false`, play logs and returns without broadcasting. The resolver also rejects pure dot/space aliases (`...`, `.. `, `. `) that path normalisation collapses onto the sounds directory itself, and any existing symlink/junction entry in the library whose final link target lies outside it (chains, relative and dangling links, and targets passing through intermediate directory links all resolved component-wise) — so a planted link cannot make any caller follow it out; links ending inside and plain non-existent names (new uploads) keep resolving as before. During upload de-duplication, a suffix candidate whose existing entry is such an escaping link resolves to `null` and is skipped as unusable (bounded at 100 attempts, then `ArgumentException` for the requested name) (#106).
 
@@ -151,8 +151,10 @@ Every name that reaches the file system — upload, delete, play, exists — goe
 // If file exists, append number to avoid overwrite
 if (File.Exists(destPath))
 {
+    var requestedFileName = fileName;
     var nameWithoutExt = Path.GetFileNameWithoutExtension(fileName);
     var extension = Path.GetExtension(fileName);
+    var foundCandidate = false;
     // Bounded (MaxDedupeAttempts = 100). A candidate that resolves to null
     // (e.g. a planted escaping symlink/junction at that name, #106) is
     // skipped as unusable; if no candidate resolves, upload throws
@@ -168,9 +170,16 @@ if (File.Exists(destPath))
 
         fileName = candidateFileName;
         destPath = candidatePath;
+        foundCandidate = true;
         break;
     }
-    // (no usable candidate found -> ArgumentException, see SoundService.cs)
+
+    if (!foundCandidate)
+    {
+        throw new ArgumentException(
+            $"Invalid sound file name: '{requestedFileName}'. Sound names must be plain file names inside the sounds library.",
+            nameof(fileName));
+    }
 }
 await Task.Run(() => File.Copy(sourceFilePath, destPath));
 ```
@@ -179,7 +188,7 @@ await Task.Run(() => File.Copy(sourceFilePath, destPath));
 
 ### Default sounds: checked, not shipped
 
-At profile load, `MainViewModel` calls `SoundService.InitializeDefaultSoundsAsync()` (MainViewModel.cs:233), which merely checks for five conventional file names and logs a warning for each missing one (SoundService.cs:202-227):
+At profile load, `MainViewModel` calls `SoundService.InitializeDefaultSoundsAsync()` (MainViewModel.cs:233), which merely checks for five conventional file names and logs a warning for each missing one (SoundService.cs:379-404):
 
 ```csharp
 var defaultSounds = new Dictionary<string, string>
@@ -239,7 +248,7 @@ var eventTypes = new[]
 ### The event-play pipeline
 
 ```csharp
-// SoundService.cs:108-139 (excerpt)
+// SoundService.cs:253-302 (excerpt)
 public async Task PlayEventSoundAsync(string eventType, string platform)
 {
     var settings = await GetAudioSettingsAsync();
@@ -254,7 +263,7 @@ public async Task PlayEventSoundAsync(string eventType, string platform)
     var eventVolume = await GetEventVolumeAsync(eventType, platform);
     volume *= eventVolume;
 
-    await PlaySoundFileAsync(soundFile, volume);         // local SoundPlayer + WS broadcast
+    await PlaySoundFileAsync(soundFile, volume);         // local MediaPlayer + WS broadcast
 }
 ```
 
