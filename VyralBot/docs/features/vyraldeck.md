@@ -31,6 +31,15 @@ through PIN pairing.
 - Push channels: `config` (layout changed on either side), `state` (a platform
   went live/offline via `IStreamLiveRegistry`, plus a deduped 20s pump for the
   context keys), `press_result`, `pong`, `error`.
+- **Broadcast/close bounds (issue #392):** `BroadcastAsync` encodes the payload
+  to bytes once, then fans out concurrently with a per-client 2s timeout
+  covering both the send-lock (`_sendLock`) wait and the socket send. A
+  timeout or fault is logged (Warning) per client and the client is evicted
+  (removed from the set, socket aborted/disposed best-effort) so later
+  broadcasts don't repay its timeout — the same shape as the `/audio-ws`
+  broadcast (#365/#380). `StopAsync` closes clients concurrently and each
+  close is bounded the same way (abort/dispose on timeout), so a stalled
+  phone can no longer hang state pushes or shutdown.
 - **Stream-context keys:** the state map also carries optional strings the
   mobile app renders as status chips — `nowPlaying` (current song-request
   title via `ISongRequestService.GetCurrentSongRequestAsync`), `uptimeText`
@@ -121,5 +130,7 @@ reuses the socket and drops it on any failure so the next press reconnects.
 
 ## Tests
 - Desktop: `tests/VyralBot.UI.Tests/StreamDeckServiceTests.cs` (URI-action
-  store: scheme allowlist enforcement, upsert/delete, trigger dispatch).
+  store: scheme allowlist enforcement, upsert/delete, trigger dispatch);
+  `Issue392DeckServerBroadcastStallTests.cs` (bounded/evicting broadcast and
+  close with stalled/faulting fake sockets).
 - Mobile: `mobile/vyral_deck/test/widget_test.dart` (`flutter test`).

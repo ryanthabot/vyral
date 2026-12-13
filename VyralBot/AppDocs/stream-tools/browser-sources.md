@@ -160,10 +160,10 @@ Both widgets need the embedded web server running (same prerequisite as the audi
 
 One in-process ASP.NET Core (Kestrel) app, [WebServerService.cs](../../src/VyralBot.Api/Services/WebServerService.cs), hosts everything browser-facing:
 
-- `StartAsync(port = 5000)` builds a `WebApplication` bound to **localhost only** via `ListenLocalhost` (WebServerService.cs:301-304) — the server is never directly reachable from the network.
-- It pulls shared services (`IEventBus`, `ILoggerFactory`) from the parent WPF DI container (WebServerService.cs:309-310) so web and UI see the same event stream.
-- `UseStaticFiles()` serves everything under `wwwroot` — that is `audio.html`, `deathcounter.html`, `leaderboard.html` and the `/sounds/*` directory (WebServerService.cs:404-414).
-- A minimal-API endpoint maps `/audio-ws` (WebServerService.cs:424-503): it accepts WebSocket upgrades, tracks connected pages in a `ConcurrentDictionary`, and parks each socket in a receive loop until it closes. Nothing is ever read from the client.
+- `StartAsync(port = 5000)` builds a `WebApplication` bound to **localhost only** via `ListenLocalhost` (WebServerService.cs:315-318) — the server is never directly reachable from the network.
+- It pulls shared services (`IEventBus`, `ILoggerFactory`) from the parent WPF DI container (WebServerService.cs:323-324) so web and UI see the same event stream.
+- `UseStaticFiles()` serves everything under `wwwroot` — that is `audio.html`, `deathcounter.html`, `leaderboard.html` and the `/sounds/*` directory (WebServerService.cs:418-428).
+- A minimal-API endpoint maps `/audio-ws` (WebServerService.cs:438-534): it accepts WebSocket upgrades, tracks connected pages in a `ConcurrentDictionary` (with a second dictionary of per-client send gates, issue #393), and parks each socket in a receive loop until it closes. Nothing is ever read from the client.
 - The server is started by `WebhookCoordinatorService` (and the ngrok setup wizards) using the port from `WebServerSettings` (default 5000). See [Web Server architecture](../architecture/web-server.md).
 
 The overlay widgets' read endpoints are MVC controllers on the same host, all loopback-only and read-only (hence outside the Bearer-gated Control API):
@@ -186,7 +186,7 @@ public static class AudioWebSocketBroadcaster
 }
 ```
 
-When Kestrel starts, `WebServerService` installs its fan-out lambda (kept in `_audioBroadcast` and assigned to `AudioWebSocketBroadcaster.BroadcastAsync`) into that delegate, so it sends the string as a text frame to every connected `/audio-ws` socket (WebServerService.cs:509-558). The payload is encoded once per broadcast, and each client's send is bounded (2 s timeout, per-client fault handling, issue #365) — a stalled browser source is logged and skipped instead of hanging every sound play or faulting the sends to the other clients. A client whose send times out or faults is also evicted from the broadcast set (issue #380: thread-safe removal, then best-effort `Abort()`/`Dispose()` by the removal winner), so later broadcasts skip it immediately instead of paying the 2 s stall again; healthy clients are unaffected and an evicted client is never resurrected. When `SoundService.PlaySoundFileAsync` wants to play a sound browser-side, it serializes an anonymous camelCase `{type, sound, volume}` payload to JSON, snapshots the delegate once, and invokes the snapshot (SoundService.cs:355-383). If the web server is not running, the snapshot is null and a warning is logged.
+When Kestrel starts, `WebServerService` installs its fan-out lambda (kept in `_audioBroadcast` and assigned to `AudioWebSocketBroadcaster.BroadcastAsync`) into that delegate, so it sends the string as a text frame to every connected `/audio-ws` socket (WebServerService.cs:540-638). The payload is encoded once per broadcast, and each client's send is bounded (2 s timeout, per-client fault handling, issue #365) — a stalled browser source is logged and skipped instead of hanging every sound play or faulting the sends to the other clients. Sends are serialized per client through a per-socket send gate (issue #393): broadcasts arrive from independent concurrent paths and a WebSocket allows only one outstanding `SendAsync`, so without the gate a racing broadcast's outstanding-send `InvalidOperationException` was misread as a dead socket. A client whose send times out or faults (other than that outstanding-send concurrency fault, which drops only the frame) is also evicted from the broadcast set (issue #380: thread-safe removal, then best-effort `Abort()`/`Dispose()` by the removal winner), so later broadcasts skip it immediately instead of paying the 2 s stall again; healthy clients are unaffected and an evicted client is never resurrected. When `SoundService.PlaySoundFileAsync` wants to play a sound browser-side, it serializes an anonymous camelCase `{type, sound, volume}` payload to JSON, snapshots the delegate once, and invokes the snapshot (SoundService.cs:355-383). If the web server is not running, the snapshot is null and a warning is logged.
 
 ### The page itself
 
@@ -304,7 +304,7 @@ var payload = new
 ### How Kestrel wires the broadcast
 
 ```csharp
-// src/VyralBot.Api/Services/WebServerService.cs:424-558 (excerpt)
+// src/VyralBot.Api/Services/WebServerService.cs:438-638 (excerpt)
 var audioClients = new ConcurrentDictionary<System.Net.WebSockets.WebSocket, bool>();
 _app.Map("/audio-ws", async context =>
 {
@@ -325,15 +325,27 @@ broadcast = async (string message) =>
         .Where(ws => ws.State == WebSocketState.Open)
         .Select(async ws =>
         {
-            // Per-client 2s send timeout + fault handling (#365): a stalled
-            // or faulting socket is logged and skipped, never hangs or
-            // faults the sends to the remaining clients. Since #380 it is
-            // also evicted (removed from audioClients, Abort/Dispose
-            // best-effort) so later broadcasts don't pay the stall again.
-            using var sendCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            try { await ws.SendAsync(segment, WebSocketMessageType.Text, true, sendCts.Token); }
-            catch (OperationCanceledException ex) { /* log warning: timed out; evict */ }
-            catch (Exception ex) { /* log warning: send failed; evict */ }
+            // Per-client send gate (#393) serializes sends on this socket:
+            // a WebSocket allows one outstanding SendAsync, so racing
+            // broadcasts must queue here instead of faulting each other.
+            var sendGate = audioSendGates.GetOrAdd(ws, static _ => new SemaphoreSlim(1, 1));
+            await sendGate.WaitAsync();
+            try
+            {
+                // Per-client 2s send timeout + fault handling (#365): a stalled
+                // or faulting socket is logged and skipped, never hangs or
+                // faults the sends to the remaining clients. Since #380 it is
+                // also evicted (removed from audioClients, Abort/Dispose
+                // best-effort) so later broadcasts don't pay the stall again —
+                // except the outstanding-send concurrency fault (#393),
+                // which drops only this frame and keeps the healthy client.
+                using var sendCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                try { await ws.SendAsync(segment, WebSocketMessageType.Text, true, sendCts.Token); }
+                catch (OperationCanceledException ex) { /* log warning: timed out; evict */ }
+                catch (InvalidOperationException ex) when (IsOutstandingSendFault(ex)) { /* log warning: raced send; drop frame, keep client */ }
+                catch (Exception ex) { /* log warning: send failed; evict */ }
+            }
+            finally { sendGate.Release(); }
         });
     await Task.WhenAll(tasks);
 };
