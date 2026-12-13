@@ -4,8 +4,10 @@ File: `VyralBot/src/VyralBot.Core/Services/Security/ReasonPhraseScrubber.cs`
 (issue #189, follow-up to #178/#161; percent-encoded-space separators
 added by issue #204; `%0B`/`%0C` and double-encoded separators added by
 issue #234; repeated separator runs and triple-encoded separators added
-by issue #250; glued separator runs added by issue #328; shared lights
-failure-text scrubbing built on it by issues
+by issue #250; quadruple-encoded separators and the pinned
+quintuple-and-beyond accepted-risk bound added by issue #307; glued
+separator runs added by issue #328; shared lights failure-text
+scrubbing built on it by issues
 #216/#249; source-audit bypass hardening — raw-string holes and
 whitespace-split member access — by issue #293).
 
@@ -43,8 +45,10 @@ with **any** separator — `=`, `:`, `;`, `,` glued to the value or spaced
 around it (`token = …`, `token: …`), the percent-encoded forms (`%3D`,
 `%3A`, `%3B`, `%2C`, either hex case, including percent-encoded characters in
 the name itself, e.g. `access%5Ftoken`), their double-encoded forms
-(`%253D`, `%253A`, `%253B`, `%252C`, #234) and triple-encoded forms
-(`%25253D`, `%25253A`, `%25253B`, `%25252C`, #250), segment-glued forms
+(`%253D`, `%253A`, `%253B`, `%252C`, #234), triple-encoded forms
+(`%25253D`, `%25253A`, `%25253B`, `%25252C`, #250) and quadruple-encoded
+forms (`%2525253D`, `%2525253A`, `%2525253B`, `%2525252C`, #307),
+segment-glued forms
 (`token;VALUE`), and quoted values (`token:"…"`, `"token":"…"`). A bare
 sensitive word with no separator is **not** dropped (`Token Expired`,
 `Key Not Found` pass through), and neither is a benign colon
@@ -88,8 +92,29 @@ after a bare sensitive key, after an auth scheme, or in the #205
 empty-assignment skip continuation) is one separator, so the spaced value
 after it is dropped. The decode step stays bounded (recognised escape
 lengths are 3, 5 or 7 chars; there is no decode loop), so quadruple-encoded
-forms stay untouched, and encoded separators between non-sensitive words
-(`Bad%252520Request`, `Bad%3D%3DRequest`) are left unchanged.
+forms stayed untouched at that point, and encoded separators between
+non-sensitive words (`Bad%252520Request`, `Bad%3D%3DRequest`) are left
+unchanged.
+
+Issue #307 extends the bound one further level — three extra
+re-encoding layers in total, recognised escape lengths 3, 5, 7 or 9
+chars — after a held review finding that the sensitive-key
+quadruple-encoded shapes (`token%2525253D…`, `token%25252520…`,
+`Bearer%25252520…`) leaked their value with the bound documented only
+in a code comment. The quadruple-encoded forms
+(`%25252520`/`%25252509`/`%2525250B`/`%2525250C` for whitespace,
+`%2525253D`/`%2525253A`/`%2525253B`/`%2525252C` for punctuation) now
+delimit (segment splitting), stand alone as one repeated/mixed
+separator run, lead a spaced value, and wrap a bare auth scheme exactly
+like their shorter-encoded forms, at every recognition site. The new
+cap is quintuple-encoded-and-beyond (`%25252525XX`): still bounded by
+construction with no decode loop, so those forms stay untouched even
+next to a sensitive key — an accepted-risk bound now pinned from both
+sides in tests (quadruple redacted, quintuple pass-through asserted),
+so extending or shrinking the bound signals in the test suite instead
+of silently changing security behaviour. Encoded separators between
+non-sensitive words at any depth (`Bad%25252520Request`,
+`Bad%2525252520Request`) are still left unchanged.
 
 Issue #328 closes the glued form of that run: a separator run attached to
 the sensitive name itself (`token== …`, `token:= …`, `token:: …`,
@@ -181,7 +206,17 @@ while literal raw text mentioning the property is not.
   (`%252520`-style whitespace, `%25253D`-style punctuation; glued, spaced,
   standalone, leading, #205 continuation) redacted with trailing-word
   preservation; benign repeated/triple-encoded and quadruple-encoded
-  (beyond the bound) phrases between non-sensitive words unchanged.
+  phrases between non-sensitive words unchanged.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing307Tests.cs` — #307 direct
+  helper tests: quadruple-encoded separators (`%25252520`-style
+  whitespace incl. `%0B`/`%0C`, `%2525253D`-style punctuation incl.
+  `;`/`,`) glued to a sensitive key / auth scheme, standalone and
+  leading, repeated/mixed runs, and the #205 continuation redacted with
+  trailing-word preservation (started as the reproduction probe: all
+  cases leaked before the fix); quintuple-encoded-and-beyond forms
+  pinned as the accepted-risk bound — pass-through asserted unchanged
+  (sensitive-key and benign) with the bounded-decode rationale recorded
+  in the test, so any future bound change signals here.
 - `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing328Tests.cs` — #328 direct
   helper tests: glued separator runs (`token== …`, `token:= …`) and mixed
   literal/encoded runs with spaced or glued values redacted, runs spanning
