@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using VyralBot.Data.Entities;
 using VyralBot.Workflows.Models;
 
@@ -37,7 +39,7 @@ public static class FlowCommandRowBuilder
         var now = DateTime.UtcNow;
         return new Command
         {
-            Id = Guid.NewGuid().ToString("N"),
+            Id = DeterministicRowId(workflow),
             Name = workflow.Trigger!.CommandName!.Trim(),
             Response = FirstResponseText(workflow),
             Permission = PermissionOption(workflow),
@@ -47,6 +49,28 @@ public static class FlowCommandRowBuilder
             CreatedAt = now,
             UpdatedAt = now
         };
+    }
+
+    /// <summary>
+    /// Stable row identity (issue #372): deterministic from the workflow id
+    /// (MD5 formatted as a GUID "N", the same scheme the flow editor uses
+    /// for component child workflow ids), so rebuilding the row on a
+    /// re-save — e.g. when the SourceCommandId link never persisted and
+    /// the name lookup misses — yields the SAME id and
+    /// <c>SaveCommandAsync</c>'s upsert-by-id updates the existing row
+    /// instead of inserting a duplicate. Different workflows keep
+    /// different ids; a workflow with no id yet falls back to its command
+    /// name (the name lookup in the editor still runs first, so a
+    /// same-named existing row is adopted rather than rebuilt).
+    /// </summary>
+    private static string DeterministicRowId(Workflow workflow)
+    {
+        var key = !string.IsNullOrWhiteSpace(workflow.Id)
+            ? workflow.Id.Trim()
+            : $"command:{workflow.Trigger!.CommandName!.Trim()}";
+        using var md5 = MD5.Create();
+        byte[] hash = md5.ComputeHash(Encoding.UTF8.GetBytes(key));
+        return new Guid(hash).ToString("N");
     }
 
     /// <summary>Response shown in the list: first send-message block text, else the description.</summary>

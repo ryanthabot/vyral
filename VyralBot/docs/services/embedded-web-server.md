@@ -60,7 +60,11 @@ on two ports are tracked and clear independently, an unrelated port
 starts freely, and an ephemeral predecessor (requested `0`) blocks its
 actual bound port rather than key `0`; the per-port tracking clear runs
 in a `finally` around the fault logging, so a throwing logger cannot
-strand tracked pending state. Port `0` binds an
+strand tracked pending state. Retry/reap (issue #372): the next
+lifecycle call also retries awaiting the tracked per-port disposals
+with a fresh shared bound (stop top / start before the per-port
+refusal) and reaps those that settle, so a disposal settled by the
+next restart attempt no longer refuses its port. Port `0` binds an
 ephemeral IPv4-loopback port atomically (`ListenLocalhost` rejects dynamic
 ports) and `Port` reports the bound port — callers must not probe-and-release
 a guessed free port instead (issue #194).

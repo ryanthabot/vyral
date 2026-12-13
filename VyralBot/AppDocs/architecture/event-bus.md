@@ -10,7 +10,7 @@
 - **Maximum 4 concurrent handlers** — a `SemaphoreSlim(4)` throttles how many handler invocations run at once (the class doc cites this as a project requirement).
 - **Single reader** — one background task drains the channel; writes are non-blocking.
 - **Exact-type matching** — subscriptions are keyed by the concrete CLR event type. Publishing a derived type does not trigger handlers registered for a base type (and vice versa), because dispatch looks up `typeof(TEvent)` passed at publish time in a `ConcurrentDictionary<Type, ...>`.
-- **One shared instance** — registered once as a DI singleton in the WPF host, and *pulled into the embedded Kestrel container* by `WebServerService` (`WebServerService.cs:309`). This is the reason a Kick webhook arriving over HTTP and a Twitch message arriving over WebSocket hit the exact same handlers with the same side effects.
+- **One shared instance** — registered once as a DI singleton in the WPF host, and *pulled into the embedded Kestrel container* by `WebServerService` (`WebServerService.cs:388`). This is the reason a Kick webhook arriving over HTTP and a Twitch message arriving over WebSocket hit the exact same handlers with the same side effects.
 
 Handler invocation is `DynamicInvoke` inside `Task.Run`, with per-handler exception isolation — one throwing handler does not kill the others, and the drain loop keeps running.
 

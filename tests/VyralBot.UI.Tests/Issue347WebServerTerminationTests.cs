@@ -446,7 +446,11 @@ public class Issue347WebServerTerminationTests
     // observed (issue #366 extracted the routine from the two per-site
     // awaits so the timeout/pending/fault behaviour is also pinned
     // behaviourally at both sites — see Issue366 tests; the original
-    // per-site "await app.DisposeAsync" shape is gone).
+    // per-site "await app.DisposeAsync" shape is gone). Issue #372 adds
+    // the reap retry on top of the same pending slot: the next
+    // lifecycle call (Stop top / Start before binding) re-awaits the
+    // tracked disposal with a fresh bound, pinned below alongside the
+    // routine checks.
     // ------------------------------------------------------------------
 
     [Fact]
@@ -466,6 +470,13 @@ public class Issue347WebServerTerminationTests
         var callSites = FindAll(source, "DisposeAppBoundedAsync(app,");
         Assert.True(callSites.Count >= 2,
             $"expected at least 2 DisposeAppBoundedAsync call sites (failed-start teardown + stop), found {callSites.Count}");
+
+        // Issue #372 reap retry: both lifecycle entries (Stop top and
+        // Start before binding/refusal) re-await the tracked pending
+        // disposal through ReapPendingHostDisposalAsync.
+        var reapSites = FindAll(source, "ReapPendingHostDisposalAsync().ConfigureAwait(false)");
+        Assert.True(reapSites.Count >= 2,
+            $"expected at least 2 ReapPendingHostDisposalAsync sites (stop + start), found {reapSites.Count}");
     }
 
     // ------------------------------------------------------------------

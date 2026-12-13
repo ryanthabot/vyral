@@ -59,15 +59,19 @@ public class WebServerService : IDisposable
     private int _generation;
     private bool _disposed;
     // Pending host disposals (issue #366, bugs-3; per-port since issue
-    // #377): when a bounded DisposeAsync times out, the abandoned
-    // disposal task is tracked here (under _stateLock) keyed by the
-    // (bound) port it may still hold, so its eventual fault is
-    // observed/logged and a same-port restart is refused honestly until
-    // it settles — instead of the previous fall-through to a clean
-    // 'stopped' with the fault unobserved. Keyed per port (issue #377
-    // def 1): a pending disposal on port A neither evicts nor blocks a
-    // pending disposal (or a start) on port B — the former single global
-    // slot lost A's tracking the moment B timed out too.
+    // #377; retry/reap added by issue #372): when a bounded
+    // DisposeAsync times out, the abandoned disposal task is tracked
+    // here (under _stateLock) keyed by the (bound) port it may still
+    // hold, so its eventual fault is observed/logged and a same-port
+    // restart is refused honestly until it settles — instead of the
+    // previous fall-through to a clean 'stopped' with the fault
+    // unobserved. Keyed per port (issue #377 def 1): a pending disposal
+    // on port A neither evicts nor blocks a pending disposal (or a
+    // start) on port B — the former single global slot lost A's
+    // tracking the moment B timed out too. The next lifecycle call
+    // under the gate (Stop/Start) also retries awaiting the tracked
+    // tasks with a fresh bound and reaps them when they complete
+    // (issue #372, ReapPendingHostDisposalAsync).
     private readonly Dictionary<int, Task> _pendingDisposals = new();
 
     public bool IsRunning => _isRunning;
@@ -202,6 +206,69 @@ public class WebServerService : IDisposable
         }
     }
 
+    // Retry/reap of the tracked pending disposals at the top of the next
+    // lifecycle call (issue #372, on the #366/#377 per-port pending
+    // slots): awaits the SAME abandoned tasks (the underlying disposals
+    // were never cancelled by their first bounds — only the waits were)
+    // under one fresh 5s bound for the whole snapshot. Returns false
+    // only on timeout, keeping the entries tracked for a later retry
+    // (the track-time continuations
+    // still reap/log each whenever it eventually completes, and
+    // StartAsync's per-port refusal then applies to whichever port is
+    // still pending).
+    private async Task<bool> ReapPendingHostDisposalAsync()
+    {
+        List<(int Port, Task Pending)> snapshot;
+        lock (_stateLock)
+        {
+            snapshot = _pendingDisposals.Select(entry => (entry.Key, entry.Value)).ToList();
+        }
+
+        if (snapshot.Count == 0)
+        {
+            return true;
+        }
+
+        try
+        {
+            await Task.WhenAll(snapshot.Select(entry => entry.Pending))
+                .WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning(
+                "Pending web server host disposal(s) still did not complete within timeout on retry — remain tracked for the next lifecycle call");
+            return false;
+        }
+        catch
+        {
+            // A fault observed by this await as well; the track-time
+            // continuation owns the fault log line, so no duplicate here.
+            // Entries that have not completed yet stay tracked below.
+        }
+
+        lock (_stateLock)
+        {
+            foreach (var (port, pending) in snapshot)
+            {
+                // Identity- and completion-guarded: only entries this
+                // reap actually observed settled are removed — a newer
+                // disposal tracked for the same port, or a still-running
+                // sibling when a fault short-circuited WhenAll, keeps
+                // its tracking.
+                if (pending.IsCompleted
+                    && _pendingDisposals.TryGetValue(port, out var tracked)
+                    && ReferenceEquals(tracked, pending))
+                {
+                    _pendingDisposals.Remove(port);
+                }
+            }
+        }
+
+        _logger.LogInformation("Reaped pending web server host disposal(s)");
+        return true;
+    }
+
     private async Task<bool> StartAsyncCore(int port)
     {
         // This generation's own handles, captured locally and used for
@@ -247,13 +314,25 @@ public class WebServerService : IDisposable
             return false;
         }
 
+        // Retry/reap pending host disposals from earlier timed-out
+        // teardowns before binding (issue #372, on the per-port slot):
+        // if this port's disposal completes now, the refusal below no
+        // longer applies and the port probe sees the released listener.
+        // Reap first, refuse second — the retry makes a settled-by-now
+        // disposal honestly startable instead of refused on a stale
+        // pending entry. (One shared bound for all tracked ports: a
+        // still-hung entry on another port costs this start that bound,
+        // then the per-port refusal below judges only this port.)
+        await ReapPendingHostDisposalAsync().ConfigureAwait(false);
+
         // Pending-disposal refusal (issue #366, bugs-3; per-port, bound-port
         // keyed since issue #377): a previous generation's timed-out host
         // disposal may still hold THIS port's listener (tracked under its
-        // bound port, so an ephemeral predecessor is keyed correctly).
-        // Report honest false rather than a misleading success (or a bind
-        // race against the not-yet-released socket). A pending disposal on
-        // any other port does not block this start.
+        // bound port, so an ephemeral predecessor is keyed correctly),
+        // even after the reap retry above. Report honest false rather than
+        // a misleading success (or a bind race against the not-yet-released
+        // socket). A pending disposal on any other port does not block
+        // this start.
         if (port != 0 && IsDisposalPendingForPort(port))
         {
             _logger.LogWarning(
@@ -691,12 +770,14 @@ public class WebServerService : IDisposable
 
             if (app != null)
             {
-                // Bounded (issue #347) and pending-tracked (issue #366):
-                // this teardown runs under the lifecycle gate, so a hung
-                // host disposal must not hold it forever; on timeout the
-                // abandoned disposal is tracked instead of vanishing —
-                // its eventual fault is observed/logged and a same-port
-                // restart is refused while it may still hold the listener.
+                // Bounded (issue #347) and pending-tracked (issues
+                // #366/#372): this teardown runs under the lifecycle
+                // gate, so a hung host disposal must not hold it forever;
+                // on timeout the abandoned disposal is tracked instead
+                // of vanishing — its eventual fault is observed/logged,
+                // a same-port restart is refused while it may still hold
+                // the listener, and the next lifecycle call retries/
+                // reaps it (ReapPendingHostDisposalAsync).
                 await DisposeAppBoundedAsync(app, port, "failed-start teardown").ConfigureAwait(false);
             }
 
@@ -851,6 +932,14 @@ public class WebServerService : IDisposable
 
     private async Task StopAsyncCore()
     {
+        // Retry/reap a pending disposal left by an earlier timed-out
+        // teardown (issue #372) BEFORE the nothing-to-tear-down bail
+        // below: that bail is exactly where a cleared-fields stop would
+        // otherwise skip the reap forever. Runs under the gate like
+        // every lifecycle step here; its own 5s bound keeps a still-hung
+        // disposal from re-blocking the gate.
+        await ReapPendingHostDisposalAsync().ConfigureAwait(false);
+
         // Capture this generation's handles up front (issue #311) and act
         // only on them: every await below is a point where the shared
         // fields used to be re-read — and replaced under us. The
@@ -896,12 +985,13 @@ public class WebServerService : IDisposable
             }
 
             // Dispose releases Kestrel listeners. Safe to call after RunAsync completes.
-            // Bounded (issue #347) and pending-tracked (issue #366): this
-            // stop runs under the lifecycle gate, so a hung host disposal
-            // must not hold it forever; on timeout the abandoned disposal
-            // is tracked (fault observed, same-port restart refused) and
-            // does NOT get the clean unconditional 'Web server stopped'
-            // below — the listener may still be held.
+            // Bounded (issue #347) and pending-tracked (issues
+            // #366/#372): this stop runs under the lifecycle gate, so a
+            // hung host disposal must not hold it forever; on timeout
+            // the abandoned disposal is tracked (fault observed,
+            // same-port restart refused, retried/reaped on the next
+            // lifecycle call) and does NOT get the clean unconditional
+            // 'Web server stopped' below — the listener may still be held.
             var disposalSettled = true;
             if (app != null)
             {
@@ -914,8 +1004,8 @@ public class WebServerService : IDisposable
             }
             else
             {
-                _logger.LogInformation(
-                    "Web server stop requested; host disposal for port {Port} is still pending — the listener may not yet be released",
+                _logger.LogWarning(
+                    "Web server stop requested; host disposal for port {Port} is still pending — tracked and retried on the next lifecycle call; the listener may not yet be released",
                     currentPort);
             }
         }
@@ -953,15 +1043,17 @@ public class WebServerService : IDisposable
 
     // Bounded host disposal (issue #347) with pending tracking (issue
     // #366, bugs-3/fu-71304bd6-1/-2; per-port + bound-port keying since
-    // issue #377): both disposal sites (failed-start teardown and stop)
-    // run under the lifecycle gate, so the 5s bound keeps a hung disposal
-    // from holding the gate forever. On timeout the disposal task is
-    // abandoned but tracked per (bound) port: an observation continuation
-    // logs its eventual fault (instead of leaving it unobserved) and
-    // clears that port's pending state, and until it settles StartAsync
-    // refuses the same explicit port honestly — other ports are
-    // unaffected. Returns true when the disposal settled (completed or
-    // faulted — a fault is logged), false when it is still pending.
+    // issue #377; reap retry since issue #372): both disposal sites
+    // (failed-start teardown and stop) run under the lifecycle gate, so
+    // the 5s bound keeps a hung disposal from holding the gate forever.
+    // On timeout the disposal task is abandoned but tracked per (bound)
+    // port: an observation continuation logs its eventual fault
+    // (instead of leaving it unobserved) and clears that port's pending
+    // state, the next lifecycle call retries/reaps it with a fresh
+    // bound (issue #372), and until it settles StartAsync refuses the
+    // same explicit port honestly — other ports are unaffected. Returns
+    // true when the disposal settled (completed or faulted — a fault is
+    // logged), false when it is still pending.
     private async Task<bool> DisposeAppBoundedAsync(WebApplication app, int port, string context)
     {
         // Key pending tracking (and the logs below) by the port actually
