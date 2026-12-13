@@ -82,7 +82,7 @@ ConditionBuilder / ComparisonBuilder view models instead of plain rows.
   capture is best-effort (issue #361): a node whose sub-chain capture throws
   is skipped (children captured for other nodes still sync), the save
   completes with a "could not be captured in full" status note, and the
-  orphan sweep is skipped until a complete capture succeeds again. Sub-persist outcomes gate the dirty clear as well (issue #372): an incomplete capture, a failed component sync, or per-platform replies that were never loaded / could not be written keep the editor dirty with a fresh draft instead of being presented as saved, and the materialized Command row's identity is deterministic from the workflow id (`FlowCommandRowBuilder`), so a rebuild on re-save upserts the same row instead of duplicating it — a
+  orphan sweep is skipped until a complete capture succeeds again. Sub-persist outcomes gate the dirty clear as well (issue #372, extended by #390): an incomplete capture, a failed component sync, per-platform replies that were never loaded / could not be written, a command row that could not be created/linked (`EnsureCommandRowAsync`), or a legacy command that could not be retired (adopt) keep the editor dirty with a fresh draft instead of being presented as saved, and the materialized Command row's identity is deterministic from the workflow id (`FlowCommandRowBuilder`), so a rebuild on re-save upserts the same row instead of duplicating it — a
   shutdown during an in-flight save flushes the live (edited) state to the
   draft while the captured snapshot is what gets persisted. Regression
   coverage: `tests/VyralBot.UI.Tests/FlowEditorSaveDuringSaveEditTests.cs`.

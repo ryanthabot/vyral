@@ -216,6 +216,10 @@ public class WebServerService : IDisposable
     // still reap/log each whenever it eventually completes, and
     // StartAsync's per-port refusal then applies to whichever port is
     // still pending).
+    // Log wording distinguishes the outcomes (issue #390): clean
+    // completion logs 'Reaped pending…', a faulted retry logs
+    // 'faulted on reap' and never the clean line, and a
+    // still-timing-out retry logs 'still did not complete'.
     private async Task<bool> ReapPendingHostDisposalAsync()
     {
         List<(int Port, Task Pending)> snapshot;
@@ -229,6 +233,7 @@ public class WebServerService : IDisposable
             return true;
         }
 
+        Exception? reapFault = null;
         try
         {
             await Task.WhenAll(snapshot.Select(entry => entry.Pending))
@@ -240,11 +245,16 @@ public class WebServerService : IDisposable
                 "Pending web server host disposal(s) still did not complete within timeout on retry — remain tracked for the next lifecycle call");
             return false;
         }
-        catch
+        catch (Exception ex)
         {
-            // A fault observed by this await as well; the track-time
-            // continuation owns the fault log line, so no duplicate here.
-            // Entries that have not completed yet stay tracked below.
+            // A fault observed by this await as well (issue #390): the
+            // track-time continuation owns its abandoned-fault log line,
+            // and this reap logs its own fault-distinguishing line below
+            // — never the clean 'Reaped…' line, because a faulted
+            // disposal's listener release is not confirmed clean.
+            // Entries that have not completed yet stay tracked by the
+            // removal loop below.
+            reapFault = ex;
         }
 
         lock (_stateLock)
@@ -263,6 +273,25 @@ public class WebServerService : IDisposable
                     _pendingDisposals.Remove(port);
                 }
             }
+        }
+
+        if (reapFault != null)
+        {
+            // Fault-distinguishing reap line (issue #390) — never the
+            // clean 'Reaped…' line below: logs must not claim a clean
+            // reap/stop while a disposal faulted. Still-tracked entries
+            // (a sibling still running when the fault short-circuited
+            // WhenAll) keep the reap reporting pending.
+            _logger.LogWarning(reapFault,
+                "Pending web server host disposal faulted on reap — an abandoned disposal faulted; the listener it held may not have been released cleanly");
+            bool stillTracked;
+            lock (_stateLock)
+            {
+                stillTracked = snapshot.Any(entry =>
+                    _pendingDisposals.TryGetValue(entry.Port, out var trackedEntry)
+                    && ReferenceEquals(trackedEntry, entry.Pending));
+            }
+            return !stillTracked;
         }
 
         _logger.LogInformation("Reaped pending web server host disposal(s)");

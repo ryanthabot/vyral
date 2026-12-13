@@ -5681,7 +5681,14 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
 
             // A command-triggered flow IS a custom command: make sure it has a
             // row on the Commands page (first save) / stays linked (re-saves).
-            await EnsureCommandRowAsync(workflow);
+            // The linkage outcome gates the dirty clear below (#390): a
+            // failed create/link means the saved graph has no command row
+            // to route back to, so presenting it as saved would lose the
+            // recovery draft.
+            bool commandRowLinked = await EnsureCommandRowAsync(workflow);
+            string? commandRowNote = commandRowLinked
+                ? null
+                : " (Note: the command row could not be created/linked — SAVE again later.)";
 
             // Per-platform reply overrides persist onto the linked Command row
             // (the linkage above is guaranteed before this runs). NeverLoaded
@@ -5706,6 +5713,17 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
 
             await _triggerService.ReloadAsync();
 
+            // Command → flow adoption: retire the legacy command row (and
+            // shadow same-named Discord built-ins) so the flow is the single
+            // owner of the command. Runs BEFORE the dirty decision (#390)
+            // so its outcome gates the clear like every other sub-persist;
+            // its note is COMPOSED into the final StatusText below instead
+            // of appended after it (appending after was why an adopt
+            // failure could not gate dirty). Best-effort — never fails
+            // the save; a failure keeps the status note + dirty state.
+            // (The command row itself was ensured above, before the reload.)
+            var (adoptNote, adoptFailed) = await AdoptCommandOwnershipAsync(workflow);
+
             // #349: only re-baseline dirty/drafts/undo when nothing changed
             // during the save. A mid-save edit was never written to the saved
             // rows, so it must stay dirty (and get a fresh draft of the live
@@ -5715,12 +5733,14 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 !string.Equals(savedSnapshot, SerializeSnapshot(), StringComparison.Ordinal)
                 || !PlatformResponsesEqual(savedPlatformResponses, CurrentPlatformResponses());
 
-            // Sub-persist outcomes gate the dirty clear too (issue #372):
-            // the main snapshot matching says nothing about the
-            // best-effort sub-persists that ran after it. A component
-            // capture that was incomplete, a component sync that failed,
-            // or per-platform replies that were never loaded / could not
-            // be written were NOT saved by this save — clearing
+            // Sub-persist outcomes gate the dirty clear too (issue #372,
+            // extended by #390): the main snapshot matching says nothing
+            // about the best-effort sub-persists that ran after it. A
+            // component capture that was incomplete, a component sync
+            // that failed, per-platform replies that were never loaded /
+            // could not be written, a command row that could not be
+            // created/linked, or a legacy command that could not be
+            // retired were NOT saved by this save — clearing
             // dirty/drafts/undo would present them as saved and delete
             // the draft that could resurrect them. Staying dirty (with a
             // fresh draft of the live state) keeps the status notes'
@@ -5728,6 +5748,8 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             bool subPersistIncomplete =
                 componentCaptureFailed
                 || componentSyncFailed
+                || !commandRowLinked
+                || adoptFailed
                 || platformResponseOutcome is PlatformResponsePersistOutcome.Failed
                     or PlatformResponsePersistOutcome.NeverLoaded;
 
@@ -5754,7 +5776,9 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             // Compose, never overwrite (#349): the component-sync note (and the
             // changed-during-save warning) append to the platform-response
             // success text instead of being destroyed by this assignment.
-            // AdoptCommandOwnershipAsync below still appends its own note after.
+            // The command-row and adopt notes compose here too (#390) —
+            // AdoptCommandOwnershipAsync returned its note above instead
+            // of appending to StatusText after this assignment.
             StatusText = (platformResponseOutcome switch
             {
                 PlatformResponsePersistOutcome.NeverLoaded =>
@@ -5764,17 +5788,13 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 _ => $"\"{workflow.Name}\" saved and live — triggers reloaded."
             }) + (componentSyncNote ?? string.Empty)
               + (componentCaptureNote ?? string.Empty)
+              + (commandRowNote ?? string.Empty)
+              + (adoptNote ?? string.Empty)
               + (changedDuringSave
                     ? " Note: edits made while saving were not saved — press SAVE again."
                     : string.Empty);
             _logger.LogInformation("Flow editor saved workflow '{Name}' ({WorkflowId}, {NodeCount} nodes)",
                 workflow.Name, workflow.Id, workflow.Nodes.Count);
-
-            // Command → flow adoption: retire the legacy command row (and
-            // shadow same-named Discord built-ins) so the flow is the single
-            // owner of the command. Best-effort — never fails the save.
-            // (The command row itself was ensured above, before the reload.)
-            await AdoptCommandOwnershipAsync(workflow);
         }
         catch (Exception ex)
         {
@@ -6107,15 +6127,20 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     /// A command-triggered flow without a linked row gets one created (disabled,
     /// flow-owned) so it shows in the Commands page CUSTOM list and EDIT routes
     /// back into this flow. A same-named row is adopted instead of duplicated.
-    /// Best-effort — never fails the save.
+    /// Best-effort — never fails the save. Returns whether the linkage is
+    /// guaranteed afterwards (issue #390): <c>true</c> when no row was
+    /// needed or the row was created/adopted, linked and re-saved into the
+    /// graph; <c>false</c> when any step threw (logged above) — the caller
+    /// gates the save's dirty clear on it so an unlinked flow is never
+    /// presented as saved.
     /// </summary>
-    private async Task EnsureCommandRowAsync(Workflow workflow)
+    private async Task<bool> EnsureCommandRowAsync(Workflow workflow)
     {
         try
         {
             if (!FlowCommandRowBuilder.NeedsCommandRow(workflow))
             {
-                return;
+                return true;
             }
 
             string name = workflow.Trigger!.CommandName!.Trim();
@@ -6147,12 +6172,14 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             }
 
             await _dataService.SaveWorkflowAsync(WorkflowJson.ToRow(workflow)); // carry SourceCommandId in the graph
+            return true;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex,
                 "Could not link flow {WorkflowId} to a command row — it may not show under CUSTOM",
                 workflow.Id);
+            return false;
         }
     }
 
@@ -6176,9 +6203,13 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     ///    in-Discord mod-command handler — so it stands down too.
     /// </para>
     /// Both steps are best-effort: failures are logged and noted in the status
-    /// text but never fail the save.
+    /// text but never fail the save. Returns the status note to compose
+    /// (leading space included, or null) plus whether adoption FAILED
+    /// (issue #390) — the caller composes the note into its final
+    /// StatusText and gates the dirty clear on the failure, so a legacy
+    /// row that may still respond is never presented as retired.
     /// </summary>
-    private async Task AdoptCommandOwnershipAsync(Workflow workflow)
+    private async Task<(string? Note, bool Failed)> AdoptCommandOwnershipAsync(Workflow workflow)
     {
         try
         {
@@ -6189,7 +6220,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
 
             if (!isCommandTrigger || string.IsNullOrWhiteSpace(sourceCommandId))
             {
-                return;
+                return (null, false);
             }
 
             bool adopted = false;
@@ -6216,17 +6247,16 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 adopted = true;
             }
 
-            if (adopted)
-            {
-                StatusText += " The legacy command now runs as this flow.";
-            }
+            return adopted
+                ? (" The legacy command now runs as this flow.", false)
+                : (null, false);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex,
                 "Command adoption after flow save failed for workflow {WorkflowId} — the legacy command may still respond",
                 workflow.Id);
-            StatusText += " (Note: the legacy command row could not be retired — it may still respond.)";
+            return (" (Note: the legacy command row could not be retired — it may still respond.)", true);
         }
     }
 
