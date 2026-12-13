@@ -395,10 +395,16 @@ public class WebServerService : IDisposable
             // A start that got as far as installing the audio broadcast
             // delegate must not leave its stale closure (over the now-disposed
             // app instance's client set) in the static slot (issue #257).
+            // The client count is reset only when this catch owned the
+            // clear: a newer start may already have replaced the delegate
+            // and counted its own clients, and a losing clearer must leave
+            // that count untouched (issue #289).
             if (_audioBroadcast != null)
             {
-                VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClearBroadcast(_audioBroadcast);
-                VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ResetClientCount();
+                if (VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClearBroadcast(_audioBroadcast))
+                {
+                    VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ResetClientCount();
+                }
                 _audioBroadcast = null;
             }
 
@@ -490,18 +496,24 @@ public class WebServerService : IDisposable
             _app = null;
             _appLifetime = null;
 
-            // The audio client set died with the app instance; reset the public
-            // counter and uninstall the broadcast delegate this instance
-            // installed (issue #257). Leaving it in the static slot would keep
-            // dead socket references alive in the captured audioClients set
-            // and make SoundService await the stale closure (Task.WhenAll over
-            // disposed-app sockets, faulting/logging per sound event) instead
-            // of taking its clean null-delegate warning path. ClearBroadcast
-            // only clears if the slot still holds this instance's delegate,
-            // and the next successful Start installs a fresh one bound to the
-            // new client set.
-            VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ResetClientCount();
-            VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClearBroadcast(_audioBroadcast);
+            // The audio client set died with the app instance; uninstall the
+            // broadcast delegate this instance installed (issue #257).
+            // Leaving it in the static slot would keep dead socket
+            // references alive in the captured audioClients set and make
+            // SoundService await the stale closure (Task.WhenAll over
+            // disposed-app sockets, faulting/logging per sound event)
+            // instead of taking its clean null-delegate warning path.
+            // ClearBroadcast only clears if the slot still holds this
+            // instance's delegate, and the public counter is reset only
+            // when this stop owned that clear — a newer start may already
+            // have installed its delegate and counted its own clients, and
+            // a losing clearer must leave that count untouched (issue
+            // #289). The next successful Start installs a fresh delegate
+            // bound to the new client set.
+            if (VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClearBroadcast(_audioBroadcast))
+            {
+                VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ResetClientCount();
+            }
             _audioBroadcast = null;
         }
     }
