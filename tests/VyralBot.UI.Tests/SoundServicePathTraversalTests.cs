@@ -863,6 +863,30 @@ public class SoundServicePathTraversalTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Issue #233: environment variable that forces the OS-denied junction
+    /// outcome at discovery (<c>1</c> / <c>true</c>), so the
+    /// <see cref="JunctionFactDiscoverer"/> skip path can be exercised on
+    /// hosts that can really create junctions. Unset by default; read on
+    /// every discovery (see the discoverer) so tests can toggle it
+    /// mid-process without disturbing the cached real probe.
+    /// </summary>
+    internal const string ForceJunctionDeniedEnvVar = "VYRAL_FORCE_JUNCTION_DENIED";
+
+    internal static string? ForcedJunctionDeniedReason(string? envValue) =>
+        envValue is not null
+        && (string.Equals(envValue.Trim(), "1", StringComparison.Ordinal)
+            || string.Equals(envValue.Trim(), "true", StringComparison.OrdinalIgnoreCase))
+            ? $"OS denied junction creation (mklink /J): forced by {ForceJunctionDeniedEnvVar} (issue #233 test seam)"
+            : null;
+
+    /// <summary>
+    /// Skip-reason resolution (#233): a probe reason (forced or real
+    /// OS-denied) wins; otherwise an explicit attribute <c>Skip</c> applies.
+    /// </summary>
+    internal static string? ResolveJunctionSkipReason(string? probeReason, string? attributeSkipReason) =>
+        probeReason ?? attributeSkipReason;
+
     [Fact]
     public void CreateJunction_LinkPathAlreadyExists_Fails()
     {
@@ -1219,6 +1243,9 @@ public class SoundServicePathTraversalTests : IDisposable
 /// <c>SoundServicePathTraversalTests.CreateJunction</c>. xUnit 2.9 has
 /// no dynamic skip (no <c>Assert.Skip</c>; a thrown SkipException
 /// reports Failed), so discovery-time is the only explicit-skip path.
+/// Issue #233: <c>VYRAL_FORCE_JUNCTION_DENIED=1</c> forces the denied
+/// outcome so this skip path is exercised on junction-capable hosts too
+/// (see <c>Issue233ReproductionProbeTests</c>).
 /// </summary>
 [AttributeUsage(AttributeTargets.Method, AllowMultiple = false)]
 [XunitTestCaseDiscoverer("VyralBot.UI.Tests.JunctionFactDiscoverer", "VyralBot.UI.Tests")]
@@ -1238,13 +1265,23 @@ public sealed class JunctionFactDiscoverer : FactDiscoverer
         ITestMethod testMethod,
         IAttributeInfo factAttribute)
     {
-        var skipReason = SoundServicePathTraversalTests.JunctionDeniedReason.Value
-            ?? factAttribute.GetNamedArgument<string>("Skip");
+        // Issue #233: a forced denial wins over the cached real probe and
+        // is re-read on every discovery, so the skip path can be exercised
+        // mid-process (Issue233ReproductionProbeTests); the ?? short-circuit
+        // also keeps the real probe from being evaluated while forcing.
+        var probeReason =
+            SoundServicePathTraversalTests.ForcedJunctionDeniedReason(
+                Environment.GetEnvironmentVariable(SoundServicePathTraversalTests.ForceJunctionDeniedEnvVar))
+            ?? SoundServicePathTraversalTests.JunctionDeniedReason.Value;
+        var skipReason = SoundServicePathTraversalTests.ResolveJunctionSkipReason(
+            probeReason,
+            factAttribute.GetNamedArgument<string>("Skip"));
         return skipReason is null
             ? base.CreateTestCase(discoveryOptions, testMethod, factAttribute)
             : new JunctionTestCase(
                 DiagnosticMessageSink,
                 discoveryOptions.MethodDisplayOrDefault(),
+                discoveryOptions.MethodDisplayOptionsOrDefault(),
                 testMethod,
                 skipReason);
     }
@@ -1255,23 +1292,49 @@ public sealed class JunctionFactDiscoverer : FactDiscoverer
 /// <c>TestMethodTestCase.SkipReason</c> has a protected setter, so a
 /// subclass is the supported route (the interface property is get-only
 /// and <c>XunitTestCase</c> has no skip-reason constructor parameter).
-/// The reason is stored in the base property, so it survives the
-/// serialization round-trip between discovery and execution.
+/// The base class does not serialize <c>SkipReason</c> (it re-derives it
+/// from the method's real Fact attribute during initialization, which
+/// knows nothing of this discovery-time reason), so this subclass
+/// persists it explicitly (#233).
 /// </summary>
 public sealed class JunctionTestCase : XunitTestCase
 {
+    // Required by the xUnit serializer for derived test cases. The base
+    // parameterless ctor is obsolete for direct callers (CS0618: "should
+    // only be called by deriving classes for de-serialization purposes"),
+    // but a deriving class must still provide it — hence the scoped
+    // suppression (#233 modernisation of the obsolete constructors).
+#pragma warning disable CS0618
     public JunctionTestCase()
     {
     }
+#pragma warning restore CS0618
 
     public JunctionTestCase(
         IMessageSink diagnosticMessageSink,
         TestMethodDisplay defaultMethodDisplay,
+        TestMethodDisplayOptions defaultMethodDisplayOptions,
         ITestMethod testMethod,
         string skipReason)
-        : base(diagnosticMessageSink, defaultMethodDisplay, testMethod)
+        : base(diagnosticMessageSink, defaultMethodDisplay, defaultMethodDisplayOptions, testMethod)
     {
         SkipReason = skipReason;
+    }
+
+    public override void Serialize(IXunitSerializationInfo data)
+    {
+        base.Serialize(data);
+        data.AddValue("JunctionSkipReason", SkipReason);
+    }
+
+    public override void Deserialize(IXunitSerializationInfo data)
+    {
+        base.Deserialize(data);
+        // Assigned after base deserialization (and after the Initialize
+        // pass the setter triggers, which re-derives SkipReason=null from
+        // the real [JunctionFact] attribute) so the discovery-time reason
+        // is the final value.
+        SkipReason = data.GetValue<string>("JunctionSkipReason");
     }
 }
 
