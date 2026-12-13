@@ -21,8 +21,8 @@ namespace VyralBot.Core.Services.ProcessManagement;
 ///   enough. <see cref="IsInstalled"/> additionally honours a readable
 ///   ExitCode when available (NgrokService's original precedence).
 /// - All waits are bounded: 5s for process exit (shared deadline), a
-///   short grace for the post-exit drain, and a 2s teardown observation
-///   after killing a hung probe.
+///   growth-polled post-exit drain with a 3s hard cap (#315), and a 2s
+///   teardown observation after killing a hung probe.
 ///
 /// Latency fix (#152 item 1, completed by #224): once the process has
 /// exited, the post-exit drain no longer waits out the whole remaining
@@ -35,6 +35,18 @@ namespace VyralBot.Core.Services.ProcessManagement;
 /// signal). Hang protection is unchanged because the exit wait itself
 /// is still bounded by the 5s budget, and a probe that never exits is
 /// still killed via the manager and owes its teardown observation.
+///
+/// Starvation fix (#315): that fixed grace assumed the pump had already
+/// run. Under extreme thread-pool starvation the version line written
+/// before exit may still sit in the pipe when the grace expires, and
+/// the probe false-negatives a healthy install. So the post-exit drain
+/// now polls the stdout buffer every slice: it stops once growth has
+/// been observed and the buffer has been stable for the grace, but
+/// while the buffer is still growing — or nothing has been captured
+/// yet, which is indistinguishable from a pump that has not run — it
+/// keeps polling up to a hard cap (3s, well under the old ~7s bound).
+/// A silent pipe therefore terminates at the cap; a late-pumped
+/// version line arriving inside the extended grace is still detected.
 /// </summary>
 public static class NgrokVersionProbe
 {
@@ -45,24 +57,33 @@ public static class NgrokVersionProbe
     private static readonly TimeSpan ProbeBudget = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// First post-exit drain slice: a healthy probe reaches EOF inside
-    /// it (the pipe closes on exit), so no grace is spent at all. If the
-    /// pumps are still open after the slice the pipe is being held by a
-    /// grandchild, and the drain stops after
-    /// <see cref="DrainGraceAfterExit"/> instead of polling to the deadline.
+    /// Post-exit drain poll slice: a healthy probe reaches EOF inside
+    /// the first slice (the pipe closes on exit), so no grace is spent
+    /// at all. Each slice re-checks stdout-buffer progress (#315).
     /// </summary>
     private static readonly TimeSpan DrainPollInterval = TimeSpan.FromMilliseconds(100);
 
     /// <summary>
-    /// Post-exit drain grace once the process has exited but a grandchild
-    /// still holds the inherited pipe open: long enough for trailing pipe
-    /// data written before exit to flush into the buffer, short enough
-    /// that the held pipe cannot stretch the probe toward the old ~7s
-    /// wall-clock. Applies whether or not the version line was captured
-    /// (#224): the process has exited, so no later byte can change the
-    /// verdict.
+    /// Post-exit stability window (#315): once stdout growth has been
+    /// observed, the drain stops after the buffer has been unchanged
+    /// for this long — the pump has demonstrably run and caught up.
+    /// This is the short grace the #224 fix applied unconditionally;
+    /// #315 keeps it as the stability window instead of a fixed wait
+    /// from exit, so a starved pump that appends late still counts.
     /// </summary>
     private static readonly TimeSpan DrainGraceAfterExit = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>
+    /// Hard cap on the post-exit drain (#315): while the stdout buffer
+    /// is still growing, or nothing has been captured yet (a silent
+    /// pipe is indistinguishable from a pump starved before it ever
+    /// ran), polling continues up to this cap instead of the old fixed
+    /// grace. 3s keeps the worst post-exit wait well under the old
+    /// ~7s wall-clock (5s drain + 2s teardown) while giving a starved
+    /// pump time to deliver a version line written before exit. A
+    /// silent pipe terminates here.
+    /// </summary>
+    private static readonly TimeSpan DrainHardCapAfterExit = TimeSpan.FromSeconds(3);
 
     /// <summary>
     /// Bounded observation of the pumps after killing a HUNG probe
@@ -149,7 +170,6 @@ public static class NgrokVersionProbe
         var errorPump = PumpLinesAsync(process.StandardError, null, null, ct);
 
         using var timeout = new CancellationTokenSource(ProbeBudget);
-        var deadline = DateTime.UtcNow + ProbeBudget;
         try
         {
             await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
@@ -169,25 +189,70 @@ public static class NgrokVersionProbe
         // ngrok would otherwise hold the reads open — the old code waited
         // out the full remaining deadline plus teardown (~7s total).
         // #152 shortened this only once the version line had been
-        // captured; #224 bounds the no-version case the same way: the
-        // process has exited, so after one short slice the still-open
-        // pumps mean the pipe is being held, not merely slow. Trailing
-        // data written before exit flushes into the buffer during the
-        // grace below (the snapshot after this block picks it up), and
-        // no later byte can change the verdict — a non-version stdout
-        // never becomes the installed signal and stderr is never one.
-        // The exit wait above keeps the full 5s budget for a genuinely
-        // hung probe (killed via the manager, with its teardown
-        // observation), so hang protection is unchanged.
+        // captured; #224 bounds the no-version case the same way. #315
+        // refines the bound: a fixed grace from exit assumes the pump
+        // already ran, but under thread-pool starvation a version line
+        // written before exit can still be sitting in the pipe when the
+        // grace expires. So poll the buffer every slice: stop drained
+        // (EOF), or once growth was observed and the buffer stayed
+        // stable for DrainGraceAfterExit (pump demonstrably caught up —
+        // the #224 fast path, preserved), or at DrainHardCapAfterExit
+        // while still growing / never yet captured (silent pipe and
+        // starved pump are indistinguishable until the cap). The exit
+        // wait above keeps the full 5s budget for a genuinely hung
+        // probe (killed via the manager, with its teardown observation),
+        // so hang protection is unchanged.
         var pumps = Task.WhenAll(outputPump, errorPump);
         if (!pumps.IsCompleted)
         {
-            var remaining = deadline - DateTime.UtcNow;
+            var hardCapDeadline = DateTime.UtcNow + DrainHardCapAfterExit;
+            var lastLength = SnapshotLength(stdoutBuffer, bufferLock);
+            // Growth captured before exit counts: the pump has run.
+            var everGrew = lastLength > 0;
+            var lastGrowthAt = DateTime.UtcNow;
             var drained = false;
-            if (remaining > TimeSpan.Zero)
+            while (!pumps.IsCompleted)
             {
-                var slice = remaining < DrainPollInterval ? remaining : DrainPollInterval;
+                var now = DateTime.UtcNow;
+                if (everGrew && now - lastGrowthAt >= DrainGraceAfterExit)
+                {
+                    break;
+                }
+
+                var remainingCap = hardCapDeadline - now;
+                if (remainingCap <= TimeSpan.Zero)
+                {
+                    break;
+                }
+
+                var slice = remainingCap < DrainPollInterval ? remainingCap : DrainPollInterval;
+                if (everGrew)
+                {
+                    var remainingStability = DrainGraceAfterExit - (now - lastGrowthAt);
+                    if (remainingStability < slice)
+                    {
+                        slice = remainingStability;
+                    }
+                }
+
+                if (slice <= TimeSpan.Zero)
+                {
+                    break;
+                }
+
                 drained = await DrainWaitAsync(pumps, slice).ConfigureAwait(false);
+                if (drained)
+                {
+                    break;
+                }
+
+                var length = SnapshotLength(stdoutBuffer, bufferLock);
+                if (length != lastLength)
+                {
+                    lastLength = length;
+                    everGrew = true;
+                    lastGrowthAt = DateTime.UtcNow;
+                }
             }
 
             if (!drained)
@@ -222,6 +287,15 @@ public static class NgrokVersionProbe
         lock (bufferLock)
         {
             return buffer.ToString();
+        }
+    }
+
+    /// <summary>Locked stdout-buffer length for the #315 growth polling.</summary>
+    private static int SnapshotLength(StringBuilder buffer, object bufferLock)
+    {
+        lock (bufferLock)
+        {
+            return buffer.Length;
         }
     }
 
