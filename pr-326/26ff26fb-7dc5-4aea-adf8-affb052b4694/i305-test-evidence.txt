@@ -1,0 +1,32 @@
+===== i305-test2.log =====
+Passed!  - Failed:     0, Passed:    34, Skipped:     0, Total:    34, Duration: 57 ms - VyralBot.UI.Tests.dll (net10.0)
+
+===== i305-mutA.log =====
+[xUnit.net 00:00:01.14]     VyralBot.UI.Tests.CurrencyFakeNonPositiveAmountPinTests.NestedFake_Method_FirstStatementIsNonPositiveGuard(fileName: "Issue222RedemptionGateEvictionTests.cs", fakeName: "GateCurrencyService", methodName: "RemoveCurrencyAsync") [FAIL]
+Error Message:
+Issue222RedemptionGateEvictionTests.cs::GateCurrencyService.RemoveCurrencyAsync (#305): first statement is not the amount<=0 guard: 'lock (_lock)'
+Failed!  - Failed:     1, Passed:    33, Skipped:     0, Total:    34, Duration: 70 ms - VyralBot.UI.Tests.dll (net10.0)
+
+===== i305-mutB.log =====
+[xUnit.net 00:00:01.06]     VyralBot.UI.Tests.CurrencyFakeNonPositiveAmountPinTests.NestedFake_Method_FirstStatementIsNonPositiveGuard(fileName: "Issue213TrailingSettingsAndPenaltyNotifyTests.cs", fakeName: "SnapshotSwappingCurrency", methodName: "AddCurrencyAsync") [FAIL]
+Error Message:
+Issue213TrailingSettingsAndPenaltyNotifyTests.cs::SnapshotSwappingCurrency.AddCurrencyAsync (#305): first statement is not the amount<=0 guard: 'if (amount < 0)'
+Failed!  - Failed:     1, Passed:    33, Skipped:     0, Total:    34, Duration: 106 ms - VyralBot.UI.Tests.dll (net10.0)
+
+===== i305-hosts.log =====
+Passed!  - Failed:     0, Passed:    98, Skipped:     0, Total:    98, Duration: 2 s - VyralBot.UI.Tests.dll (net10.0)
+
+===== i305-full.log =====
+[xUnit.net 00:00:06.19]     VyralBot.UI.Tests.FixedDelay300GuardTests.NoTestUsesFixedTaskDelay300 [FAIL]
+Failed VyralBot.UI.Tests.FixedDelay300GuardTests.NoTestUsesFixedTaskDelay300 [4 s]
+Error Message:
+tests\VyralBot.UI.Tests\TwitchReconnectIntentional235Tests.cs:236: await Task.Delay(300);
+tests\VyralBot.UI.Tests\TwitchReconnectIntentional235Tests.cs:285: await Task.Delay(300);
+at VyralBot.UI.Tests.FixedDelay300GuardTests.NoTestUsesFixedTaskDelay300() in C:\Users\ourde\.codeden\wt\vyral\26ff26fb\tests\VyralBot.UI.Tests\FixedDelay300GuardTests.cs:line 53
+Failed!  - Failed:     1, Passed:  3080, Skipped:     3, Total:  3084, Duration: 5 m 21 s - VyralBot.UI.Tests.dll (net10.0)
+
+===== i305-flake-base.log =====
+[xUnit.net 00:00:01.28]     VyralBot.UI.Tests.FixedDelay300GuardTests.NoTestUsesFixedTaskDelay300 [FAIL]
+tests\VyralBot.UI.Tests\TwitchReconnectIntentional235Tests.cs:236: await Task.Delay(300);
+tests\VyralBot.UI.Tests\TwitchReconnectIntentional235Tests.cs:285: await Task.Delay(300);
+Failed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1, Duration: 123 ms - VyralBot.UI.Tests.dll (net10.0)
