@@ -186,7 +186,7 @@ public static class AudioWebSocketBroadcaster
 }
 ```
 
-When Kestrel starts, `WebServerService` assigns that delegate a lambda that sends the string as a text frame to every connected `/audio-ws` socket (WebServerService.cs:281-292). When `SoundService.PlaySoundFileAsync` wants to play a sound browser-side, it serializes an `AudioEvent` to JSON and invokes the delegate (SoundService.cs:162-180). If the web server is not running, the delegate is null and a warning is logged.
+When Kestrel starts, `WebServerService` installs its `_audioBroadcast` fan-out lambda into that delegate, so it sends the string as a text frame to every connected `/audio-ws` socket (WebServerService.cs:281-292). When `SoundService.PlaySoundFileAsync` wants to play a sound browser-side, it serializes an anonymous camelCase `{type, sound, volume}` payload to JSON, snapshots the delegate once, and invokes the snapshot (SoundService.cs:329-357). If the web server is not running, the snapshot is null and a warning is logged.
 
 ### The page itself
 
@@ -206,7 +206,7 @@ The only producer of WebSocket messages is `SoundService`, which serializes the 
 {"type":"play","sound":"follow.wav","volume":0.8}
 ```
 
-(The pre-fix build serialized the `AudioEvent` class with PascalCase keys the page discarded, so browser-source sounds never fired; the `AudioEvent` class shape remains the in-code model, but the wire format is camelCase and volume is honored.)
+(The pre-fix build serialized the `AudioEvent` class with PascalCase keys the page discarded, so browser-source sounds never fired; that class was deleted with the legacy server — the wire format is the anonymous camelCase object `SoundService` sends today, and volume is honored.)
 
 ### Two copies of the page, and the legacy server
 
@@ -262,7 +262,7 @@ ws.onmessage = (event) => {
 };
 ```
 
-What the server now sends (SoundService.cs:163-176):
+What the server now sends (SoundService.cs:329-357):
 
 ```csharp
 // Send to browser source for stream
@@ -278,14 +278,19 @@ if (settings.StreamSoundsEnabled)
         volume = broadcastVolume
     };
     var json = System.Text.Json.JsonSerializer.Serialize(payload);
-    if (AudioWebSocketBroadcaster.BroadcastAsync != null)
+    var broadcastAsync = AudioWebSocketBroadcaster.BroadcastAsync;
+    if (broadcastAsync != null)
     {
-        await AudioWebSocketBroadcaster.BroadcastAsync(json);
+        await broadcastAsync(json);
+    }
+    else
+    {
+        _logger.LogWarning("No AudioWebSocketBroadcaster available to broadcast audio event");
     }
 }
 ```
 
-And the payload SoundService broadcasts today (an anonymous camelCase object, SoundService.cs:287-293 — the old `AudioEvent` class was deleted with the legacy server):
+And the payload SoundService broadcasts today (an anonymous camelCase object, SoundService.cs:337-342 — the old `AudioEvent` class was deleted with the legacy server):
 
 ```csharp
 var payload = new
@@ -311,7 +316,8 @@ _app.Map("/audio-ws", async context =>
     }
 });
 
-// Expose a static method to broadcast to all audio clients
+// Keep the fan-out lambda in _audioBroadcast so StopAsync / a failed start
+// can uninstall this exact delegate (issue #257), then install it:
 _audioBroadcast = async (string message) =>
 {
     var tasks = audioClients.Keys

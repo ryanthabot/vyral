@@ -14,6 +14,9 @@ namespace VyralBot.UI.Tests;
 ///     AppDocs must still point at the code its sentence describes. #262
 ///     shifted <c>StartAsync</c> and silently invalidated the old numbers;
 ///     these checks fail instead of letting the docs drift stale again.
+///  3. The same pinning for the <c>SoundService.cs:NN</c> references in
+///     <c>browser-sources.md</c> (#285) — the broadcast block in
+///     <c>PlaySoundFileAsync</c>, not the pre-fix <c>AudioEvent</c> lines.
 ///
 /// The parallel-start cleanup half of #266 is pinned in
 /// <see cref="TunnelHostGateFlakeProbeTests"/>
@@ -23,6 +26,9 @@ public class Issue266RegressionTests
 {
     private const string WebServerServiceRelativePath =
         "VyralBot/src/VyralBot.Api/Services/WebServerService.cs";
+
+    private const string SoundServiceRelativePath =
+        "VyralBot/src/VyralBot.Core/Services/Audio/SoundService.cs";
 
     [Fact]
     public void ObsWebSocketClientTests_HasNoProbeAndReleaseFreePort()
@@ -42,29 +48,50 @@ public class Issue266RegressionTests
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "pulls shared services", "IEventBus|ILoggerFactory")]
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "`UseStaticFiles()` serves everything", "UseStaticFiles")]
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "endpoint maps `/audio-ws`", "Map(\"/audio-ws\"")]
-    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "assigns that delegate a lambda", "BroadcastAsync =")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "installs its `_audioBroadcast` fan-out lambda", "BroadcastAsync =")]
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "// src/VyralBot.Api/Services/WebServerService.cs:", "audioClients|BroadcastAsync =")]
     public void AppDocsWebServerServiceLineRefs_PointAtDescribedCode(string docRelativePath, string anchor, string expectedJoined)
     {
+        AssertDocLineRefPointsAtDescribedCode(
+            docRelativePath, anchor, WebServerServiceRelativePath, "WebServerService.cs", expectedJoined);
+    }
+
+    [Theory]
+    // #285: the SoundService.cs refs in browser-sources.md described the
+    // pre-fix AudioEvent broadcast (lines 162-180 / 287-293 in the old file);
+    // the current broadcast is the anonymous camelCase payload in
+    // PlaySoundFileAsync. Pin the new ranges the same way as above.
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "wants to play a sound browser-side", "StreamSoundsEnabled|BroadcastAsync")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "What the server now sends", "type = \"play\"|sound = soundFile|volume = broadcastVolume")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "payload SoundService broadcasts today", "var payload = new|type = \"play\"|sound = soundFile|volume = broadcastVolume")]
+    public void AppDocsSoundServiceLineRefs_PointAtDescribedCode(string docRelativePath, string anchor, string expectedJoined)
+    {
+        AssertDocLineRefPointsAtDescribedCode(
+            docRelativePath, anchor, SoundServiceRelativePath, "SoundService.cs", expectedJoined);
+    }
+
+    private static void AssertDocLineRefPointsAtDescribedCode(
+        string docRelativePath, string anchor, string sourceRelativePath, string sourceFileName, string expectedJoined)
+    {
         var doc = ReadRepoFile(docRelativePath);
-        var sourceLines = ReadRepoFile(WebServerServiceRelativePath).Split('\n');
+        var sourceLines = ReadRepoFile(sourceRelativePath).Split('\n');
 
         var anchorIndex = doc.IndexOf(anchor, StringComparison.Ordinal);
         Assert.True(anchorIndex >= 0, $"anchor '{anchor}' not found in {docRelativePath}");
 
-        var match = Regex.Match(doc[anchorIndex..], @"WebServerService\.cs:(\d+)(?:-(\d+))?");
-        Assert.True(match.Success, $"no WebServerService.cs line ref after '{anchor}' in {docRelativePath}");
+        var match = Regex.Match(doc[anchorIndex..], Regex.Escape(sourceFileName) + @":(\d+)(?:-(\d+))?");
+        Assert.True(match.Success, $"no {sourceFileName} line ref after '{anchor}' in {docRelativePath}");
 
         var from = int.Parse(match.Groups[1].Value);
         var to = match.Groups[2].Success ? int.Parse(match.Groups[2].Value) : from;
         Assert.True(from >= 1 && to >= from && to <= sourceLines.Length,
-            $"{docRelativePath} cites WebServerService.cs:{from}-{to} but the file has {sourceLines.Length} lines");
+            $"{docRelativePath} cites {sourceFileName}:{from}-{to} but the file has {sourceLines.Length} lines");
 
         var referenced = string.Join("\n", sourceLines[(from - 1)..to]);
         foreach (var expected in expectedJoined.Split('|'))
         {
             Assert.True(referenced.Contains(expected, StringComparison.Ordinal),
-                $"{docRelativePath} ('{anchor}') cites WebServerService.cs:{from}-{to}, which does not contain '{expected}'; referenced text: {referenced}");
+                $"{docRelativePath} ('{anchor}') cites {sourceFileName}:{from}-{to}, which does not contain '{expected}'; referenced text: {referenced}");
         }
     }
 
