@@ -13,7 +13,7 @@ The page only manages the *mappings*. The actual "when" is elsewhere: sounds fir
 
 Two things to know before uploading:
 
-- **The app ships with no sounds.** Nothing is bundled; a startup check only logs warnings for missing defaults like `follow.wav` (SoundService.cs). Upload your own.
+- **The app ships with no sounds.** Nothing is bundled; a startup check only logs an Information message for each missing default like `follow.wav` (SoundService.cs). Upload your own.
 - **Volume now applies to every format, `.wav` included.** All supported formats (`.wav`, `.mp3`, `.ogg`, `.m4a`) play locally through WPF `MediaPlayer` — which honors master and per-event volume. (Older builds used the Windows `.wav`-only `SoundPlayer`, which had no volume API and made wav event sounds ignore the sliders; that path is gone. Each playback runs on its own short-lived STA thread with its own MediaPlayer instance, so simultaneous sounds still overlap.)
 
 ## User Guide
@@ -188,7 +188,7 @@ await Task.Run(() => File.Copy(sourceFilePath, destPath));
 
 ### Default sounds: checked, not shipped
 
-At profile load, `MainViewModel` calls `SoundService.InitializeDefaultSoundsAsync()` (MainViewModel.cs:233), which merely checks for five conventional file names and logs a warning for each missing one (SoundService.cs:379-404):
+At profile load, `MainViewModel` calls `SoundService.InitializeDefaultSoundsAsync()` (MainViewModel.cs:233), which merely checks for five conventional file names and logs an Information message for each missing one (SoundService.cs:379-404):
 
 ```csharp
 var defaultSounds = new Dictionary<string, string>
@@ -199,7 +199,7 @@ var defaultSounds = new Dictionary<string, string>
     { "cheer.wav",      "Default cheer sound" },
     { "giftsub.wav",    "Default gift sub sound" }
 };
-// ... only logs "⚠️ Default sound missing" — nothing is created or downloaded
+// ... only logs (at Information level) "⚠️ Default sound missing" — nothing is created or downloaded
 ```
 
 No audio files ship with the app; nothing is ever auto-assigned. If you want those names to mean something, upload files with those names and assign them yourself.
@@ -282,7 +282,7 @@ The full key set is those two patterns across the seventeen `<Platform>_<eventTy
 
 Every item below is verified against the current code. See the [known issues ledger](../reference/known-issues.md) for app-wide context.
 
-1. **No sounds are bundled** — a fresh install has an empty library, and `InitializeDefaultSoundsAsync` only logs warnings for missing conventional files (SoundService.cs). Nothing plays until you upload and assign. [known issues ledger](../reference/known-issues.md)
+1. **No sounds are bundled** — a fresh install has an empty library, and `InitializeDefaultSoundsAsync` only logs Information messages for missing conventional files (SoundService.cs). Nothing plays until you upload and assign. [known issues ledger](../reference/known-issues.md)
 2. **Viewer-side playback works** — the broadcast is camelCase `{"type":"play","sound":...,"volume":0..1}` and the page honors the volume field. [known issues ledger](../reference/known-issues.md) (KI-4 resolved)
 3. **Local playback honors volume for every format** — fixed 2026-11-07: all formats (wav included) play through WPF `MediaPlayer` per playback on its own STA thread; the old `System.Media.SoundPlayer` wav path (which ignored volume and left non-wav files silent locally) is gone.
 4. **Per-event volume applies to real events** — `GetEventVolumeAsync` parses the saved invariant string with `double.TryParse` (normalizing legacy whole-percent rows and clamping to 0..1), so the slider is honored everywhere, not just Test.
