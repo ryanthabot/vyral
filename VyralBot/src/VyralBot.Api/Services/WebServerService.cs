@@ -488,13 +488,48 @@ public class WebServerService : IDisposable
             // restart overwrites it with a delegate over the new client set.
             broadcast = async (string message) =>
             {
+                // Encode once per broadcast (issue #365): the previous
+                // fan-out re-encoded the same payload inside the
+                // per-client select, once per connected client.
+                var payloadBytes = System.Text.Encoding.UTF8.GetBytes(message);
+                var segment = new ArraySegment<byte>(payloadBytes);
+                // Per-client send bound (issue #365): sound payloads are
+                // tiny JSON frames over a loopback socket, so a send that
+                // cannot finish inside this window is stalled (half-open
+                // or never-reading browser source), not slow.
+                var sendTimeout = TimeSpan.FromSeconds(2);
                 var tasks = audioClients.Keys
                     .Where(ws => ws.State == System.Net.WebSockets.WebSocketState.Open)
-                    .Select(ws => ws.SendAsync(
-                        new ArraySegment<byte>(System.Text.Encoding.UTF8.GetBytes(message)),
-                        System.Net.WebSockets.WebSocketMessageType.Text,
-                        true,
-                        System.Threading.CancellationToken.None));
+                    .Select(async ws =>
+                    {
+                        // Each send gets its own bounded timeout and its
+                        // own fault handling: SoundService awaits this
+                        // delegate inline, so one stuck socket must
+                        // neither hang every sound play nor fault the
+                        // sends to the remaining clients. The token is
+                        // captured from a source created for this send
+                        // only — never shared across clients.
+                        using var sendCts = new System.Threading.CancellationTokenSource(sendTimeout);
+                        try
+                        {
+                            await ws.SendAsync(
+                                segment,
+                                System.Net.WebSockets.WebSocketMessageType.Text,
+                                true,
+                                sendCts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException ex)
+                        {
+                            _logger.LogWarning(ex,
+                                "Audio WebSocket broadcast send timed out after {TimeoutSeconds}s to a stalled client; continuing with remaining clients",
+                                sendTimeout.TotalSeconds);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex,
+                                "Audio WebSocket broadcast send to a client failed; continuing with remaining clients");
+                        }
+                    });
                 await Task.WhenAll(tasks).ConfigureAwait(false);
             };
             _audioBroadcast = broadcast;
