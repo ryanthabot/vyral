@@ -992,9 +992,13 @@ public class DiscordWorkflowUserRolesTests
             var deadlineAt = DateTime.UtcNow + window;
             while (DateTime.UtcNow < deadlineAt)
             {
-                if (Data.WorkflowExecutions.Count > 0)
+                // #341 item 2: one locked snapshot per poll — Count and
+                // [0] must come from the same copy, not two property
+                // accesses that a concurrent Save/Delete could split.
+                var rows = Data.WorkflowExecutions;
+                if (rows.Count > 0)
                 {
-                    var row = Data.WorkflowExecutions[0];
+                    var row = rows[0];
                     throw new Xunit.Sdk.XunitException(
                         $"Expected NO workflow execution ({what}), but one ran: " +
                         $"workflow={row.WorkflowName} status={row.Status} path={row.NodePath} error={row.Error}");

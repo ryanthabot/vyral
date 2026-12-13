@@ -31,10 +31,19 @@ namespace VyralBot.UI.Tests;
 /// Task.Delay argument and constant-evaluates it instead of matching one
 /// literal spelling. String/char literals and comments are masked out
 /// first, so doc pins that merely quote the banned spelling do not
-/// false-positive. Known limits: line-based (a call split across lines
-/// before the value is not seen) and name-based constants defined in
-/// another file are not resolved — broaden the pins here when such a
-/// form appears in the tree.
+/// false-positive.
+///
+/// Issue #341 item 1: masking and detection now run over the WHOLE
+/// file (position-preserving, like <c>ReasonPhraseEchoAudit</c>)
+/// instead of per line, so multi-line constructs are neither missed
+/// nor overmasked: a call split across lines before/inside its value
+/// (<c>Task.Delay(⏎300)</c>, <c>Task.⏎Delay(300)</c>,
+/// <c>30 *⏎10</c>, a multi-line <c>const</c> initializer) is detected,
+/// while a banned spelling inside a multi-line block comment,
+/// verbatim string or raw string is not false-flagged. Interpolation
+/// holes are kept as code, so a wait inside <c>$"{…}"</c> is detected.
+/// Known limit remaining: name-based constants defined in another
+/// file are not resolved.
 /// </summary>
 public class FixedDelay300GuardTests
 {
@@ -164,77 +173,85 @@ public class FixedDelay300GuardTests
     internal static bool IsFixedDelay300(string source)
         => FindFixedDelay300Lines(source.Split('\n')).Count > 0;
 
+    /// <summary>
+    /// #341 item 1: whole-file detection. The lines are re-joined and
+    /// the text is masked as one token stream (see MaskNonCode), so a
+    /// call, const initializer or TimeSpan factory split across lines
+    /// is seen whole and a multi-line comment/string cannot leak its
+    /// interior lines as code. Returns the 0-based line index of each
+    /// violating call's <c>Task</c> (the line the tree scan reports).
+    /// </summary>
     internal static List<int> FindFixedDelay300Lines(IReadOnlyList<string> lines)
     {
-        var violations = new List<int>();
+        var text = string.Join("\n", lines);
+        var masked = MaskNonCode(text);
+
         var constValues = new Dictionary<string, long>(StringComparer.Ordinal);
-        for (var i = 0; i < lines.Count; i++)
+        foreach (Match decl in ConstDecl.Matches(masked))
         {
-            var masked = MaskNonCode(lines[i]);
-
-            foreach (Match decl in ConstDecl.Matches(masked))
+            if (TryEvaluateIntegerConstant(decl.Groups[2].Value, constValues, out var value, out var integral)
+                && integral)
             {
-                if (TryEvaluateIntegerConstant(decl.Groups[2].Value, constValues, out var value, out var integral)
-                    && integral)
-                {
-                    constValues[decl.Groups[1].Value] = (long)value;
-                }
+                constValues[decl.Groups[1].Value] = (long)value;
             }
-
-            if (LineHasFixedDelay300(masked, constValues))
-                violations.Add(i);
         }
 
-        return violations;
-    }
-
-    private static bool LineHasFixedDelay300(string maskedLine, IReadOnlyDictionary<string, long> constValues)
-    {
-        foreach (Match call in DelayCall.Matches(maskedLine))
+        var violations = new List<int>();
+        foreach (Match call in DelayCall.Matches(masked))
         {
-            var arg = ExtractFirstArgument(maskedLine, call.Index + call.Length);
+            var arg = ExtractFirstArgument(masked, call.Index + call.Length);
             if (arg is null)
                 continue;
 
-            if (IsTimeSpan300(arg, constValues))
-                return true;
+            var isFixed300 = IsTimeSpan300(arg, constValues)
+                || (TryEvaluateIntegerConstant(StripNamedArg(arg), constValues, out var value, out _)
+                    && value == 300);
+            if (!isFixed300)
+                continue;
 
-            if (TryEvaluateIntegerConstant(StripNamedArg(arg), constValues, out var value, out _)
-                && value == 300)
-                return true;
+            var lineIndex = 0;
+            for (var i = 0; i < call.Index && i < masked.Length; i++)
+            {
+                if (masked[i] == '\n')
+                    lineIndex++;
+            }
+
+            if (!violations.Contains(lineIndex))
+                violations.Add(lineIndex);
         }
 
-        return false;
+        return violations;
     }
 
     /// <summary>
     /// Extracts the first argument starting just after a call's '('.
     /// Stops at a top-level comma or the call's closing paren; nested
     /// parens (casts, TimeSpan factories, folded expressions) balance.
+    /// Runs over the whole masked file, so the argument may span lines.
     /// </summary>
-    private static string? ExtractFirstArgument(string line, int start)
+    private static string? ExtractFirstArgument(string text, int start)
     {
         var depth = 1;
-        for (var i = start; i < line.Length; i++)
+        for (var i = start; i < text.Length; i++)
         {
-            var c = line[i];
+            var c = text[i];
             if (c == '(')
                 depth++;
             else if (c == ')')
             {
                 depth--;
                 if (depth == 0)
-                    return line[start..i];
+                    return text[start..i];
             }
             else if (c == ',' && depth == 1)
             {
-                return line[start..i];
+                return text[start..i];
             }
         }
 
-        // Unterminated on this line (multi-line call): evaluate what is
+        // Unterminated (truncated call at EOF): evaluate what is
         // present so `Task.Delay(300,` still trips the guard.
-        return start < line.Length ? line[start..] : null;
+        return start < text.Length ? text[start..] : null;
     }
 
     private static bool IsTimeSpan300(string arg, IReadOnlyDictionary<string, long> constValues)
@@ -637,139 +654,297 @@ public class FixedDelay300GuardTests
     }
 
     // ------------------------------------------------------------------
-    // Masking: blank out string/char literals and comments so quoted
-    // spellings of the banned pattern never trip the scan.
+    // Masking (#341 item 1): WHOLE-FILE, position-preserving blanking
+    // of comments and string/char literals, adapted from
+    // ReasonPhraseEchoAudit.StripCommentsAndStrings in
+    // ReasonPhraseScrubbing189Tests.cs (same test assembly): newlines
+    // are kept so line numbers stay accurate, block comments /
+    // verbatim strings / raw strings spanning lines are blanked as
+    // one span (the per-line masker false-flagged their interior
+    // lines), and interpolation holes { … } are kept as code so a
+    // wait inside a hole is still detected.
     // ------------------------------------------------------------------
 
-    private static string MaskNonCode(string line)
+    private static string MaskNonCode(string text)
     {
-        var chars = line.ToCharArray();
+        var buf = text.ToCharArray();
         var i = 0;
-        void Blank(int from, int toExclusive)
+        while (i < text.Length)
         {
-            for (var k = from; k < toExclusive && k < chars.Length; k++)
-                chars[k] = ' ';
-        }
-
-        while (i < line.Length)
-        {
-            var c = line[i];
-            if (c == '/' && i + 1 < line.Length && line[i + 1] == '/')
-            {
-                Blank(i, line.Length);
-                break;
-            }
-
-            if (c == '/' && i + 1 < line.Length && line[i + 1] == '*')
-            {
-                var end = line.IndexOf("*/", i + 2, StringComparison.Ordinal);
-                var stop = end < 0 ? line.Length : end + 2;
-                Blank(i, stop);
-                i = stop;
-                continue;
-            }
-
-            var verbatimQuote = VerbatimQuoteIndex(line, i);
-            if (verbatimQuote >= 0)
-            {
-                var stop = SkipVerbatimString(line, verbatimQuote);
-                Blank(i, stop);
-                i = stop;
-                continue;
-            }
-
-            if (c == '"' || (c == '$' && i + 1 < line.Length && line[i + 1] == '"'))
-            {
-                var quote = c == '$' ? i + 1 : i;
-                var stop = SkipRegularString(line, quote);
-                Blank(i, stop);
-                i = stop;
-                continue;
-            }
-
-            if (c == '\'')
-            {
-                var stop = SkipCharLiteral(line, i);
-                Blank(i, stop);
-                i = stop;
-                continue;
-            }
-
+            if (IsLineCommentAt(text, i)) { i = BlankLineComment(buf, text, i); continue; }
+            if (IsBlockCommentAt(text, i)) { i = BlankBlockComment(buf, text, i); continue; }
+            if (TryStripString(buf, text, i, out var afterString)) { i = afterString; continue; }
+            if (text[i] == '\'' && TryStripCharLiteral(buf, text, i, out var afterChar)) { i = afterChar; continue; }
             i++;
         }
 
-        return new string(chars);
+        return new string(buf);
     }
 
-    private static int VerbatimQuoteIndex(string line, int i)
+    private static bool IsLineCommentAt(string text, int i)
+        => i + 1 < text.Length && text[i] == '/' && text[i + 1] == '/';
+
+    private static bool IsBlockCommentAt(string text, int i)
+        => i + 1 < text.Length && text[i] == '/' && text[i + 1] == '*';
+
+    private static int BlankLineComment(char[] buf, string text, int start)
     {
-        if (i + 1 < line.Length && line[i] == '@' && line[i + 1] == '"')
-            return i + 1;
-        if (i + 2 < line.Length && line[i] == '$' && line[i + 1] == '@' && line[i + 2] == '"')
-            return i + 2;
-        if (i + 2 < line.Length && line[i] == '@' && line[i + 1] == '$' && line[i + 2] == '"')
-            return i + 2;
-        return -1;
+        var i = start;
+        while (i < text.Length && text[i] != '\n') { Blank(buf, i, 1); i++; }
+        return i;
     }
 
-    private static int SkipVerbatimString(string line, int quote)
+    private static int BlankBlockComment(char[] buf, string text, int start)
     {
-        var i = quote + 1;
-        while (i < line.Length)
+        var i = start + 2;
+        Blank(buf, start, 2);
+        while (i < text.Length)
         {
-            if (line[i] == '"')
+            if (text[i] == '*' && i + 1 < text.Length && text[i + 1] == '/')
             {
-                if (i + 1 < line.Length && line[i + 1] == '"')
+                Blank(buf, i, 2);
+                return i + 2;
+            }
+
+            Blank(buf, i, 1);
+            i++;
+        }
+
+        return i;
+    }
+
+    // Strips a string literal starting at `start`: regular, verbatim
+    // (@""), interpolated ($"" / $@"" / @$"") and raw ("""…""") forms.
+    // Interpolation holes are kept as code (the braces themselves are
+    // blanked), including raw-string holes: with n '$' prefixes a
+    // hole opens/closes on n braces — a brace run shorter than n is
+    // literal text, the last n braces of a longer opening run open the
+    // hole, and the first n closing braces at hole depth close it.
+    private static bool TryStripString(char[] buf, string text, int start, out int after)
+    {
+        after = start;
+        var j = start;
+        var verbatim = false;
+        var interpolated = false;
+        var dollarCount = 0;
+        while (j < text.Length && text[j] is '$' or '@')
+        {
+            if (text[j] == '@') verbatim = true;
+            else { interpolated = true; dollarCount++; }
+            j++;
+        }
+
+        var quotes = 0;
+        while (j + quotes < text.Length && text[j + quotes] == '"')
+            quotes++;
+        if (quotes == 0)
+            return false;
+
+        if (quotes >= 3)
+        {
+            Blank(buf, start, j + quotes - start);
+            var k = j + quotes;
+            while (k < text.Length)
+            {
+                if (text[k] == '"')
                 {
+                    var run = CountRun(text, k, '"');
+                    if (run >= quotes)
+                    {
+                        Blank(buf, k, run);
+                        after = k + run;
+                        return true;
+                    }
+
+                    Blank(buf, k, run);
+                    k += run;
+                    continue;
+                }
+
+                if (dollarCount > 0 && text[k] == '{')
+                {
+                    var run = CountRun(text, k, '{');
+                    if (run < dollarCount)
+                    {
+                        Blank(buf, k, run);
+                        k += run;
+                        continue;
+                    }
+
+                    Blank(buf, k, run);
+                    k = StripRawInterpolationHole(buf, text, k + run, dollarCount);
+                    continue;
+                }
+
+                Blank(buf, k, 1);
+                k++;
+            }
+
+            after = k;
+            return true;
+        }
+
+        if (quotes == 2) // empty string ""
+        {
+            Blank(buf, start, j + 2 - start);
+            after = j + 2;
+            return true;
+        }
+
+        Blank(buf, start, j + 1 - start);
+        var i = j + 1;
+        while (i < text.Length)
+        {
+            var c = text[i];
+            if (verbatim && c == '"' && i + 1 < text.Length && text[i + 1] == '"')
+            {
+                Blank(buf, i, 2);
+                i += 2;
+                continue;
+            }
+
+            if (!verbatim && c == '\\')
+            {
+                Blank(buf, i, Math.Min(2, text.Length - i));
+                i += 2;
+                continue;
+            }
+
+            if (c == '"')
+            {
+                Blank(buf, i, 1);
+                after = i + 1;
+                return true;
+            }
+
+            if (interpolated && c == '{')
+            {
+                if (i + 1 < text.Length && text[i + 1] == '{')
+                {
+                    Blank(buf, i, 2);
                     i += 2;
                     continue;
                 }
 
-                return i + 1;
-            }
-
-            i++;
-        }
-
-        return line.Length;
-    }
-
-    private static int SkipRegularString(string line, int quote)
-    {
-        var i = quote + 1;
-        while (i < line.Length)
-        {
-            if (line[i] == '\\')
-            {
-                i += 2;
+                i = StripInterpolationHole(buf, text, i);
                 continue;
             }
 
-            if (line[i] == '"')
-                return i + 1;
+            Blank(buf, i, 1);
             i++;
         }
 
-        return line.Length;
+        after = i;
+        return true;
     }
 
-    private static int SkipCharLiteral(string line, int quote)
+    // Hole content stays as code; only the braces are blanked. Nested
+    // strings/comments/chars inside the hole are stripped recursively
+    // so a '}' inside them cannot end the hole early.
+    private static int StripInterpolationHole(char[] buf, string text, int openBrace)
     {
-        var i = quote + 1;
-        while (i < line.Length)
+        Blank(buf, openBrace, 1);
+        var depth = 1;
+        var i = openBrace + 1;
+        while (i < text.Length && depth > 0)
         {
-            if (line[i] == '\\')
+            if (IsLineCommentAt(text, i)) { i = BlankLineComment(buf, text, i); continue; }
+            if (IsBlockCommentAt(text, i)) { i = BlankBlockComment(buf, text, i); continue; }
+            if (TryStripString(buf, text, i, out var afterString)) { i = afterString; continue; }
+            if (text[i] == '\'' && TryStripCharLiteral(buf, text, i, out var afterChar)) { i = afterChar; continue; }
+
+            if (text[i] == '{')
+                depth++;
+            else if (text[i] == '}' && --depth == 0)
+                Blank(buf, i, 1);
+
+            i++;
+        }
+
+        return i;
+    }
+
+    // Raw-string hole: content stays as code until dollarCount
+    // consecutive '}' at hole depth close it; those delimiter braces
+    // are blanked and scanning resumes right after them.
+    private static int StripRawInterpolationHole(char[] buf, string text, int contentStart, int dollarCount)
+    {
+        var depth = 1;
+        var i = contentStart;
+        while (i < text.Length)
+        {
+            if (IsLineCommentAt(text, i)) { i = BlankLineComment(buf, text, i); continue; }
+            if (IsBlockCommentAt(text, i)) { i = BlankBlockComment(buf, text, i); continue; }
+            if (TryStripString(buf, text, i, out var afterString)) { i = afterString; continue; }
+            if (text[i] == '\'' && TryStripCharLiteral(buf, text, i, out var afterChar)) { i = afterChar; continue; }
+
+            if (text[i] == '{')
             {
-                i += 2;
+                depth++;
+                i++;
                 continue;
             }
 
-            if (line[i] == '\'')
-                return i + 1;
+            if (text[i] == '}')
+            {
+                if (depth == 1)
+                {
+                    var run = CountRun(text, i, '}');
+                    if (run >= dollarCount)
+                    {
+                        Blank(buf, i, dollarCount);
+                        return i + dollarCount;
+                    }
+
+                    i += run;
+                    continue;
+                }
+
+                depth--;
+                i++;
+                continue;
+            }
+
             i++;
         }
 
-        return line.Length;
+        return i;
+    }
+
+    private static int CountRun(string text, int start, char c)
+    {
+        var run = 0;
+        while (start + run < text.Length && text[start + run] == c)
+            run++;
+        return run;
+    }
+
+    private static bool TryStripCharLiteral(char[] buf, string text, int start, out int after)
+    {
+        after = start;
+        var i = start + 1;
+        if (i < text.Length && text[i] == '\\')
+            i += 2;
+        else if (i < text.Length && text[i] != '\n')
+            i++;
+
+        if (i < text.Length && text[i] == '\'')
+        {
+            Blank(buf, start, i + 1 - start);
+            after = i + 1;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void Blank(char[] buf, int start, int count)
+    {
+        for (var i = start; i < start + count && i < buf.Length; i++)
+        {
+            if (buf[i] is not ('\n' or '\r'))
+                buf[i] = ' ';
+        }
     }
 
     private static string? FindRepoRoot()
