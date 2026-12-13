@@ -62,6 +62,16 @@ namespace VyralBot.Core.Services.Security;
 /// skip of the spaced value ("Authorization: Bearer …" shapes from #205
 /// preserved), while a run before a glued value ("token==SECRET",
 /// "Bearer:SECRET") drops only that token and never the following word.
+/// Issue #308: every assignment separator in a segment is scanned, not
+/// just the earliest — a sensitive key anywhere in the segment
+/// ("foo:token=…", "a=b&amp;c:token=…", "{\"error\":\"token=…\"}") triggers
+/// scrubbing of its value, so an earlier non-sensitive separator
+/// ("foo:", "error:") must not abandon the segment. A bare sensitive
+/// key / auth scheme glued after a non-sensitive separator
+/// ("foo:token &lt;value&gt;", "foo:Bearer &lt;value&gt;") likewise drops the
+/// token and its spaced value. Sensitivity for a separator is the union
+/// of the preceding-run key and the leading-run key, so a sensitive name
+/// broken by a quote/dot before a second name run still counts.
 ///
 /// Shared by <c>HttpRequestNode</c> (workflow error branch) and
 /// <c>DiscordService.ValidateTokenAsync</c> (rejection log warning) so every
@@ -294,25 +304,50 @@ public static class ReasonPhraseScrubber
                 continue;
             }
 
-            if (TryFindAssignment(segments[s], out var key, out var value))
+            // Issue #308: TryFindAssignment scans EVERY separator in the
+            // segment and returns the first sensitive assignment, so a
+            // non-sensitive earliest separator ("foo:token=…") no longer
+            // abandons the segment. When no sensitive assignment exists,
+            // fall through to the bare-tail check below.
+            var hasAssignment = TryFindAssignment(segments[s], out var key, out var value);
+            if (hasAssignment && IsSensitiveKey(key))
             {
-                if (IsSensitiveKey(key))
+                drop = true;
+                if (s == lastNonEmpty)
                 {
-                    drop = true;
-                    if (s == lastNonEmpty)
-                    {
-                        var valueCore = TrimWrappers(value);
-                        if (valueCore.Length == 0 || IsBareAuthSchemeToken(value))
-                            skipValueToken = true; // value is the next token
-                    }
+                    var valueCore = TrimWrappers(value);
+                    // A glued separator-run remainder ("token== <value>",
+                    // "token%3D%3D <value>") is an empty value after the
+                    // one separator run (#250), so the spaced token that
+                    // follows is the credential, like "token= <value>".
+                    if (valueCore.Length == 0 || IsStandaloneSeparator(value) || IsBareAuthSchemeToken(value))
+                        skipValueToken = true; // value is the next token
                 }
+                continue;
+            }
+
+            // Bare sensitive key / auth scheme glued after an assignment
+            // separator in the same segment (issue #308): the value is
+            // spaced in the following token when this segment is the last
+            // non-empty one ("foo:token <value>", "foo:Bearer <value>"),
+            // mirroring the multi-segment bare-key handling below.
+            if (HasBareSensitiveTail(segments[s]))
+            {
+                drop = true;
+                if (s == lastNonEmpty)
+                    skipValueToken = true;
                 continue;
             }
 
             // Bare sensitive key in a multi-segment token: the value is
             // glued in a following segment ("token;VALUE"), or — when the
             // key is the last non-empty segment ("token; VALUE") — spaced.
-            if (segments.Count > 1 && IsSensitiveKey(ExtractKey(segments[s])))
+            // Only when the segment has no assignment separator at all
+            // (the pre-#308 shape): a segment with a non-sensitive
+            // assignment ("==SECRET…" in "token;==SECRET…") is a glued
+            // value, not a bare key expecting a spaced one, so the
+            // following benign word must not be over-skipped (#328).
+            if (!hasAssignment && segments.Count > 1 && IsSensitiveKey(ExtractKey(segments[s])))
             {
                 drop = true;
                 if (s == lastNonEmpty)
@@ -491,53 +526,64 @@ public static class ReasonPhraseScrubber
     }
 
     /// <summary>
-    /// Finds the earliest assignment separator in a segment — '=' or ':'
-    /// literally, or "%3D"/"%3A" percent-encoded (either hex case, the
-    /// double-encoded "%253D"/"%253A" forms, issue #234, the
-    /// triple-encoded "%25253D"/"%25253A" forms, issue #250, or the
-    /// quadruple-encoded "%2525253D"/"%2525253A" forms, issue #307) — and
-    /// returns the normalised key before it and the raw value after it. A
-    /// repeated separator run after the earliest separator is consumed
-    /// whole ("token==…", "token:=…", "token%3D%3D…": issue #328), so a
-    /// run-only remainder reports an empty value (the credential is the
-    /// following spaced token) and a run before a bare auth scheme
-    /// reports the scheme itself, while a run before a glued value
-    /// reports that value.
+    /// Finds an assignment separator in a segment — '=' or ':' literally,
+    /// or "%3D"/"%3A" percent-encoded (either hex case, the double-encoded
+    /// "%253D"/"%253A" forms, issue #234, the triple-encoded
+    /// "%25253D"/"%25253A" forms, issue #250, or the quadruple-encoded
+    /// "%2525253D"/"%2525253A" forms, issue #307) — and returns the
+    /// normalised key before it and the raw value after it. Issue #308:
+    /// EVERY separator in the segment is scanned (in order, keyed by the
+    /// run immediately preceding each separator) and the first sensitive
+    /// assignment wins; when no assignment is sensitive the earliest
+    /// separator is returned as before, so callers that only test for the
+    /// presence of an assignment keep their earlier behaviour. A separator
+    /// is sensitive when EITHER key is sensitive (union, review of #320):
+    /// the run immediately preceding it ("foo:token=…" → "token") OR the
+    /// old leading-run key of the whole prefix (e.g. a sensitive name
+    /// broken by a quote/dot before a second name run: the leading run
+    /// is the sensitive one). Keying solely by the preceding run
+    /// regressed those leading-sensitive shapes. Issue #328: a repeated
+    /// separator run after the chosen separator is consumed whole
+    /// ("token==…", "token:=…", "token%3D%3D…"), so a run-only remainder
+    /// reports an empty value (the credential is the following spaced
+    /// token) and a run before a bare auth scheme reports the scheme
+    /// itself, while a run before a glued value reports that value.
     /// </summary>
     private static bool TryFindAssignment(string segment, out string normalizedKey, out string value)
     {
-        int best = -1;
-        int bestLength = 0;
-
-        void Consider(int index, int length)
-        {
-            if (index >= 0 && (best < 0 || index < best))
-            {
-                best = index;
-                bestLength = length;
-            }
-        }
-
-        Consider(segment.IndexOf('='), 1);
-        Consider(segment.IndexOf(':'), 1);
-        Consider(segment.IndexOf("%3D", StringComparison.OrdinalIgnoreCase), 3);
-        Consider(segment.IndexOf("%3A", StringComparison.OrdinalIgnoreCase), 3);
-        Consider(segment.IndexOf("%253D", StringComparison.OrdinalIgnoreCase), 5);
-        Consider(segment.IndexOf("%253A", StringComparison.OrdinalIgnoreCase), 5);
-        Consider(segment.IndexOf("%25253D", StringComparison.OrdinalIgnoreCase), 7);
-        Consider(segment.IndexOf("%25253A", StringComparison.OrdinalIgnoreCase), 7);
-        Consider(segment.IndexOf("%2525253D", StringComparison.OrdinalIgnoreCase), 9);
-        Consider(segment.IndexOf("%2525253A", StringComparison.OrdinalIgnoreCase), 9);
-
-        if (best < 0)
+        var separators = FindAssignmentSeparators(segment);
+        if (separators.Count == 0)
         {
             normalizedKey = string.Empty;
             value = string.Empty;
             return false;
         }
 
-        normalizedKey = ExtractKey(segment[..best]);
-        value = segment[ConsumeSeparatorRun(segment, best + bestLength)..];
+        foreach (var (index, length) in separators)
+        {
+            var precedingKey = ExtractPrecedingKey(segment, index);
+            if (IsSensitiveKey(precedingKey))
+            {
+                normalizedKey = precedingKey;
+                value = segment[ConsumeSeparatorRun(segment, index + length)..];
+                return true;
+            }
+
+            // Union with the pre-#308 leading-run key: a sensitive name
+            // broken by a quote/dot before a second name run (its
+            // preceding run is the second name) is still sensitive.
+            var leadingKey = ExtractKey(segment[..index]);
+            if (IsSensitiveKey(leadingKey))
+            {
+                normalizedKey = leadingKey;
+                value = segment[ConsumeSeparatorRun(segment, index + length)..];
+                return true;
+            }
+        }
+
+        var (firstIndex, firstLength) = separators[0];
+        normalizedKey = ExtractKey(segment[..firstIndex]);
+        value = segment[ConsumeSeparatorRun(segment, firstIndex + firstLength)..];
         return true;
     }
 
@@ -570,6 +616,124 @@ public static class ReasonPhraseScrubber
 
         return end;
     }
+
+    /// <summary>
+    /// Every assignment separator occurrence in a segment ('=' / ':' and
+    /// their single-, double-, triple- and quadruple-encoded forms
+    /// (issue #307), either hex case), in ascending index order. Bounded
+    /// by construction, like the rest of the separator recognition:
+    /// quintuple-encoded-and-beyond forms never match.
+    /// </summary>
+    private static List<(int Index, int Length)> FindAssignmentSeparators(string segment)
+    {
+        var separators = new List<(int Index, int Length)>();
+        for (var i = 0; i < segment.Length; i++)
+        {
+            if (segment[i] is '=' or ':')
+                separators.Add((i, 1));
+        }
+
+        void AddAll(string encoded, int length)
+        {
+            int at = 0;
+            while ((at = segment.IndexOf(encoded, at, StringComparison.OrdinalIgnoreCase)) >= 0)
+            {
+                separators.Add((at, length));
+                at += length;
+            }
+        }
+
+        AddAll("%3D", 3);
+        AddAll("%3A", 3);
+        AddAll("%253D", 5);
+        AddAll("%253A", 5);
+        AddAll("%25253D", 7);
+        AddAll("%25253A", 7);
+        AddAll("%2525253D", 9);
+        AddAll("%2525253A", 9);
+        separators.Sort((a, b) => a.Index != b.Index ? a.Index.CompareTo(b.Index) : b.Length.CompareTo(a.Length));
+        return separators;
+    }
+
+    /// <summary>
+    /// Normalised key immediately preceding a separator at
+    /// <paramref name="index"/>: percent-decoded, the last
+    /// letter/digit/'_'/'-'/'.' run before the separator taken, then
+    /// lowercased with '_', '-' and '.' removed ("foo:token=" → "token",
+    /// "\"error\":\"token" → "token", "access%5Ftoken=" → "accesstoken").
+    /// Taking the run before the separator (rather than from the segment
+    /// start) is what lets a later sensitive key be recognised behind an
+    /// earlier non-sensitive separator (issue #308).
+    /// </summary>
+    private static string ExtractPrecedingKey(string segment, int index)
+    {
+        var decoded = DecodePercentEscapes(segment[..index]);
+        int end = decoded.Length;
+        while (end > 0 &&
+               !(char.IsLetterOrDigit(decoded[end - 1]) || decoded[end - 1] is '_' or '-' or '.'))
+            end--;
+        if (end == 0)
+            return string.Empty;
+
+        int start = end;
+        while (start > 0 &&
+               (char.IsLetterOrDigit(decoded[start - 1]) || decoded[start - 1] is '_' or '-' or '.'))
+            start--;
+
+        return decoded[start..end].ToLowerInvariant()
+            .Replace("_", string.Empty).Replace("-", string.Empty).Replace(".", string.Empty);
+    }
+
+    /// <summary>
+    /// True when a segment ends (after its last assignment separator) in a
+    /// bare sensitive key or auth scheme with no glued value —
+    /// "foo:token", "foo:Bearer", "{\"error\":\"token\"" (issue #308).
+    /// The caller drops the token and, for the last non-empty segment,
+    /// the following spaced token, mirroring the multi-segment bare-key
+    /// handling ("token; &lt;value&gt;"). A segment with no assignment
+    /// separator, or whose tail is a non-sensitive word
+    /// ("Bad Request:" / "foo:bar"), is false. The tail must be exactly
+    /// one canonical sensitive name / auth scheme: a longer glued value
+    /// that merely contains a sensitive substring ("==SECRET…" in
+    /// "token;==SECRET… trailing", issue #328) is a value in this token,
+    /// not a bare key expecting a spaced one, so the following word is
+    /// never over-skipped.
+    /// </summary>
+    private static bool HasBareSensitiveTail(string segment)
+    {
+        var separators = FindAssignmentSeparators(segment);
+        if (separators.Count == 0)
+            return false;
+
+        var (index, length) = separators[^1];
+        var tail = TrimWrappers(segment[(index + length)..]);
+        if (tail.Length == 0)
+            return false;
+
+        var decodedTail = DecodePercentEscapes(tail);
+        foreach (var c in decodedTail)
+        {
+            if (!(char.IsLetterOrDigit(c) || c is '_' or '-' or '.'))
+                return false;
+        }
+
+        var normalized = decodedTail.ToLowerInvariant()
+            .Replace("_", string.Empty).Replace("-", string.Empty).Replace(".", string.Empty);
+        return IsAuthScheme(decodedTail) || IsExactSensitiveKey(normalized);
+    }
+
+    /// <summary>
+    /// True when a normalised name is exactly a canonical sensitive key
+    /// (the exact-match members of <see cref="IsSensitiveKey"/>'s set,
+    /// plus its contains-members as whole names). Used only for the
+    /// bare-tail check, where a substring match would mistake a glued
+    /// value for a key expecting a spaced value.
+    /// </summary>
+    private static bool IsExactSensitiveKey(string normalizedKey)
+        => normalizedKey is "token" or "password" or "passwd" or "secret"
+            or "apikey" or "auth" or "authorization" or "cookie" or "session"
+            or "credentials" or "credential" or "key" or "pass"
+            or "bearer" or "basic" or "oauth";
 
     /// <summary>
     /// Normalised credential-name key: percent-decoded, leading wrapper
