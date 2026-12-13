@@ -160,10 +160,10 @@ Both widgets need the embedded web server running (same prerequisite as the audi
 
 One in-process ASP.NET Core (Kestrel) app, [WebServerService.cs](../../src/VyralBot.Api/Services/WebServerService.cs), hosts everything browser-facing:
 
-- `StartAsync(port = 5000)` builds a `WebApplication` bound to **localhost only** via `ListenLocalhost` (WebServerService.cs:88-91) — the server is never directly reachable from the network.
-- It pulls shared services (`IEventBus`, `ILoggerFactory`) from the parent WPF DI container (WebServerService.cs:96-97) so web and UI see the same event stream.
-- `UseStaticFiles()` serves everything under `wwwroot` — that is `audio.html`, `deathcounter.html`, `leaderboard.html` and the `/sounds/*` directory (WebServerService.cs:190-200).
-- A minimal-API endpoint maps `/audio-ws` (WebServerService.cs:210-275): it accepts WebSocket upgrades, tracks connected pages in a `ConcurrentDictionary`, and parks each socket in a receive loop until it closes. Nothing is ever read from the client.
+- `StartAsync(port = 5000)` builds a `WebApplication` bound to **localhost only** via `ListenLocalhost` (WebServerService.cs:192-195) — the server is never directly reachable from the network.
+- It pulls shared services (`IEventBus`, `ILoggerFactory`) from the parent WPF DI container (WebServerService.cs:200-201) so web and UI see the same event stream.
+- `UseStaticFiles()` serves everything under `wwwroot` — that is `audio.html`, `deathcounter.html`, `leaderboard.html` and the `/sounds/*` directory (WebServerService.cs:295-305).
+- A minimal-API endpoint maps `/audio-ws` (WebServerService.cs:314-380): it accepts WebSocket upgrades, tracks connected pages in a `ConcurrentDictionary`, and parks each socket in a receive loop until it closes. Nothing is ever read from the client.
 - The server is started by `WebhookCoordinatorService` (and the ngrok setup wizards) using the port from `WebServerSettings` (default 5000). See [Web Server architecture](../architecture/web-server.md).
 
 The overlay widgets' read endpoints are MVC controllers on the same host, all loopback-only and read-only (hence outside the Bearer-gated Control API):
@@ -186,7 +186,7 @@ public static class AudioWebSocketBroadcaster
 }
 ```
 
-When Kestrel starts, `WebServerService` installs its `_audioBroadcast` fan-out lambda into that delegate, so it sends the string as a text frame to every connected `/audio-ws` socket (WebServerService.cs:281-292). When `SoundService.PlaySoundFileAsync` wants to play a sound browser-side, it serializes an anonymous camelCase `{type, sound, volume}` payload to JSON, snapshots the delegate once, and invokes the snapshot (SoundService.cs:329-357). If the web server is not running, the snapshot is null and a warning is logged.
+When Kestrel starts, `WebServerService` installs its `_audioBroadcast` fan-out lambda into that delegate, so it sends the string as a text frame to every connected `/audio-ws` socket (WebServerService.cs:386-398). When `SoundService.PlaySoundFileAsync` wants to play a sound browser-side, it serializes an anonymous camelCase `{type, sound, volume}` payload to JSON, snapshots the delegate once, and invokes the snapshot (SoundService.cs:329-357). If the web server is not running, the snapshot is null and a warning is logged.
 
 ### The page itself
 
@@ -304,7 +304,7 @@ var payload = new
 ### How Kestrel wires the broadcast
 
 ```csharp
-// src/VyralBot.Api/Services/WebServerService.cs:210-292 (excerpt)
+// src/VyralBot.Api/Services/WebServerService.cs:314-398 (excerpt)
 var audioClients = new ConcurrentDictionary<System.Net.WebSockets.WebSocket, bool>();
 _app.Map("/audio-ws", async context =>
 {
@@ -318,7 +318,7 @@ _app.Map("/audio-ws", async context =>
 
 // Keep the fan-out lambda in _audioBroadcast so StopAsync / a failed start
 // can uninstall this exact delegate (issue #257), then install it:
-_audioBroadcast = async (string message) =>
+broadcast = async (string message) =>
 {
     var tasks = audioClients.Keys
         .Where(ws => ws.State == WebSocketState.Open)
@@ -327,7 +327,8 @@ _audioBroadcast = async (string message) =>
             WebSocketMessageType.Text, true, CancellationToken.None));
     await Task.WhenAll(tasks);
 };
-VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.BroadcastAsync = _audioBroadcast;
+_audioBroadcast = broadcast;
+VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.BroadcastAsync = broadcast;
 ```
 
 ## Data & Settings
