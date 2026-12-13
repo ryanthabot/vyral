@@ -1,0 +1,182 @@
+Test run for C:\Users\ourde\.codeden\wt\vyral\2f0a7c70\tests\VyralBot.UI.Tests\bin\Debug\net10.0-windows\VyralBot.UI.Tests.dll (.NETCoreApp,Version=v10.0)
+A total of 1 test files matched the specified pattern.
+[xUnit.net 00:00:00.51]     VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/architecture/event-bus.md", anchor: "pulled into the embedded Kestrel container", expectedJoined: "IEventBus") [FAIL]
+[xUnit.net 00:00:00.52]     VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/stream-tools/browser-sources.md", anchor: "// src/VyralBot.Api/Services/WebServerService.cs:", expectedJoined: "audioClients|BroadcastAsync =") [FAIL]
+[xUnit.net 00:00:00.52]     VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/stream-tools/browser-sources.md", anchor: "via `ListenLocalhost`", expectedJoined: "ListenLocalhost") [FAIL]
+[xUnit.net 00:00:00.52]     VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/architecture/web-server.md", anchor: "Shared DI pull-through", expectedJoined: "IEventBus|ILoggerFactory") [FAIL]
+  Failed VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/architecture/event-bus.md", anchor: "pulled into the embedded Kestrel container", expectedJoined: "IEventBus") [3 ms]
+  Error Message:
+   VyralBot/AppDocs/architecture/event-bus.md ('pulled into the embedded Kestrel container') cites WebServerService.cs:90-90, which does not contain 'IEventBus'; referenced text:                         listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
+
+  Stack Trace:
+     at VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(String docRelativePath, String anchor, String expectedJoined) in C:\Users\ourde\.codeden\wt\vyral\2f0a7c70\tests\VyralBot.UI.Tests\Issue266RegressionTests.cs:line 66
+   at InvokeStub_Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(Object, Span`1)
+   at System.Reflection.MethodBaseInvoker.InvokeWithFewArgs(Object obj, BindingFlags invokeAttr, Binder binder, Object[] parameters, CultureInfo culture)
+  Failed VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/stream-tools/browser-sources.md", anchor: "// src/VyralBot.Api/Services/WebServerService.cs:", expectedJoined: "audioClients|BroadcastAsync =") [1 ms]
+  Error Message:
+   VyralBot/AppDocs/stream-tools/browser-sources.md ('// src/VyralBot.Api/Services/WebServerService.cs:') cites WebServerService.cs:204-282, which does not contain 'BroadcastAsync ='; referenced text:             // middleware and MapControllers, so no /api route can ever be unauthenticated.
+            _app.UseMiddleware<VyralBot.Api.Middleware.ControlApiAuthMiddleware>();
+            _app.UseMiddleware<VyralBot.Api.Middleware.KickWebhookValidationMiddleware>();
+            _app.MapControllers();
+
+            // Minimal API for /audio-ws WebSocket endpoint
+            var audioClients = new System.Collections.Concurrent.ConcurrentDictionary<System.Net.WebSockets.WebSocket, bool>();
+            const int MaxAudioWebSocketClients = 16; // OBS browser sources (a handful) ΓÇö anything more is abuse
+            _app.Map("/audio-ws", async context =>
+            {
+                if (context.WebSockets.IsWebSocketRequest)
+                {
+                    // Origin check: legitimate clients are browser sources served
+                    // from this server (OBS loading http://localhost:<port>/audio.html),
+                    // so their Origin is loopback. Browsers do not apply CORS to
+                    // WebSockets, so without this check any web page open on the
+                    // user's machine could connect. Non-browser clients send no
+                    // Origin header and are allowed (the server binds loopback only).
+                    var origin = context.Request.Headers["Origin"].ToString();
+                    if (!string.IsNullOrEmpty(origin))
+                    {
+                        var isLoopbackOrigin = Uri.TryCreate(origin, UriKind.Absolute, out var originUri)
+                            && (originUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                                || originUri.Host.Equals("127.0.0.1", StringComparison.Ordinal)
+                                || originUri.Host.Equals("::1", StringComparison.Ordinal));
+                        if (!isLoopbackOrigin)
+                        {
+                            _logger.LogWarning("Rejected audio WebSocket with non-loopback Origin: {Origin}", origin);
+                            context.Response.StatusCode = 403; // Forbidden
+                            return;
+                        }
+                    }
+
+                    // Connection cap so a looping/reconnecting page cannot exhaust
+                    // sockets and broadcast fan-out.
+                    if (audioClients.Count >= MaxAudioWebSocketClients)
+                    {
+                        _logger.LogWarning("Audio WebSocket connection limit reached ({Limit}) - rejecting new client", MaxAudioWebSocketClients);
+                        context.Response.StatusCode = 503; // Service Unavailable
+                        return;
+                    }
+
+                    var ws = await context.WebSockets.AcceptWebSocketAsync();
+                    audioClients[ws] = true;
+                    VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClientConnected();
+                    _logger.LogInformation("Audio WebSocket client connected. Total: {Count}", audioClients.Count);
+                    var buffer = new byte[1024 * 4];
+                    try
+                    {
+                        while (ws.State == System.Net.WebSockets.WebSocketState.Open)
+                        {
+                            var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), context.RequestAborted);
+                            if (result.MessageType == System.Net.WebSockets.WebSocketMessageType.Close)
+                                break;
+                            // No incoming messages expected from client
+                        }
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (Exception ex) { _logger.LogWarning(ex, "Audio WebSocket error"); }
+                    finally
+                    {
+                        audioClients.TryRemove(ws, out _);
+                        VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClientDisconnected();
+                        await ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "Closing", context.RequestAborted);
+                        _logger.LogInformation("Audio WebSocket client disconnected. Total: {Count}", audioClients.Count);
+                    }
+                }
+                else
+                {
+                    context.Response.StatusCode = 400;
+                }
+            });
+
+            // Expose a static method to broadcast to all audio clients.
+            // Kept in _audioBroadcast so StopAsync / a failed start can
+            // uninstall this exact delegate (issue #257); a successful
+            // restart overwrites it with a delegate over the new client set.
+            _audioBroadcast = async (string message) =>
+            {
+
+  Stack Trace:
+     at VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(String docRelativePath, String anchor, String expectedJoined) in C:\Users\ourde\.codeden\wt\vyral\2f0a7c70\tests\VyralBot.UI.Tests\Issue266RegressionTests.cs:line 66
+   at InvokeStub_Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(Object, Span`1)
+   at System.Reflection.MethodBaseInvoker.InvokeWithFewArgs(Object obj, BindingFlags invokeAttr, Binder binder, Object[] parameters, CultureInfo culture)
+  Failed VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/stream-tools/browser-sources.md", anchor: "via `ListenLocalhost`", expectedJoined: "ListenLocalhost") [1 ms]
+  Error Message:
+   VyralBot/AppDocs/stream-tools/browser-sources.md ('via `ListenLocalhost`') cites WebServerService.cs:82-86, which does not contain 'ListenLocalhost'; referenced text:                     {
+                        listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
+                    });
+                }
+                else
+
+  Stack Trace:
+     at VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(String docRelativePath, String anchor, String expectedJoined) in C:\Users\ourde\.codeden\wt\vyral\2f0a7c70\tests\VyralBot.UI.Tests\Issue266RegressionTests.cs:line 66
+   at InvokeStub_Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(Object, Span`1)
+   at System.Reflection.MethodBaseInvoker.InvokeWithFewArgs(Object obj, BindingFlags invokeAttr, Binder binder, Object[] parameters, CultureInfo culture)
+  Failed VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/architecture/web-server.md", anchor: "Shared DI pull-through", expectedJoined: "IEventBus|ILoggerFactory") [< 1 ms]
+  Error Message:
+   VyralBot/AppDocs/architecture/web-server.md ('Shared DI pull-through') cites WebServerService.cs:90-91, which does not contain 'IEventBus'; referenced text:                         listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
+                    });
+
+  Stack Trace:
+     at VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(String docRelativePath, String anchor, String expectedJoined) in C:\Users\ourde\.codeden\wt\vyral\2f0a7c70\tests\VyralBot.UI.Tests\Issue266RegressionTests.cs:line 66
+   at InvokeStub_Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(Object, Span`1)
+   at System.Reflection.MethodBaseInvoker.InvokeWithFewArgs(Object obj, BindingFlags invokeAttr, Binder binder, Object[] parameters, CultureInfo culture)
+[xUnit.net 00:00:00.52]     VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/stream-tools/browser-sources.md", anchor: "assigns that delegate a lambda", expectedJoined: "BroadcastAsync =") [FAIL]
+[xUnit.net 00:00:00.52]     VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/stream-tools/browser-sources.md", anchor: "pulls shared services", expectedJoined: "IEventBus|ILoggerFactory") [FAIL]
+  Failed VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/stream-tools/browser-sources.md", anchor: "assigns that delegate a lambda", expectedJoined: "BroadcastAsync =") [1 ms]
+  Error Message:
+   VyralBot/AppDocs/stream-tools/browser-sources.md ('assigns that delegate a lambda') cites WebServerService.cs:272-282, which does not contain 'BroadcastAsync ='; referenced text:                 {
+                    context.Response.StatusCode = 400;
+                }
+            });
+
+            // Expose a static method to broadcast to all audio clients.
+            // Kept in _audioBroadcast so StopAsync / a failed start can
+            // uninstall this exact delegate (issue #257); a successful
+            // restart overwrites it with a delegate over the new client set.
+            _audioBroadcast = async (string message) =>
+            {
+
+  Stack Trace:
+     at VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(String docRelativePath, String anchor, String expectedJoined) in C:\Users\ourde\.codeden\wt\vyral\2f0a7c70\tests\VyralBot.UI.Tests\Issue266RegressionTests.cs:line 66
+   at InvokeStub_Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(Object, Span`1)
+   at System.Reflection.MethodBaseInvoker.InvokeWithFewArgs(Object obj, BindingFlags invokeAttr, Binder binder, Object[] parameters, CultureInfo culture)
+  Failed VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(docRelativePath: "VyralBot/AppDocs/stream-tools/browser-sources.md", anchor: "pulls shared services", expectedJoined: "IEventBus|ILoggerFactory") [1 ms]
+  Error Message:
+   VyralBot/AppDocs/stream-tools/browser-sources.md ('pulls shared services') cites WebServerService.cs:90-91, which does not contain 'IEventBus'; referenced text:                         listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
+                    });
+
+  Stack Trace:
+     at VyralBot.UI.Tests.Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(String docRelativePath, String anchor, String expectedJoined) in C:\Users\ourde\.codeden\wt\vyral\2f0a7c70\tests\VyralBot.UI.Tests\Issue266RegressionTests.cs:line 66
+   at InvokeStub_Issue266RegressionTests.AppDocsWebServerServiceLineRefs_PointAtDescribedCode(Object, Span`1)
+   at System.Reflection.MethodBaseInvoker.InvokeWithFewArgs(Object obj, BindingFlags invokeAttr, Binder binder, Object[] parameters, CultureInfo culture)
+[xUnit.net 00:00:00.67]     VyralBot.UI.Tests.Wave17bStreamLiveTriggerTests.DirectionKey_SelectedByIsLive_AliasedWorkflowsFireEndToEnd [FAIL]
+  Failed VyralBot.UI.Tests.Wave17bStreamLiveTriggerTests.DirectionKey_SelectedByIsLive_AliasedWorkflowsFireEndToEnd [7 ms]
+  Error Message:
+   Assert.Equal() Failure: Values differ
+Expected: 2
+Actual:   0
+  Stack Trace:
+     at VyralBot.UI.Tests.Wave17bStreamLiveTriggerTests.DirectionKey_SelectedByIsLive_AliasedWorkflowsFireEndToEnd() in C:\Users\ourde\.codeden\wt\vyral\2f0a7c70\tests\VyralBot.UI.Tests\Wave17bStreamLiveTriggerTests.cs:line 328
+   at VyralBot.UI.Tests.Wave17bStreamLiveTriggerTests.DirectionKey_SelectedByIsLive_AliasedWorkflowsFireEndToEnd() in C:\Users\ourde\.codeden\wt\vyral\2f0a7c70\tests\VyralBot.UI.Tests\Wave17bStreamLiveTriggerTests.cs:line 328
+--- End of stack trace from previous location ---
+[xUnit.net 00:00:00.72]     VyralBot.UI.Tests.Wave16PollCommandsTests.PollStartInline_OptionalDurationMinutes_SetsScheduledEnd [SKIP]
+  Skipped VyralBot.UI.Tests.Wave16PollCommandsTests.PollStartInline_OptionalDurationMinutes_SetsScheduledEnd [1 ms]
+[xUnit.net 00:00:00.73]     VyralBot.UI.Tests.Wave16PollCommandsTests.PollStartInline_ParsesQuestionAndTwoToSixOptions [SKIP]
+  Skipped VyralBot.UI.Tests.Wave16PollCommandsTests.PollStartInline_ParsesQuestionAndTwoToSixOptions [1 ms]
+[xUnit.net 00:00:00.76]     VyralBot.UI.Tests.Wave16PollCommandsTests.VoteAlias_RoutesToActivePoll [SKIP]
+  Skipped VyralBot.UI.Tests.Wave16PollCommandsTests.VoteAlias_RoutesToActivePoll [1 ms]
+[xUnit.net 00:00:17.28]     VyralBot.UI.Tests.NgrokProbeIssue152Tests.WizardProbe_GrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsInstalled [FAIL]
+  Failed VyralBot.UI.Tests.NgrokProbeIssue152Tests.WizardProbe_GrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsInstalled [5 s]
+  Error Message:
+   Wizard probe took 5.1s with the version line already captured ΓÇö expected well under the previous ~7s bound (< 5s) (issue #152).
+  Stack Trace:
+     at VyralBot.UI.Tests.NgrokProbeIssue152Tests.WizardProbe_GrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsInstalled() in C:\Users\ourde\.codeden\wt\vyral\2f0a7c70\tests\VyralBot.UI.Tests\NgrokProbeIssue152Tests.cs:line 294
+--- End of stack trace from previous location ---
+[xUnit.net 00:00:20.87]     VyralBot.UI.Tests.StreamEffectFollowUp216Tests.Hue_SetPower_SlowPriorGets_AreParallelWithBoundedConcurrency [FAIL]
+  Failed VyralBot.UI.Tests.StreamEffectFollowUp216Tests.Hue_SetPower_SlowPriorGets_AreParallelWithBoundedConcurrency [3 s]
+  Error Message:
+   prior snapshot + toggles took 3510ms; sequential GETs alone would exceed 2400ms
+  Stack Trace:
+     at VyralBot.UI.Tests.StreamEffectFollowUp216Tests.Hue_SetPower_SlowPriorGets_AreParallelWithBoundedConcurrency() in C:\Users\ourde\.codeden\wt\vyral\2f0a7c70\tests\VyralBot.UI.Tests\StreamEffectFollowUp216Tests.cs:line 181
+--- End of stack trace from previous location ---
+
+Failed!  - Failed:     9, Passed:  2974, Skipped:     3, Total:  2986, Duration: 6 m 1 s - VyralBot.UI.Tests.dll (net10.0)
