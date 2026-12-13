@@ -23,20 +23,21 @@ remain as belt-and-braces (a second clear is harmless).
 
 ## Registrants (primary seam + belt-and-braces bus subscription)
 - `StreamEffectsConfigService` (`VyralBot.UI`) — drops the 250ms provider TTL cache via `InvalidateCaches()` (issue #382/#389; pre-fix stale window bounded only by the TTL).
-- `CurrencyService` — settings cache, unified-target/config caches, chat-activity stamps, first-chat-bonus set (pre-fix backstops: 5min / 60s / 30s TTLs).
+- `CurrencyService` — settings cache, unified-target/config caches, chat-activity stamps, first-chat-bonus set (pre-fix backstops: 5min / 60s / 30s TTLs). Issue #395: invalidation bumps a generation stamp first; fills started pre-switch (settings load, unified-config read, unified-target resolution, stamp writes) check the stamp at write time and discard instead of recaching the old profile's values.
 - `WatchtimeService` — per-viewer activity stamps (pre-fix: a lagged switch could suppress the new profile's first persist for up to the 1-minute persist interval).
-- `ChatEventSettingsService` — settings dictionary (pre-fix: **no TTL backstop** — a lagged/dropped switch event served previous-profile settings indefinitely; worst case of the pattern).
+- `ChatEventSettingsService` — settings dictionary (pre-fix: **no TTL backstop** — a lagged/dropped switch event served previous-profile settings indefinitely; worst case of the pattern). Issue #395: the clear is non-blocking on the switch thread — it bumps a generation, tries the cache lock without waiting, and defers the dictionary clear to a background task when a load holds the lock; in-flight fills stamped with the old generation discard and retry against the new profile.
+- `SoundService` — re-points its per-profile sounds-directory pointer (`_soundsDirectory`, volatile) via `RefreshSoundsDirectory()` (issue #395; previously bus-only, so a lagged/dropped switch event kept serving the previous profile's sound library).
 
 Deliberately NOT registered: `MainViewModel` (its switch handler is the
 full disconnect/dispose/reload teardown — it must stay on the bus, never
-block the switch thread) and `SoundService` (re-resolves the per-profile
-sounds directory on the event; bus-only).
+block the switch thread).
 
 ## Callback contract
 Cheap, synchronous, non-blocking clears only — the switch thread must
-never wait on a handler queue. (ChatEventSettingsService's clear takes
-its cache semaphore briefly, bounded by one in-flight cache load;
-acceptable on the rare user-initiated switch.)
+never wait on a handler queue or on a lock held across I/O. A callback
+whose clear needs a contended lock defers the clear (background task)
+and relies on a generation bump to keep stale fills from repopulating
+in the meantime (ChatEventSettingsService, issue #395).
 
 ## Tests
 `tests/VyralBot.UI.Tests/StreamEffectsProfileSwitchSaturation389Tests.cs` —
@@ -46,3 +47,11 @@ first post-switch probe already re-reads profile B) plus registry pins
 (throwing-callback isolation, duplicate registration invoked once, null
 guard) and CurrencyService/WatchtimeService synchronous-clear pins. The
 bus-only #382 pins remain in `StreamEffectsProfileSwitch382Tests.cs`.
+
+`tests/VyralBot.UI.Tests/ProfileSwitchFollowUps395Tests.cs` (issue #395) —
+ChatEventSettingsService: registry invalidation returns promptly while a
+gated cache load is in flight, and the in-flight fill discards/reloads
+profile B; SoundService: registry invalidation (no bus delivery)
+re-points the sounds directory; CurrencyService: pre-switch settings and
+unified-config/resolution fills completing post-switch do not recache
+profile A.

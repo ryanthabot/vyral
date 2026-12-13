@@ -17,6 +17,15 @@ public class ChatEventSettingsService : IChatEventSettingsService
     private readonly Dictionary<string, ChatEventSetting> _settingsCache;
     private readonly SemaphoreSlim _cacheLock;
     private bool _isCacheLoaded;
+    // Issue #395: bumped by every invalidation. A cache load stamped with
+    // an older generation discards its fill and retries against the new
+    // profile instead of repopulating previous-profile rows, and the
+    // generation check on reads keeps a clear that landed (or is still
+    // deferred) between EnsureCacheLoadedAsync and the read from serving
+    // the stale dictionary. _loadedGeneration is only written under
+    // _cacheLock; -1 means "nothing loaded".
+    private long _cacheGeneration;
+    private long _loadedGeneration = -1;
 
     public ChatEventSettingsService(IDataService dataService, ILogger<ChatEventSettingsService> logger, IEventBus eventBus,
         IProfileSwitchCacheRegistry? switchCacheRegistry = null)
@@ -36,9 +45,14 @@ public class ChatEventSettingsService : IChatEventSettingsService
         // hook was the worst of the saturation-lag pattern (a delayed or
         // DropOldest-evicted switch event served previous-profile settings
         // indefinitely). The synchronous registry is now the primary seam;
-        // the bus subscription remains as belt-and-braces. InvalidateCache
-        // takes _cacheLock briefly — bounded by one in-flight cache load,
-        // acceptable on the rare user-initiated switch thread.
+        // the bus subscription remains as belt-and-braces.
+        //
+        // Issue #395: the registry clear must never stall the switch
+        // thread. InvalidateCache therefore does not block on _cacheLock:
+        // it bumps the generation (so an in-flight load discards its
+        // pre-switch fill and retries against the new profile), tries the
+        // lock without waiting, and defers the dictionary clear to a
+        // background task only when a load currently holds the lock.
         switchCacheRegistry?.Register(InvalidateCache);
 
         _eventBus.SubscribeAsync<ProfileSwitchedEvent>(async e =>
@@ -59,74 +73,114 @@ public class ChatEventSettingsService : IChatEventSettingsService
 
     private async Task EnsureCacheLoadedAsync()
     {
-        if (_isCacheLoaded)
-            return;
-
-        await _cacheLock.WaitAsync();
-        try
+        while (true)
         {
-            if (_isCacheLoaded)
+            var generation = Volatile.Read(ref _cacheGeneration);
+            if (_isCacheLoaded && Volatile.Read(ref _loadedGeneration) == generation)
                 return;
 
-            var allSettings = await _dataService.GetAllChatEventSettingsAsync();
-            _settingsCache.Clear();
-
-            foreach (var setting in allSettings)
+            await _cacheLock.WaitAsync();
+            try
             {
-                var key = GetCacheKey(setting.Platform, setting.EventType);
-                _settingsCache[key] = setting;
-            }
+                generation = Volatile.Read(ref _cacheGeneration);
+                if (_isCacheLoaded && _loadedGeneration == generation)
+                    return;
 
-            _isCacheLoaded = true;
-            _logger.LogInformation("Loaded {Count} chat event settings into cache", _settingsCache.Count);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to load chat event settings cache");
-            throw;
-        }
-        finally
-        {
-            _cacheLock.Release();
+                var allSettings = await _dataService.GetAllChatEventSettingsAsync();
+
+                // Issue #395 generation guard: a profile switch landed
+                // while this fill was in flight, so its rows belong to the
+                // previous profile. Discard and retry — the retry reads
+                // the new profile (the data service re-points the instant
+                // current_profile.txt flips).
+                if (Volatile.Read(ref _cacheGeneration) != generation)
+                    continue;
+
+                _settingsCache.Clear();
+
+                foreach (var setting in allSettings)
+                {
+                    var key = GetCacheKey(setting.Platform, setting.EventType);
+                    _settingsCache[key] = setting;
+                }
+
+                _loadedGeneration = generation;
+                _isCacheLoaded = true;
+                _logger.LogInformation("Loaded {Count} chat event settings into cache", _settingsCache.Count);
+                return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to load chat event settings cache");
+                throw;
+            }
+            finally
+            {
+                _cacheLock.Release();
+            }
         }
     }
 
+    /// <summary>
+    /// True when the dictionary currently holds rows loaded under the
+    /// current generation. Caller must hold <see cref="_cacheLock"/>.
+    /// </summary>
+    private bool IsCacheCurrentLocked()
+        => _isCacheLoaded
+            && _loadedGeneration == Volatile.Read(ref _cacheGeneration);
+
     public async Task<ChatEventSetting?> GetSettingAsync(string platform, string eventType)
     {
-        await EnsureCacheLoadedAsync();
-
         var key = GetCacheKey(platform, eventType);
-        
-        await _cacheLock.WaitAsync();
-        try
+
+        while (true)
         {
-            return _settingsCache.TryGetValue(key, out var setting) ? setting : null;
-        }
-        finally
-        {
-            _cacheLock.Release();
+            await EnsureCacheLoadedAsync();
+
+            await _cacheLock.WaitAsync();
+            try
+            {
+                // Issue #395: an invalidation landed between the ensure
+                // above and this lock acquisition (its dictionary clear
+                // may also still be deferred). Never serve the stale
+                // dictionary — loop and reload under the new generation.
+                if (!IsCacheCurrentLocked())
+                    continue;
+
+                return _settingsCache.TryGetValue(key, out var setting) ? setting : null;
+            }
+            finally
+            {
+                _cacheLock.Release();
+            }
         }
     }
 
     public async Task<IEnumerable<ChatEventSetting>> GetAllSettingsAsync(string? platform = null)
     {
-        await EnsureCacheLoadedAsync();
-
-        await _cacheLock.WaitAsync();
-        try
+        while (true)
         {
-            if (string.IsNullOrEmpty(platform))
+            await EnsureCacheLoadedAsync();
+
+            await _cacheLock.WaitAsync();
+            try
             {
-                return _settingsCache.Values.ToList();
-            }
+                if (!IsCacheCurrentLocked())
+                    continue;
 
-            return _settingsCache.Values
-                .Where(s => s.Platform.Equals(platform, StringComparison.OrdinalIgnoreCase))
-                .ToList();
-        }
-        finally
-        {
-            _cacheLock.Release();
+                if (string.IsNullOrEmpty(platform))
+                {
+                    return _settingsCache.Values.ToList();
+                }
+
+                return _settingsCache.Values
+                    .Where(s => s.Platform.Equals(platform, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+            }
+            finally
+            {
+                _cacheLock.Release();
+            }
         }
     }
 
@@ -135,14 +189,21 @@ public class ChatEventSettingsService : IChatEventSettingsService
         if (setting == null)
             throw new ArgumentNullException(nameof(setting));
 
+        // Issue #395: a switch landing during the DB write must not let
+        // this (previous-profile) row be inserted into the new profile's
+        // cache afterwards.
+        var generation = Volatile.Read(ref _cacheGeneration);
         await _dataService.SaveChatEventSettingAsync(setting);
 
         var key = GetCacheKey(setting.Platform, setting.EventType);
-        
+
         await _cacheLock.WaitAsync();
         try
         {
-            _settingsCache[key] = setting;
+            if (Volatile.Read(ref _cacheGeneration) == generation)
+            {
+                _settingsCache[key] = setting;
+            }
             _logger.LogInformation("Saved chat event setting: {Platform}/{EventType}", setting.Platform, setting.EventType);
         }
         finally
@@ -199,18 +260,65 @@ public class ChatEventSettingsService : IChatEventSettingsService
         );
     }
 
+    /// <summary>
+    /// Drops the settings cache without ever blocking the caller
+    /// (issue #395: this runs synchronously on the profile-switch thread
+    /// via <see cref="IProfileSwitchCacheRegistry"/> — a hung or slow
+    /// in-flight cache load must not stall <c>SwitchProfileAsync</c>).
+    /// The generation bump is immediate and authoritative: in-flight
+    /// fills discard themselves and reads reload. When the lock is free
+    /// the dictionary clears right here; otherwise the clear is deferred
+    /// to a background task that takes the lock when the holder releases
+    /// it (a second, harmless clear of an already-stale dictionary).
+    /// </summary>
     public void InvalidateCache()
     {
-        _cacheLock.Wait();
+        Interlocked.Increment(ref _cacheGeneration);
+
+        if (!_cacheLock.Wait(TimeSpan.Zero))
+        {
+            _ = Task.Run(DeferredInvalidateCache);
+            return;
+        }
+
         try
         {
-            _settingsCache.Clear();
-            _isCacheLoaded = false;
+            ClearCacheLocked();
             _logger.LogInformation("Chat event settings cache invalidated");
         }
         finally
         {
             _cacheLock.Release();
         }
+    }
+
+    private void DeferredInvalidateCache()
+    {
+        try
+        {
+            _cacheLock.Wait();
+            try
+            {
+                ClearCacheLocked();
+            }
+            finally
+            {
+                _cacheLock.Release();
+            }
+
+            _logger.LogInformation("Chat event settings cache invalidated (deferred clear)");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Deferred chat event settings cache clear failed");
+        }
+    }
+
+    /// <summary>Caller must hold <see cref="_cacheLock"/>.</summary>
+    private void ClearCacheLocked()
+    {
+        _settingsCache.Clear();
+        _isCacheLoaded = false;
+        _loadedGeneration = -1;
     }
 }

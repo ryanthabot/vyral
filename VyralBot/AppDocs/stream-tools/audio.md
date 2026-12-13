@@ -22,7 +22,7 @@ Open **Stream Tools → Audio Settings** in the sidebar (also reachable from the
 - **Streamer Sounds** (toggle, on by default) — "Play sounds locally in the app (you hear them)." When on, every event sound also plays on your desktop through Vyral itself — every supported format (`.wav`/`.mp3`/`.ogg`/`.m4a`) plays locally with volume honored, one short-lived MediaPlayer instance per sound so simultaneous effects overlap.
 - **Stream Sounds** (toggle, on by default) — "Send sounds to browser source (viewers hear them)." When on, event sounds are also broadcast over WebSocket to the OBS browser-source page, at the computed volume. See [Browser Sources](browser-sources.md) for the OBS setup.
 
-At least one of the two toggles must be on for any sound to play at all; if both are off, sound playback is skipped entirely (SoundService.cs:276-281).
+At least one of the two toggles must be on for any sound to play at all; if both are off, sound playback is skipped entirely (SoundService.cs:302-307).
 
 ### Volume card
 
@@ -52,15 +52,15 @@ All state lives in one `AudioSettings` JSON blob stored under the Configs key `A
 
 - **Load** — `AudioSettingsViewModel.InitializeAsync` deserializes the blob into its observable properties, then resolves the port from `GetWebServerSettingsAsync()` (5000 fallback) to set `WebSocketPort` and `BrowserSourceUrl`, and starts the 2-second client-count polling timer (AudioSettingsViewModel.cs:95-129).
 - **Save** — `SaveSettingsAsync` is a read-modify-write of the shared blob (the Sounds page and SoundService defaults share it): only `StreamerSoundsEnabled`, `StreamSoundsEnabled`, and `MasterVolume` are overwritten, plus the port mirror for information (`settings.WebSocketPort = _serverPort` — no runtime reader). It persists via `SetConfigValueAsync("AudioSettings", json)` (AudioSettingsViewModel.cs:140-176).
-- **Consume** — `SoundService.GetAudioSettingsAsync` reads the same Configs key *on every play* (SoundService.cs:700-735), so there is no caching and no in-memory sync problem; unsaved UI edits simply have no effect until saved.
+- **Consume** — `SoundService.GetAudioSettingsAsync` reads the same Configs key *on every play* (SoundService.cs:726-761), so there is no caching and no in-memory sync problem; unsaved UI edits simply have no effect until saved.
 - **Client count** — a `DispatcherTimer` polls `AudioWebSocketBroadcaster.ConnectedClientCount` (the Kestrel `/audio-ws` client set) every 2 seconds and updates `ConnectedClients` (AudioSettingsViewModel.cs:217-228). Because the VM is a DI singleton, the timer is created once and disposed only at shutdown — negligible cost, but it ticks even while the page is not visible (KI-32).
 
-Playback decisions in `SoundService.PlaySoundFileAsync` (SoundService.cs:304-366):
+Playback decisions in `SoundService.PlaySoundFileAsync` (SoundService.cs:330-392):
 
-- If `StreamerSoundsEnabled` → `PlayLocalSoundAsync` on a background thread → `PlayWithMediaPlayer`: a per-playback WPF `MediaPlayer` on its own short-lived STA thread, every format, volume applied (SoundService.cs:769-838).
+- If `StreamerSoundsEnabled` → `PlayLocalSoundAsync` on a background thread → `PlayWithMediaPlayer`: a per-playback WPF `MediaPlayer` on its own short-lived STA thread, every format, volume applied (SoundService.cs:795-864).
 - If `StreamSoundsEnabled` → serialize the camelCase play payload (`{"type":"play","sound":...,"volume":0..1}`) and invoke the static `AudioWebSocketBroadcaster.BroadcastAsync` delegate, which the embedded Kestrel server points at all connected `/audio-ws` sockets. See [Browser Sources](browser-sources.md) for the full server side.
 
-Volume math (SoundService.cs:291-294): final volume = `MasterVolume / 100f` × per-event volume (itself a 0–1 value read from `EventVolume_<Platform>_<event>`; see [Sounds Management](sounds.md)).
+Volume math (SoundService.cs:317-320): final volume = `MasterVolume / 100f` × per-event volume (itself a 0–1 value read from `EventVolume_<Platform>_<event>`; see [Sounds Management](sounds.md)).
 
 The page has no `IAudioWebSocketServer` dependency anymore — the commented-out field in AudioSettingsViewModel.cs:14 ("No longer needed") marks the transition from the legacy 8080 HttpListener server to Kestrel.
 
@@ -70,14 +70,14 @@ The page has no `IAudioWebSocketServer` dependency anymore — the commented-out
 |---|---|
 | [AudioSettingsViewModel.cs](../../src/VyralBot.UI/ViewModels/AudioSettingsViewModel.cs) | Page logic: load/save the `AudioSettings` blob, mirror the web-server port, live client-count poll, real server restart, test sound, copy URL |
 | [AudioSettingsView.xaml](../../src/VyralBot.UI/Views/AudioSettingsView.xaml) | The page: Sound Output toggles, Volume card, WebSocket Server card, Browser Source (OBS) card, Test/Save buttons |
-| [SoundService.cs](../../src/VyralBot.Core/Services/Audio/SoundService.cs) | Reads the blob on every play; gates local vs browser output; defines the `AudioSettings` DTO (SoundService.cs:841-850) |
+| [SoundService.cs](../../src/VyralBot.Core/Services/Audio/SoundService.cs) | Reads the blob on every play; gates local vs browser output; defines the `AudioSettings` DTO (SoundService.cs:867-876) |
 | [ISoundService.cs](../../src/VyralBot.Core/Services/Audio/ISoundService.cs) | Service interface consumed by the page's Test Sound and by event triggers |
 | [AudioWebSocketBroadcaster.cs](../../src/VyralBot.Core/Services/Audio/AudioWebSocketBroadcaster.cs) | Static delegate bridging SoundService broadcasts to the Kestrel server's WebSocket clients |
 | [WebServerService.cs](../../src/VyralBot.Api/Services/WebServerService.cs) | The embedded Kestrel server (localhost, default port 5000) that serves the browser-source page and `/audio-ws` |
 
 ### The settings blob
 
-The DTO is defined alongside SoundService (SoundService.cs:841-850) — note the DTO's port default of 8080, a leftover that never surfaces because the ViewModel always writes the resolved web-server port into it:
+The DTO is defined alongside SoundService (SoundService.cs:867-876) — note the DTO's port default of 8080, a leftover that never surfaces because the ViewModel always writes the resolved web-server port into it:
 
 ```csharp
 public class AudioSettings
@@ -105,7 +105,7 @@ await _dataService.SetConfigValueAsync("AudioSettings", settingsJson);
 ### How the toggles gate playback
 
 ```csharp
-// SoundService.cs:321-357 (excerpt) — read on every single play
+// SoundService.cs:347-383 (excerpt) — read on every single play
 var settings = await GetAudioSettingsAsync();
 
 // Play locally for streamer
@@ -168,7 +168,7 @@ Related settings that this page depends on but does not own:
 Every item below is verified against the current code. See the [known issues ledger](../reference/known-issues.md) for app-wide context.
 
 1. **Stream Sounds (viewer-side) works** — the broadcast is the camelCase `{"type":"play",...}` shape with volume honored. Full analysis in [Browser Sources](browser-sources.md). [known issues ledger](../reference/known-issues.md) (KI-4 resolved)
-2. **Local playback supports every format** — fixed 2026-11-07: all formats (`.wav`, `.mp3`, `.ogg`, `.m4a`) play through WPF `MediaPlayer` on a short-lived STA thread, so the volume sliders apply locally too; the old wav-only `System.Media.SoundPlayer` path is gone (SoundService.cs:769-838). [known issues ledger](../reference/known-issues.md)
+2. **Local playback supports every format** — fixed 2026-11-07: all formats (`.wav`, `.mp3`, `.ogg`, `.m4a`) play through WPF `MediaPlayer` on a short-lived STA thread, so the volume sliders apply locally too; the old wav-only `System.Media.SoundPlayer` path is gone (SoundService.cs:795-864). [known issues ledger](../reference/known-issues.md)
 3. **The port follows Web Server settings** — the audio browser source and `/audio-ws` ride the embedded Kestrel server, so the port is whatever Web Server settings says (default 5000); this page mirrors it read-only, and a mid-session port change takes effect after an app restart (KI-16 resolved). [known issues ledger](../reference/known-issues.md)
 4. **"Connected Clients" is live** — a 2-second poll of `AudioWebSocketBroadcaster.ConnectedClientCount` (AudioSettingsViewModel.cs:309-332); you can see whether OBS is attached from this page. [known issues ledger](../reference/known-issues.md)
 5. **The client-count timer only stops at shutdown** — the VM is a DI singleton, so its polling timer runs for the whole process lifetime, visible page or not (negligible cost — KI-32). [known issues ledger](../reference/known-issues.md)

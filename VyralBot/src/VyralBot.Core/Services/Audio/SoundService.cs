@@ -18,7 +18,9 @@ public class SoundService : ISoundService
     private readonly IDataService _dataService;
     private readonly IProfileService? _profileService;
     private readonly string _globalDirectory = Path.Combine(AppContext.BaseDirectory, "wwwroot", "sounds");
-    private string _soundsDirectory;
+    // Volatile: the profile-switch registry re-points this on the switch
+    // thread while playback/upload callers read it from other threads.
+    private volatile string _soundsDirectory;
 
     // Upper bound on dedupe suffixes tried by UploadSoundAsync, so a library
     // planted with many unusable (e.g. escaping-link) candidates terminates
@@ -29,7 +31,8 @@ public class SoundService : ISoundService
         ILogger<SoundService> logger,
         IDataService dataService,
         IProfileService? profileService = null,
-        IEventBus? eventBus = null)
+        IEventBus? eventBus = null,
+        IProfileSwitchCacheRegistry? switchCacheRegistry = null)
     {
         _logger = logger;
         _dataService = dataService;
@@ -48,6 +51,17 @@ public class SoundService : ISoundService
         Directory.CreateDirectory(_soundsDirectory);
         MigrateLegacySounds(_globalDirectory);
 
+        // Issue #395: the sounds directory is a per-profile pointer, so
+        // it belongs on the synchronous #389 seam like every other
+        // profile-scoped cache: ProfileService invokes the registry on
+        // the switch thread right after rewriting current_profile.txt,
+        // whereas the bus handler below only runs when the queued event
+        // is eventually dispatched (and never if DropOldest evicts it) —
+        // until then playback/uploads would keep using the previous
+        // profile's library. The bus subscription remains as
+        // belt-and-braces (re-resolving to the same directory is a no-op).
+        switchCacheRegistry?.Register(RefreshSoundsDirectory);
+
         if (eventBus != null)
         {
             eventBus.SubscribeAsync<ProfileSwitchedEvent>(async e =>
@@ -56,11 +70,23 @@ public class SoundService : ISoundService
                     "Profile switched ({OldProfile} -> {NewProfile}); switching sounds directory",
                     e.OldProfileName, e.NewProfileName);
 
-                _soundsDirectory = ResolveSoundsDirectory();
-                Directory.CreateDirectory(_soundsDirectory);
+                RefreshSoundsDirectory();
                 await Task.CompletedTask;
             });
         }
+    }
+
+    /// <summary>
+    /// Re-points <see cref="_soundsDirectory"/> at the now-current
+    /// profile's sounds folder (issue #395 registry seam, shared with the
+    /// belt-and-braces bus handler). Runs synchronously on the switch
+    /// thread: one current-profile resolution plus a directory-ensure
+    /// (a no-op when the folder already exists).
+    /// </summary>
+    private void RefreshSoundsDirectory()
+    {
+        _soundsDirectory = ResolveSoundsDirectory();
+        Directory.CreateDirectory(_soundsDirectory);
     }
 
     /// <summary>

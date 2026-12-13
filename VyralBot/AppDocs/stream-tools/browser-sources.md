@@ -186,7 +186,7 @@ public static class AudioWebSocketBroadcaster
 }
 ```
 
-When Kestrel starts, `WebServerService` installs its fan-out lambda (kept in `_audioBroadcast` and assigned to `AudioWebSocketBroadcaster.BroadcastAsync`) into that delegate, so it sends the string as a text frame to every connected `/audio-ws` socket (WebServerService.cs:540-638). The payload is encoded once per broadcast, and each client's send is bounded (2 s timeout, per-client fault handling, issue #365) — a stalled browser source is logged and skipped instead of hanging every sound play or faulting the sends to the other clients. Sends are serialized per client through a per-socket send gate (issue #393): broadcasts arrive from independent concurrent paths and a WebSocket allows only one outstanding `SendAsync`, so without the gate a racing broadcast's outstanding-send `InvalidOperationException` was misread as a dead socket. A client whose send times out or faults (other than that outstanding-send concurrency fault, which drops only the frame) is also evicted from the broadcast set (issue #380: thread-safe removal, then best-effort `Abort()`/`Dispose()` by the removal winner), so later broadcasts skip it immediately instead of paying the 2 s stall again; healthy clients are unaffected and an evicted client is never resurrected. When `SoundService.PlaySoundFileAsync` wants to play a sound browser-side, it serializes an anonymous camelCase `{type, sound, volume}` payload to JSON, snapshots the delegate once, and invokes the snapshot (SoundService.cs:329-357). If the web server is not running, the snapshot is null and a warning is logged.
+When Kestrel starts, `WebServerService` installs its fan-out lambda (kept in `_audioBroadcast` and assigned to `AudioWebSocketBroadcaster.BroadcastAsync`) into that delegate, so it sends the string as a text frame to every connected `/audio-ws` socket (WebServerService.cs:540-638). The payload is encoded once per broadcast, and each client's send is bounded (2 s timeout, per-client fault handling, issue #365) — a stalled browser source is logged and skipped instead of hanging every sound play or faulting the sends to the other clients. Sends are serialized per client through a per-socket send gate (issue #393): broadcasts arrive from independent concurrent paths and a WebSocket allows only one outstanding `SendAsync`, so without the gate a racing broadcast's outstanding-send `InvalidOperationException` was misread as a dead socket. A client whose send times out or faults (other than that outstanding-send concurrency fault, which drops only the frame) is also evicted from the broadcast set (issue #380: thread-safe removal, then best-effort `Abort()`/`Dispose()` by the removal winner), so later broadcasts skip it immediately instead of paying the 2 s stall again; healthy clients are unaffected and an evicted client is never resurrected. When `SoundService.PlaySoundFileAsync` wants to play a sound browser-side, it serializes an anonymous camelCase `{type, sound, volume}` payload to JSON, snapshots the delegate once, and invokes the snapshot (SoundService.cs:355-383). If the web server is not running, the snapshot is null and a warning is logged.
 
 ### The page itself
 
@@ -262,7 +262,7 @@ ws.onmessage = (event) => {
 };
 ```
 
-What the server now sends (SoundService.cs:329-357):
+What the server now sends (SoundService.cs:355-383):
 
 ```csharp
 // Send to browser source for stream
@@ -290,7 +290,7 @@ if (settings.StreamSoundsEnabled)
 }
 ```
 
-And the payload SoundService broadcasts today (an anonymous camelCase object, SoundService.cs:337-342 — the old `AudioEvent` class was deleted with the legacy server):
+And the payload SoundService broadcasts today (an anonymous camelCase object, SoundService.cs:363-368 — the old `AudioEvent` class was deleted with the legacy server):
 
 ```csharp
 var payload = new

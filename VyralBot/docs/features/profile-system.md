@@ -98,10 +98,12 @@ MainViewModel (subscribed) — DisconnectAllPlatformsAsync:
     (reloads settings, reconnects the new profile's platforms)
 Profile-scoped cache invalidation (primarily the synchronous registry
 above; the ProfileSwitchedEvent subscriptions remain belt-and-braces):
-  ChatEventSettingsService, CurrencyService (settings + unified-target
-  caches), WatchtimeService (activity stamps), StreamEffectsConfigService
-  (provider TTL cache), SoundService (re-resolves per-profile sounds
-  directory; bus-only)
+  ChatEventSettingsService (non-blocking generation-guarded clear,
+  issue #395), CurrencyService (settings + unified-target caches,
+  generation-guarded fills, issue #395), WatchtimeService (activity
+  stamps), StreamEffectsConfigService (provider TTL cache),
+  SoundService (re-resolves per-profile sounds directory on the
+  registry seam, issue #395)
       ↓
 ProfileAwareDataService.GetCurrentService() detects profile change
   → Creates new DapperDataService with new DB path
