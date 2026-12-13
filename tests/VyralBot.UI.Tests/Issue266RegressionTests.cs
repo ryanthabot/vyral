@@ -28,6 +28,15 @@ namespace VyralBot.UI.Tests;
 ///     described symbol line must be covered by some AppDocs cited range
 ///     while every cited range must contain a described symbol, so a future
 ///     shift fails by name instead of silently pointing at unrelated code.
+///  5. (#346) The same semantic treatment for the remaining raw
+///     <c>SoundService.cs</c> line refs in the failing doc
+///     (<c>browser-sources.md</c>, the broadcast-bridge ranges): boundary
+///     pins plus a two-way symbol cover over that one doc, so a shift there
+///     fails by payload/broadcast name instead of by line number alone.
+///     (#342's lifecycle changes had renamed the broadcast lambda from
+///     <c>_audioBroadcast = async …</c> to a local <c>broadcast</c> kept in
+///     <c>_audioBroadcast</c>; the WebServer pins above are re-pointed at
+///     the current symbols.)
 ///
 /// The parallel-start cleanup half of #266 is pinned in
 /// <see cref="TunnelHostGateFlakeProbeTests"/>
@@ -59,7 +68,7 @@ public class Issue266RegressionTests
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "pulls shared services", "IEventBus|ILoggerFactory")]
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "`UseStaticFiles()` serves everything", "UseStaticFiles")]
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "endpoint maps `/audio-ws`", "Map(\"/audio-ws\"")]
-    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "installs its `_audioBroadcast` fan-out lambda", "BroadcastAsync =")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "installs its fan-out lambda (kept in `_audioBroadcast`", "broadcast = async (string message) =>|_audioBroadcast = broadcast;|BroadcastAsync = broadcast;")]
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "// src/VyralBot.Api/Services/WebServerService.cs:", "audioClients|BroadcastAsync =")]
     public void AppDocsWebServerServiceLineRefs_PointAtDescribedCode(string docRelativePath, string anchor, string expectedJoined)
     {
@@ -78,8 +87,8 @@ public class Issue266RegressionTests
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "pulls shared services", "IEventBus", "ILoggerFactory")]
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "`UseStaticFiles()` serves everything", "_app.UseStaticFiles(new StaticFileOptions", "});")]
     [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "endpoint maps `/audio-ws`", "var audioClients = ", "});")]
-    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "installs its `_audioBroadcast` fan-out lambda", "_audioBroadcast = async (string message) =>", "BroadcastAsync = _audioBroadcast;")]
-    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "// src/VyralBot.Api/Services/WebServerService.cs:", "var audioClients = ", "BroadcastAsync = _audioBroadcast;")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "installs its fan-out lambda (kept in `_audioBroadcast`", "broadcast = async (string message) =>", "BroadcastAsync = broadcast;")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "// src/VyralBot.Api/Services/WebServerService.cs:", "var audioClients = ", "BroadcastAsync = broadcast;")]
     public void AppDocsWebServerServiceLineRefs_BoundariesPointAtDescribedCode(string docRelativePath, string anchor, string firstLineExpected, string lastLineExpected)
     {
         var doc = ReadRepoFile(docRelativePath);
@@ -136,8 +145,9 @@ public class Issue266RegressionTests
             "_app.UseStaticFiles(new StaticFileOptions",
             "_app.Map(\"/audio-ws\"",
             "var audioClients = ",
-            "_audioBroadcast = async (string message) =>",
-            "AudioWebSocketBroadcaster.BroadcastAsync = _audioBroadcast;",
+            "broadcast = async (string message) =>",
+            "_audioBroadcast = broadcast;",
+            "AudioWebSocketBroadcaster.BroadcastAsync = broadcast;",
         };
 
         var symbolLines = new HashSet<int>();
@@ -163,6 +173,93 @@ public class Issue266RegressionTests
         {
             Assert.True(symbolLines.Any(line => line >= from && line <= to),
                 $"{doc} cites WebServerService.cs:{from}-{to}, which contains no described WebServerService symbol — stale pin (#310).");
+        }
+    }
+
+    // (#346) Boundary pins for the remaining raw SoundService.cs refs in
+    // browser-sources.md (the doc whose WebServerService refs drifted):
+    // first/last cited lines pinned to the broadcast block they describe,
+    // verified line-by-line against SoundService.cs.
+    [Theory]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "wants to play a sound browser-side", "// Send to browser source for stream", "}")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "What the server now sends", "// Send to browser source for stream", "}")]
+    [InlineData("VyralBot/AppDocs/stream-tools/browser-sources.md", "payload SoundService broadcasts today", "var payload = new", "};")]
+    public void AppDocsBrowserSourcesSoundServiceLineRefs_BoundariesPointAtDescribedCode(string docRelativePath, string anchor, string firstLineExpected, string lastLineExpected)
+    {
+        var doc = ReadRepoFile(docRelativePath);
+        var sourceLines = ReadRepoFile(SoundServiceRelativePath).Split('\n');
+        var (from, to) = FindCitedRange(doc, anchor, "SoundService.cs", docRelativePath, sourceLines.Length);
+
+        var firstLine = sourceLines[from - 1];
+        var lastLine = sourceLines[to - 1];
+        Assert.True(firstLine.Contains(firstLineExpected, StringComparison.Ordinal),
+            $"{docRelativePath} ('{anchor}') cites SoundService.cs:{from}-{to}; first cited line does not contain '{firstLineExpected}': {firstLine.Trim()}");
+        Assert.True(lastLine.Contains(lastLineExpected, StringComparison.Ordinal),
+            $"{docRelativePath} ('{anchor}') cites SoundService.cs:{from}-{to}; last cited line does not contain '{lastLineExpected}': {lastLine.Trim()}");
+    }
+
+    // (#346) Semantic two-way cover for EVERY SoundService.cs ref in
+    // browser-sources.md (the #310 pattern, scoped to the failing doc):
+    // enumerate the doc's refs, locate each described broadcast symbol by
+    // name search in SoundService.cs, and require every symbol occurrence
+    // to lie inside some cited range and every cited range to contain a
+    // described symbol. A future shift fails here by name, not silently.
+    [Fact]
+    public void AppDocsBrowserSourcesSoundServiceRefs_SemanticallyCoverDescribedSymbols()
+    {
+        const string docRelativePath = "VyralBot/AppDocs/stream-tools/browser-sources.md";
+        var doc = ReadRepoFile(docRelativePath);
+        var sourceLines = ReadRepoFile(SoundServiceRelativePath).Split('\n');
+
+        var refs = new List<(int From, int To)>();
+        foreach (Match match in Regex.Matches(doc, @"SoundService\.cs:(\d+)(?:-(\d+))?"))
+        {
+            var from = int.Parse(match.Groups[1].Value);
+            var to = match.Groups[2].Success ? int.Parse(match.Groups[2].Value) : from;
+            Assert.True(from >= 1 && to >= from && to <= sourceLines.Length,
+                $"{docRelativePath} cites SoundService.cs:{from}-{to} but the file has {sourceLines.Length} lines");
+            refs.Add((from, to));
+        }
+
+        Assert.True(refs.Count >= 3,
+            $"Expected at least the 3 known browser-sources.md SoundService.cs refs, found {refs.Count} — enumeration must not pass vacuously (#346).");
+
+        string[] describedSymbols =
+        {
+            "if (settings.StreamSoundsEnabled)",
+            "var broadcastVolume = Math.Clamp",
+            "var payload = new",
+            "type = \"play\",",
+            "sound = soundFile,",
+            "volume = broadcastVolume",
+            "var broadcastAsync = AudioWebSocketBroadcaster.BroadcastAsync;",
+            "await broadcastAsync(json);",
+            "No AudioWebSocketBroadcaster available to broadcast audio event",
+        };
+
+        var symbolLines = new HashSet<int>();
+        foreach (var symbol in describedSymbols)
+        {
+            var lines = sourceLines
+                .Select((line, index) => (line, index: index + 1))
+                .Where(x => x.line.Contains(symbol, StringComparison.Ordinal))
+                .Select(x => x.index)
+                .ToList();
+            Assert.True(lines.Count > 0,
+                $"Described SoundService symbol '{symbol}' not found by name search in SoundService.cs — docs describing it are stale (#346).");
+            foreach (var line in lines)
+            {
+                symbolLines.Add(line);
+                Assert.True(refs.Any(r => line >= r.From && line <= r.To),
+                    $"Symbol '{symbol}' is now at SoundService.cs:{line}, which no browser-sources.md cited range covers — re-pin the doc refs (#346 semantic pin). Cited ranges: " +
+                    string.Join(", ", refs.Select(r => $"{r.From}-{r.To}")));
+            }
+        }
+
+        foreach (var (from, to) in refs)
+        {
+            Assert.True(symbolLines.Any(line => line >= from && line <= to),
+                $"{docRelativePath} cites SoundService.cs:{from}-{to}, which contains no described SoundService symbol — stale pin (#346).");
         }
     }
 
