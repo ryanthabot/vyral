@@ -2746,15 +2746,22 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     /// would otherwise silently clear it). Clearing every box AFTER a
     /// successful load is intentional and still persists as null.
     /// </para>
+    /// <para>
+    /// Returns true only when the never-loaded guard skipped the persist, so
+    /// the caller can warn visibly in the save status instead of claiming
+    /// full success while this session's reply edits were not saved
+    /// (issue #223). Every other path — not a command trigger, no linked
+    /// row, unchanged, persisted, or a swallowed failure — returns false.
+    /// </para>
     /// </summary>
-    private async Task PersistPlatformResponsesAsync(Workflow workflow)
+    private async Task<bool> PersistPlatformResponsesAsync(Workflow workflow)
     {
         try
         {
             if (!string.Equals(workflow.Trigger?.Type, WorkflowTriggerTypes.Command, StringComparison.OrdinalIgnoreCase)
                 || string.IsNullOrWhiteSpace(workflow.SourceCommandId))
             {
-                return;
+                return false;
             }
 
             if (!_platformResponsesLoaded)
@@ -2762,13 +2769,13 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 _logger.LogWarning(
                     "Skipping per-platform response persist for command row {CommandId}: the boxes were never loaded, so blanks must not overwrite the saved replies",
                     workflow.SourceCommandId);
-                return;
+                return true;
             }
 
             var row = await _dataService.GetCommandAsync(workflow.SourceCommandId);
             if (row == null)
             {
-                return;
+                return false;
             }
 
             var json = Command.BuildPlatformResponsesJson(new Dictionary<string, string?>
@@ -2781,7 +2788,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
 
             if (string.Equals(row.PlatformResponsesJson, json, StringComparison.Ordinal))
             {
-                return; // unchanged — skip the write
+                return false; // unchanged — skip the write
             }
 
             row.PlatformResponsesJson = json;
@@ -2789,12 +2796,14 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             await _dataService.SaveCommandAsync(row);
             _logger.LogInformation("Flow {WorkflowId} saved per-platform responses for command {CommandName} ({CommandId})",
                 workflow.Id, row.Name, row.Id);
+            return false;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex,
                 "Could not persist per-platform responses for command row {CommandId} — save continues",
                 workflow.SourceCommandId);
+            return false;
         }
     }
 
@@ -5580,8 +5589,11 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             await EnsureCommandRowAsync(workflow);
 
             // Per-platform reply overrides persist onto the linked Command row
-            // (the linkage above is guaranteed before this runs).
-            await PersistPlatformResponsesAsync(workflow);
+            // (the linkage above is guaranteed before this runs). True means
+            // the never-loaded guard skipped the persist (issue #223) — the
+            // save still succeeds, but the status text below must say the
+            // per-platform replies were not saved.
+            bool platformResponsesSkippedNeverLoaded = await PersistPlatformResponsesAsync(workflow);
 
             // Component child workflows (button / select sub-flows) sync after
             // the parent row exists so the parent id in their component keys is
@@ -5602,7 +5614,9 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             _ = LoadSidePanelWorkflowsAsync();
             _ = LoadErrorLogsAsync();
 
-            StatusText = $"\"{workflow.Name}\" saved and live — triggers reloaded.";
+            StatusText = platformResponsesSkippedNeverLoaded
+                ? $"\"{workflow.Name}\" saved and live — triggers reloaded. Note: per-platform replies were not loaded, so they were not saved."
+                : $"\"{workflow.Name}\" saved and live — triggers reloaded.";
             _logger.LogInformation("Flow editor saved workflow '{Name}' ({WorkflowId}, {NodeCount} nodes)",
                 workflow.Name, workflow.Id, workflow.Nodes.Count);
 
