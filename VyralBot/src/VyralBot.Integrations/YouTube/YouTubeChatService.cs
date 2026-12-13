@@ -52,11 +52,16 @@ public class YouTubeChatService : IYouTubeService, IDisposable
     /// Per-discovery-round token-refresh budget (#170): shared by the
     /// 'active' and fallback broadcast queries in one
     /// <see cref="FindActiveLiveChatIdAsync"/> round so a persistently
-    /// rejected token costs at most one refresh per round, not one per query.
+    /// rejected token costs at most one successful refresh per round, not
+    /// one per query. Only a refresh that actually succeeded claims the
+    /// budget (#243): a failed refresh (proactive or reactive) leaves the
+    /// remaining paths free to make their one reactive attempt, while a
+    /// successful refresh claims it even if the broadcasts still reject
+    /// the new token, so the fallback query does not refresh again.
     /// </summary>
     private sealed class BroadcastDiscoveryRefreshBudget
     {
-        public bool RefreshAttempted { get; set; }
+        public bool RefreshSucceeded { get; set; }
     }
 
     private readonly HttpClient _httpClient;
@@ -1061,11 +1066,14 @@ public class YouTubeChatService : IYouTubeService, IDisposable
         {
             // One refresh budget for the whole round (#170): the proactive
             // expiry refresh (if any) and both broadcast queries share it, so
-            // a persistently rejected token costs at most one refresh per
-            // round instead of one per query.
+            // a persistently rejected token costs at most one successful
+            // refresh per round instead of one per query. The budget is
+            // claimed only when the proactive refresh actually succeeded
+            // (#243); a failed proactive refresh leaves the reactive
+            // refresh+retry on 401/403 available.
             var refreshBudget = new BroadcastDiscoveryRefreshBudget();
             if (await EnsureTokenFreshAsync(cancellationToken))
-                refreshBudget.RefreshAttempted = true;
+                refreshBudget.RefreshSucceeded = true;
 
             // First try active broadcasts
             var chatId = await QueryBroadcastsForChatIdAsync("active", cancellationToken, refreshBudget);
@@ -1099,9 +1107,11 @@ public class YouTubeChatService : IYouTubeService, IDisposable
     /// (#95): a persistently rejected token fails cleanly instead of the
     /// unbounded refresh-retry recursion this method used to perform.
     /// When <paramref name="refreshBudget"/> is supplied (#170) that single
-    /// refresh is shared across both queries of a discovery round: the
-    /// fallback query still runs with the possibly-refreshed token but does
-    /// not refresh again.
+    /// successful refresh is shared across both queries of a discovery
+    /// round: the fallback query still runs with the possibly-refreshed
+    /// token but does not refresh again after a success. A failed refresh
+    /// does not claim the budget (#243), so the fallback query may still
+    /// make its own reactive attempt on a transient failure.
     /// </summary>
     /// <param name="broadcastStatus">Status filter (active, upcoming, completed) or null for all broadcasts.</param>
     /// <param name="refreshBudget">Shared per-round refresh budget, or null for a standalone query (own single-refresh bound).</param>
@@ -1134,17 +1144,19 @@ public class YouTubeChatService : IYouTubeService, IDisposable
                     var authRejected = response.StatusCode == System.Net.HttpStatusCode.Unauthorized ||
                                        response.StatusCode == System.Net.HttpStatusCode.Forbidden;
                     if (authRejected && attempt == 0 &&
-                        (refreshBudget == null || !refreshBudget.RefreshAttempted))
+                        (refreshBudget == null || !refreshBudget.RefreshSucceeded))
                     {
-                        // Claim the shared per-round budget before refreshing
-                        // (#170), whether the refresh succeeds or not: the
-                        // fallback query in this round must not spend a
-                        // second refresh on a persistently rejected token.
-                        if (refreshBudget != null)
-                            refreshBudget.RefreshAttempted = true;
-
+                        // Claim the shared per-round budget only when the
+                        // refresh actually succeeded (#243): a successful
+                        // refresh means the fallback query in this round
+                        // must not spend a second refresh on a persistently
+                        // rejected token (#170), while a failed refresh
+                        // leaves the fallback its own reactive attempt.
                         if (await RefreshTokenAsync(cancellationToken))
                         {
+                            if (refreshBudget != null)
+                                refreshBudget.RefreshSucceeded = true;
+
                             continue; // single retry with the refreshed token
                         }
                     }
@@ -1202,15 +1214,19 @@ public class YouTubeChatService : IYouTubeService, IDisposable
 
     #region Token Refresh
 
-    /// <returns>True when a refresh was attempted (token expiring soon).</returns>
+    /// <returns>
+    /// True only when a refresh was attempted (token expiring soon) and
+    /// actually succeeded (#243). False when no refresh was needed or the
+    /// refresh failed — a failed proactive refresh must not claim the
+    /// discovery round's refresh budget and block the reactive retry.
+    /// </returns>
     private async Task<bool> EnsureTokenFreshAsync(CancellationToken cancellationToken = default)
     {
         if (_platform?.TokenExpiresAt.HasValue == true &&
             _platform.TokenExpiresAt.Value <= DateTime.UtcNow.AddMinutes(5))
         {
             _logger.LogInformation("🔄 YouTube access token expiring soon, refreshing...");
-            await RefreshTokenAsync(cancellationToken);
-            return true;
+            return await RefreshTokenAsync(cancellationToken);
         }
 
         return false;
