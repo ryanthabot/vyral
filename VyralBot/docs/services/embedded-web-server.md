@@ -182,6 +182,12 @@ KickWebhookValidationMiddleware → controllers → `/audio-ws` map.
   connecting to `ws://localhost:<port>/audio-ws`.
 - Max 16 concurrent clients (503 beyond) — one-way broadcast only
   (`AudioWebSocketBroadcaster`); incoming frames are read and discarded.
+- Broadcast fan-out (issue #365): the payload is UTF-8 encoded once per
+  broadcast, and each client's send runs under its own 2-second timeout
+  with per-client fault handling — a stalled or faulting socket is
+  logged (warning) and skipped instead of hanging the broadcast
+  (`SoundService` awaits the delegate inline) or faulting the sends to
+  the remaining clients.
 - Broadcast-delegate lifecycle (issues #257/#276/#289): start installs the static
   `AudioWebSocketBroadcaster.BroadcastAsync` delegate over this instance's
   client set; stopping (or a failed start that got as far as installing it)

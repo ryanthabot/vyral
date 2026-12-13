@@ -186,7 +186,7 @@ public static class AudioWebSocketBroadcaster
 }
 ```
 
-When Kestrel starts, `WebServerService` installs its fan-out lambda (kept in `_audioBroadcast` and assigned to `AudioWebSocketBroadcaster.BroadcastAsync`) into that delegate, so it sends the string as a text frame to every connected `/audio-ws` socket (WebServerService.cs:489-501). When `SoundService.PlaySoundFileAsync` wants to play a sound browser-side, it serializes an anonymous camelCase `{type, sound, volume}` payload to JSON, snapshots the delegate once, and invokes the snapshot (SoundService.cs:329-357). If the web server is not running, the snapshot is null and a warning is logged.
+When Kestrel starts, `WebServerService` installs its fan-out lambda (kept in `_audioBroadcast` and assigned to `AudioWebSocketBroadcaster.BroadcastAsync`) into that delegate, so it sends the string as a text frame to every connected `/audio-ws` socket (WebServerService.cs:489-536). The payload is encoded once per broadcast, and each client's send is bounded (2 s timeout, per-client fault handling, issue #365) — a stalled browser source is logged and skipped instead of hanging every sound play or faulting the sends to the other clients. When `SoundService.PlaySoundFileAsync` wants to play a sound browser-side, it serializes an anonymous camelCase `{type, sound, volume}` payload to JSON, snapshots the delegate once, and invokes the snapshot (SoundService.cs:329-357). If the web server is not running, the snapshot is null and a warning is logged.
 
 ### The page itself
 
@@ -304,7 +304,7 @@ var payload = new
 ### How Kestrel wires the broadcast
 
 ```csharp
-// src/VyralBot.Api/Services/WebServerService.cs:418-501 (excerpt)
+// src/VyralBot.Api/Services/WebServerService.cs:418-536 (excerpt)
 var audioClients = new ConcurrentDictionary<System.Net.WebSockets.WebSocket, bool>();
 _app.Map("/audio-ws", async context =>
 {
@@ -320,11 +320,19 @@ _app.Map("/audio-ws", async context =>
 // can uninstall this exact delegate (issue #257), then install it:
 broadcast = async (string message) =>
 {
+    var segment = new ArraySegment<byte>(Encoding.UTF8.GetBytes(message)); // encoded once (#365)
     var tasks = audioClients.Keys
         .Where(ws => ws.State == WebSocketState.Open)
-        .Select(ws => ws.SendAsync(
-            new ArraySegment<byte>(Encoding.UTF8.GetBytes(message)),
-            WebSocketMessageType.Text, true, CancellationToken.None));
+        .Select(async ws =>
+        {
+            // Per-client 2s send timeout + fault handling (#365): a stalled
+            // or faulting socket is logged and skipped, never hangs or
+            // faults the sends to the remaining clients.
+            using var sendCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try { await ws.SendAsync(segment, WebSocketMessageType.Text, true, sendCts.Token); }
+            catch (OperationCanceledException ex) { /* log warning: timed out */ }
+            catch (Exception ex) { /* log warning: send failed */ }
+        });
     await Task.WhenAll(tasks);
 };
 _audioBroadcast = broadcast;
