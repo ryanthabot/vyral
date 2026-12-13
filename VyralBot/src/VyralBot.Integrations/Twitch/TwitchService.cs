@@ -1913,10 +1913,34 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
             }
         }
 
-        if (retryCount >= maxRetries)
+        // #323: a final attempt cancelled by an intentional disconnect /
+        // dispose is a cancellation, not a failure — route it to the
+        // cancelled outcome instead of the misleading "failed after
+        // 5 attempts" error. The recheck covers every cancellation exit
+        // (delay, before-connect and after-connect guards) plus a
+        // disconnect landing after the last failed attempt's catch.
+        LogReconnectOutcome(retryCount, maxRetries,
+            cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed);
+    }
+
+    /// <summary>
+    /// Logs the reconnect loop's terminal outcome (#323). A cancelled
+    /// final attempt logs a cancelled outcome, never the failure error;
+    /// a genuine failure on the final attempt keeps the error. Attempts
+    /// before the final one log nothing here — their cancellation exits
+    /// already logged at the exit path (#303).
+    /// </summary>
+    private void LogReconnectOutcome(int retryCount, int maxRetries, bool cancelled)
+    {
+        if (retryCount < maxRetries) return;
+
+        if (cancelled)
         {
-            _logger.LogError("Failed to reconnect to Twitch after {MaxRetries} attempts", maxRetries);
+            _logger.LogInformation("Twitch reconnection cancelled on final attempt {Attempt}/{MaxRetries} - not reporting reconnect failure", retryCount, maxRetries);
+            return;
         }
+
+        _logger.LogError("Failed to reconnect to Twitch after {MaxRetries} attempts", maxRetries);
     }
 
     /// <summary>

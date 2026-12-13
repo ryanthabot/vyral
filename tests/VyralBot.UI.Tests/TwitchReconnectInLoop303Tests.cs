@@ -37,6 +37,17 @@ namespace VyralBot.UI.Tests;
 ///  - an <see cref="OperationCanceledException"/> from the reconnect delay
 ///    is treated as cancellation, not a generic attempt failure.
 ///
+/// Issue #323 follow-ups from the #321 review:
+///  - the source pins assert the FULL guard block (all three recheck
+///    terms in one condition, plus the teardown
+///    <c>ReferenceEquals(_client, cancelledClient)</c> path) in BOTH
+///    windows of BOTH loops — mutation-verified: removing any guard
+///    term or teardown line, from either window, fails a pin (the old
+///    any-marker fragment checks passed with <c>|| _disposed</c> removed);
+///  - a final (5th) reconnect attempt cancelled by an intentional
+///    disconnect/dispose logs a cancelled outcome via
+///    <c>LogReconnectOutcome</c>, never "failed after 5 attempts".
+///
 /// The loops construct the concrete <c>LightweightTwitchIrc</c> directly
 /// and its <c>ConnectAsync</c> performs a real wss connect with no token,
 /// so the before/after-connect windows cannot be staged behaviourally
@@ -156,25 +167,64 @@ public class TwitchReconnectInLoop303Tests
         return source[start..end];
     }
 
-    private static readonly string[] GuardMarkers =
-    {
-        "IsCancellationRequested",
-        "_intentionalDisconnect",
-        "_disposed",
-    };
+    // The FULL guard condition, all three terms in one `if` (#323): the
+    // #303 any-marker fragment checks passed a mutation that deleted a
+    // single term (e.g. `|| _disposed`) from one guard, so the pins now
+    // assert this exact condition twice per loop (before AND after the
+    // token-less ConnectAsync) plus the whole teardown path.
+    private const string FullGuardCondition =
+        "if (cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed)";
 
-    private static bool GuardOccursBetween(string body, int fromExclusive, int toExclusive)
+    private static int CountOccurrences(string haystack, string needle)
     {
-        if (fromExclusive < 0 || toExclusive <= fromExclusive)
+        var count = 0;
+        var index = 0;
+        while ((index = haystack.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
         {
-            return false;
+            count++;
+            index += needle.Length;
         }
 
-        var window = body.Substring(fromExclusive + 1, toExclusive - fromExclusive - 1);
-        return GuardMarkers.Any(marker => window.Contains(marker, StringComparison.Ordinal));
+        return count;
     }
 
-    private static void AssertInLoopRechecks(string body, string loopName)
+    /// <summary>
+    /// Asserts one complete #303 guard block in <paramref name="window"/>:
+    /// the full three-term condition, the cancelled-client teardown
+    /// (unsubscribe all four handlers, dispose, and null-swap only under
+    /// <c>ReferenceEquals(_client, cancelledClient)</c>), in order, ending
+    /// with the loop's exit (<paramref name="exitKeyword"/>).
+    /// </summary>
+    private static void AssertGuardBlock(string window, string loopName, string phase, string exitKeyword)
+    {
+        var guardIndex = window.IndexOf(FullGuardCondition, StringComparison.Ordinal);
+        Assert.True(guardIndex >= 0,
+            $"{loopName} {phase} guard is not the FULL cancellation/_intentionalDisconnect/_disposed condition " +
+            $"\"{FullGuardCondition}\" — a removed term silently reopens the resurrection window (#303/#323).");
+
+        Assert.Contains("var cancelledClient = _client;", window);
+        Assert.Contains("cancelledClient.Connected -= OnConnected;", window);
+        Assert.Contains("cancelledClient.MessageReceived -= OnMessageReceived;", window);
+        Assert.Contains("cancelledClient.Disconnected -= OnDisconnected;", window);
+        Assert.Contains("cancelledClient.AuthenticationFailed -= OnAuthenticationFailed;", window);
+
+        var disposeIndex = window.IndexOf("cancelledClient.Dispose();", StringComparison.Ordinal);
+        Assert.True(disposeIndex > guardIndex,
+            $"{loopName} {phase} guard does not dispose the replacement client — " +
+            "a disconnect landing in this window would leave it connected (#303/#323).");
+
+        var referenceEqualsIndex = window.IndexOf("if (ReferenceEquals(_client, cancelledClient))", StringComparison.Ordinal);
+        Assert.True(referenceEqualsIndex > disposeIndex,
+            $"{loopName} {phase} guard does not null _client under ReferenceEquals(_client, cancelledClient) " +
+            "after disposing the replacement — a successor client could be clobbered or the dead one kept (#303/#323).");
+
+        Assert.True(window.IndexOf("_client = null;", referenceEqualsIndex, StringComparison.Ordinal) > referenceEqualsIndex,
+            $"{loopName} {phase} guard does not set _client = null inside the ReferenceEquals check (#303/#323).");
+
+        Assert.Contains($"{exitKeyword};", window[guardIndex..]);
+    }
+
+    private static void AssertInLoopRechecks(string body, string loopName, string exitKeyword)
     {
         var createIndex = body.IndexOf("_client = new LightweightTwitchIrc", StringComparison.Ordinal);
         Assert.True(createIndex >= 0,
@@ -188,29 +238,26 @@ public class TwitchReconnectInLoop303Tests
         Assert.True(successIndex > connectIndex,
             $"{loopName} success log not found after its ConnectAsync — update the #303 source pin.");
 
-        // Before-connect recheck: a disconnect/Dispose landing during the
-        // teardown between the loop's last existing check and the connect
-        // must be observed before a new socket is opened.
-        Assert.True(GuardOccursBetween(body, createIndex, connectIndex),
-            $"{loopName} has no cancellation/_intentionalDisconnect/_disposed recheck between creating the new client and ConnectAsync — " +
-            "a disconnect landing during teardown still resurrects the client (#303).");
+        // Full-block counts (#323): exactly two full guards and two
+        // teardown ReferenceEquals paths per loop. Removing any guard
+        // term, either guard, or any teardown line fails here.
+        Assert.Equal(2, CountOccurrences(body, FullGuardCondition));
+        Assert.Equal(2, CountOccurrences(body, "cancelledClient.Dispose();"));
+        Assert.Equal(2, CountOccurrences(body, "if (ReferenceEquals(_client, cancelledClient))"));
+        Assert.Equal(2, CountOccurrences(body, "_client = null;"));
 
-        // After-connect recheck: cancellation landing during the token-less
-        // ConnectAsync await must be observed before the success path.
-        Assert.True(GuardOccursBetween(body, connectIndex, successIndex),
-            $"{loopName} has no cancellation/_intentionalDisconnect/_disposed recheck between ConnectAsync and its success log — " +
-            "a disconnect landing during the connect still ends JOINed (#303).");
+        // Before-connect guard block: a disconnect/Dispose landing during
+        // the teardown between the loop's last existing check and the
+        // connect must be observed — and the never-connected replacement
+        // torn down — before a new socket is opened.
+        var beforeConnectWindow = body.Substring(createIndex, connectIndex - createIndex);
+        AssertGuardBlock(beforeConnectWindow, loopName, "before-connect", exitKeyword);
 
-        // The after-connect guard must tear the just-connected client down,
-        // not merely log and keep it. (The old client's teardown Dispose()
-        // sits before the connect, so any Dispose()/Disconnect() in this
-        // window is the replacement client's.)
+        // After-connect guard block: cancellation landing during the
+        // token-less ConnectAsync await must be observed — and the
+        // just-connected replacement torn down — before the success path.
         var afterConnectWindow = body.Substring(connectIndex, successIndex - connectIndex);
-        Assert.True(
-            afterConnectWindow.Contains("Dispose()", StringComparison.Ordinal) ||
-            afterConnectWindow.Contains("Disconnect()", StringComparison.Ordinal),
-            $"{loopName} does not dispose/disconnect the new client between ConnectAsync and its success log — " +
-            "a disconnect landing during the connect would leave the resurrected client connected (#303).");
+        AssertGuardBlock(afterConnectWindow, loopName, "after-connect", exitKeyword);
     }
 
     // ------------------------------------------------------------------
@@ -227,7 +274,7 @@ public class TwitchReconnectInLoop303Tests
             "private void OnDisconnected",
             "RefreshAndReconnectAsync");
 
-        AssertInLoopRechecks(body, "RefreshAndReconnectAsync");
+        AssertInLoopRechecks(body, "RefreshAndReconnectAsync", "return");
     }
 
     // ------------------------------------------------------------------
@@ -244,7 +291,7 @@ public class TwitchReconnectInLoop303Tests
             "private async Task SafePublishAsync",
             "ReconnectAsync");
 
-        AssertInLoopRechecks(body, "ReconnectAsync");
+        AssertInLoopRechecks(body, "ReconnectAsync", "break");
     }
 
     // ------------------------------------------------------------------
@@ -294,5 +341,120 @@ public class TwitchReconnectInLoop303Tests
         {
             service.Dispose();
         }
+    }
+
+    // ------------------------------------------------------------------
+    // #323 — terminal outcome: a final (5th) attempt cancelled by an
+    // intentional disconnect/dispose must NOT log "failed after
+    // 5 attempts" (cancellation is not failure); it logs the cancelled
+    // outcome instead. Reaching attempt 5 behaviourally would need the
+    // real 5+10+15+20s backoff delays plus network connects, so the
+    // outcome decision is exercised directly at (5, 5) — the exact
+    // state a cancelled 5th attempt reaches the tail in — paired with
+    // the source pin below proving the loop tail routes the full
+    // token/_intentionalDisconnect/_disposed recheck into it, and the
+    // behavioural delay-cancel test above proving the live loop takes
+    // the cancellation exits into that tail.
+    // ------------------------------------------------------------------
+
+    private static void InvokeLogReconnectOutcome(
+        TwitchService service, int retryCount, int maxRetries, bool cancelled)
+    {
+        var method = typeof(TwitchService).GetMethod(
+                "LogReconnectOutcome", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("LogReconnectOutcome moved — update the #323 tests");
+        method.Invoke(service, new object[] { retryCount, maxRetries, cancelled });
+    }
+
+    [Fact]
+    public void LogReconnectOutcome_CancelledOnFinalAttempt_LogsCancelledNotFailure()
+    {
+        var logger = new CapturingLogger303<TwitchService>();
+        var service = CreateService(logger);
+        try
+        {
+            // Cancel during the 5th attempt reaches the tail as (5, 5, cancelled).
+            InvokeLogReconnectOutcome(service, retryCount: 5, maxRetries: 5, cancelled: true);
+
+            Assert.Equal(0, logger.CountContaining("Failed to reconnect to Twitch after"));
+            Assert.Equal(1, logger.CountContaining("not reporting reconnect failure"));
+        }
+        finally
+        {
+            service.Dispose();
+        }
+    }
+
+    [Fact]
+    public void LogReconnectOutcome_GenuineFailureOnFinalAttempt_LogsFailureNotCancelled()
+    {
+        var logger = new CapturingLogger303<TwitchService>();
+        var service = CreateService(logger);
+        try
+        {
+            InvokeLogReconnectOutcome(service, retryCount: 5, maxRetries: 5, cancelled: false);
+
+            Assert.Equal(1, logger.CountContaining("Failed to reconnect to Twitch after"));
+            Assert.Equal(0, logger.CountContaining("not reporting reconnect failure"));
+        }
+        finally
+        {
+            service.Dispose();
+        }
+    }
+
+    [Fact]
+    public void LogReconnectOutcome_CancelledBeforeFinalAttempt_NoOutcomeLog()
+    {
+        var logger = new CapturingLogger303<TwitchService>();
+        var service = CreateService(logger);
+        try
+        {
+            // Early cancellation already logged at its exit path (#303);
+            // the tail must not add a failure or outcome line.
+            InvokeLogReconnectOutcome(service, retryCount: 1, maxRetries: 5, cancelled: true);
+
+            Assert.Equal(0, logger.CountContaining("Failed to reconnect to Twitch after"));
+            Assert.Equal(0, logger.CountContaining("not reporting reconnect failure"));
+        }
+        finally
+        {
+            service.Dispose();
+        }
+    }
+
+    [Fact]
+    public void ReconnectAsync_Tail_RoutesCancelledFinalAttemptToSuppressedOutcome_SourcePin()
+    {
+        var source = ReadTwitchServiceSource();
+        var body = ExtractMethodBody(
+            source,
+            "private async Task ReconnectAsync",
+            "private void LogReconnectOutcome",
+            "ReconnectAsync");
+
+        // Tail (from the generic attempt-failure catch) must route the
+        // FULL token/_intentionalDisconnect/_disposed recheck into the
+        // outcome logger, and must not itself contain the failure log —
+        // that log lives only in the helper's non-cancelled branch.
+        var catchIndex = body.LastIndexOf("catch (Exception ex)", StringComparison.Ordinal);
+        Assert.True(catchIndex >= 0, "ReconnectAsync generic catch not found — update the #323 tests.");
+        var tail = body[catchIndex..];
+
+        Assert.Contains("LogReconnectOutcome(retryCount, maxRetries", tail);
+        Assert.Contains("cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed", tail);
+        Assert.DoesNotContain("Failed to reconnect to Twitch after", tail);
+
+        var helper = ExtractMethodBody(
+            source,
+            "private void LogReconnectOutcome",
+            "private async Task SafePublishAsync",
+            "LogReconnectOutcome");
+        var cancelledIndex = helper.IndexOf("if (cancelled)", StringComparison.Ordinal);
+        var failureIndex = helper.IndexOf("Failed to reconnect to Twitch after", StringComparison.Ordinal);
+        Assert.True(cancelledIndex >= 0 && failureIndex > cancelledIndex,
+            "LogReconnectOutcome must branch on cancelled BEFORE the failure log — " +
+            "a cancelled final attempt must never reach the failure error (#323).");
+        Assert.Contains("not reporting reconnect failure", helper);
     }
 }
