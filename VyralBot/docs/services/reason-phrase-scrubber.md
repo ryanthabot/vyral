@@ -2,7 +2,8 @@
 
 File: `VyralBot/src/VyralBot.Core/Services/Security/ReasonPhraseScrubber.cs`
 (issue #189, follow-up to #178/#161; percent-encoded-space separators
-added by issue #204).
+added by issue #204; `%0B`/`%0C` and double-encoded separators added by
+issue #234).
 
 ## Overview
 
@@ -37,7 +38,8 @@ Credential shapes recognised (#189): a sensitive name (`token`, `password`,
 with **any** separator — `=`, `:`, `;`, `,` glued to the value or spaced
 around it (`token = …`, `token: …`), the percent-encoded forms (`%3D`,
 `%3A`, `%3B`, `%2C`, either hex case, including percent-encoded characters in
-the name itself, e.g. `access%5Ftoken`), segment-glued forms
+the name itself, e.g. `access%5Ftoken`), their double-encoded forms
+(`%253D`, `%253A`, `%253B`, `%252C`, #234), segment-glued forms
 (`token;VALUE`), and quoted values (`token:"…"`, `"token":"…"`). A bare
 sensitive word with no separator is **not** dropped (`Token Expired`,
 `Key Not Found` pass through), and neither is a benign colon
@@ -59,6 +61,17 @@ between non-sensitive words (`Bad%20Request`) are left untouched. Encoded
 spaces around a bare auth scheme in the #205 empty-assignment skip
 (`Authorization: %20Bearer …`, `Authorization:Bearer%20 …`) are stripped
 the same way, so the scheme still continues the skip to its own value.
+
+Issue #234 extends the encoded-whitespace set with `%0B` (vertical tab) and
+`%0C` (form feed) as separators of the same kind, and recognises one extra
+level of percent-decoding for separator detection: the double-encoded
+forms (`%2520`/`%2509`/`%250B`/`%250C` for whitespace, `%253D`/`%253A`/
+`%253B`/`%252C` for punctuation) delimit, stand alone, lead a value, and
+wrap a bare auth scheme exactly like their single-encoded forms. The
+decode step is bounded (recognised escape lengths are 3 or 5 chars; there
+is no decode loop), so triple-encoded forms stay untouched, and encoded
+separators between non-sensitive words (`Bad%0BRequest`, `Bad%2520Request`)
+are left unchanged.
 
 ## Callers
 
@@ -88,6 +101,11 @@ raw echo cannot creep in.
   helper tests: every glued/repeated/spaced `%20`/`%09` credential variant
   redacted, benign phrases (literal-space and non-sensitive encoded-space)
   unchanged.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing234Tests.cs` — #234 direct
+  helper tests: every glued/repeated/mixed/spaced `%0B`/`%0C` and
+  double-encoded (`%2520`-style, plus `%253D`-style punctuation) credential
+  variant redacted (including the #205 empty-assignment continuation and
+  trailing-word preservation), benign phrases unchanged.
 
 Note: this is deliberately distinct from `CrashReport.Scrub`
 (`VyralBot.UI/Services/CrashReport.cs`), which redacts secrets from exception
