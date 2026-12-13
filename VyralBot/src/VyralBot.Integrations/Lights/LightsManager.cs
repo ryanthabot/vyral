@@ -191,6 +191,14 @@ public sealed class LightsManager(
             {
                 return HueLightsClient.NoLightsSelectedMessage;
             }
+
+            // Dot-segment light ids (issue #260) mirror the Hue client's
+            // refusal so the Discord blocked reply names the real reason
+            // (and nothing is published/audited) instead of escaping through.
+            if ((snapshot.HueLightIds ?? []).Any(HueLightsClient.IsDotSegmentLightId))
+            {
+                return HueLightsClient.InvalidLightIdMessage;
+            }
         }
         else if (IsProvider(snapshot, "WEBHOOK"))
         {

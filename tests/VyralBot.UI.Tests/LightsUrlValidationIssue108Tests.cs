@@ -143,12 +143,15 @@ public class LightsUrlValidationIssue108Tests
             req.Method == HttpMethod.Get
                 ? RecordingHandler.Json("""{"state":{"on":true,"xy":[0.3,0.3]}}""")
                 : RecordingHandler.Ok());
-        var client = new HueLightsClient(() => HueConfig(ids: ["../2?evil#frag"]), handler);
+        // ("../2?evil#frag" itself is now refused as a dot-segment id —
+        // issue #260, see LightsDotSegmentIssue260Tests — so this escaping
+        // test uses a traversal-char id with no dot-segment.)
+        var client = new HueLightsClient(() => HueConfig(ids: ["seg/2?evil#frag"]), handler);
 
         var result = await client.SetPowerAsync(true);
 
         Assert.Equal("💡 Lights on.", result);
-        var escaped = Uri.EscapeDataString("../2?evil#frag");
+        var escaped = Uri.EscapeDataString("seg/2?evil#frag");
         // Snapshot GET + power PUT: both must carry the escaped segment and
         // neither may alter path/query (no traversal, no ?evil query).
         Assert.Equal(2, handler.Requests.Count);
