@@ -49,7 +49,7 @@ Complete listing of all service interfaces in the application.
 ### Stream Effects
 | Interface | File | Key Methods |
 |---|---|---|
-| `ILightsService` | `src/VyralBot.Core/Services/StreamEffects/ILightsService.cs` | `FlashAsync(hexColor, times, intervalMs)`, `SetPowerAsync(on)` → `LightsResult` (Core seam for the workflow `lights_flash`/`lights_power` nodes; implemented by `LightsServiceAdapter` over the Integrations `ILightsClient` singleton — the shared `LightsManager` behind it enforces the #89 device guardrails: Provider=None kill — including aborting a running Hue flash (issue #139) — offline gate, flash cooldown, SetPower debounce; its `CheckGateAsync` peek also backs the Discord blocked-reply preflight) |
+| `ILightsService` | `src/VyralBot.Core/Services/StreamEffects/ILightsService.cs` | `FlashAsync(hexColor, times, intervalMs)`, `SetPowerAsync(on)` → `LightsResult` (Core seam for the workflow `lights_flash`/`lights_power` nodes; implemented by `LightsServiceAdapter` over the Integrations `ILightsClient` singleton — the shared `LightsManager` behind it enforces the #89 device guardrails: Provider=None kill — including aborting a running Hue flash (issue #139) — offline gate, flash cooldown, SetPower debounce, one-effect lock serializing flash and power (issue #348); its `CheckGateAsync` peek also backs the Discord blocked-reply preflight and mirrors the already-running refusal for both verbs) |
 
 ### Alerts
 | Interface | File | Key Methods |
