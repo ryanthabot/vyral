@@ -62,6 +62,22 @@ public class ReasonPhraseScrubbing308Tests
     [InlineData("Oops {\"error\": \"token=SECRET_REASON_308\"}")]
     [InlineData("Oops foo:Bearer%20SECRET_REASON_308")]
     [InlineData("Oops foo%3ABearer%20SECRET_REASON_308")]
+    // Review regression pins: sensitive name is the LEADING run, broken
+    // by a quote/dot before a second name run + separator. The preceding
+    // run ("foo") is non-sensitive, but the old leading-run key ("token")
+    // must still make the assignment sensitive (union, not replacement).
+    [InlineData("Oops token.\"foo\"=SECRET_REASON_308")]
+    [InlineData("Oops token.\"foo\":SECRET_REASON_308")]
+    [InlineData("Oops token_\"foo\"=SECRET_REASON_308")]
+    [InlineData("Oops \"token\".\"foo\"=SECRET_REASON_308")]
+    // Glued separator-run assignment value: the repeated separator is
+    // one separator (#250), so the spaced value after it is the
+    // credential and must be dropped like an empty assignment's value.
+    [InlineData("Oops token== SECRET_REASON_308")]
+    [InlineData("Oops token%3D%3D SECRET_REASON_308")]
+    [InlineData("Oops foo:token== SECRET_REASON_308")]
+    [InlineData("Oops foo:token%3D%3D SECRET_REASON_308")]
+    [InlineData("Oops foo:token:: SECRET_REASON_308")]
     public void Scrub_LaterSensitiveSeparatorAfterNonSensitivePrefix_RedactsSecret(string reason)
     {
         var scrubbed = ReasonPhraseScrubber.Scrub(reason);
@@ -74,6 +90,8 @@ public class ReasonPhraseScrubbing308Tests
     [InlineData("Oops foo:Bearer SECRET_REASON_308 trailing")]
     [InlineData("Oops {\"error\":\"token=SECRET_REASON_308\"} trailing")]
     [InlineData("Oops a=b&token=SECRET_REASON_308 trailing")]
+    [InlineData("Oops token.\"foo\"=SECRET_REASON_308 trailing")]
+    [InlineData("Oops token== SECRET_REASON_308 trailing")]
     public void Scrub_LaterSensitiveSeparator_RedactsOnlyTheValue(string reason)
     {
         var result = ReasonPhraseScrubber.Scrub(reason);

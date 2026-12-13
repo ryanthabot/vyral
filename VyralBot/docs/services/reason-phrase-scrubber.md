@@ -134,10 +134,15 @@ Issue #308: every assignment separator in a segment is scanned, not just
 the earliest. The key for each separator is the name run immediately
 before it, and the first sensitive assignment wins — an earlier
 non-sensitive separator (`foo:` in `foo:token=…`, `error:` in
-`{"error":"token=…"}`) no longer abandons the segment. A bare sensitive
-key or auth scheme glued after a non-sensitive separator
+`{"error":"token=…"}`) no longer abandons the segment. Sensitivity is the
+union of that preceding-run key and the leading-run key of the whole
+prefix, so a sensitive name broken by a quote/dot before a second name
+run (`token."foo"=…`) still counts (review of the #308 PR). A bare
+sensitive key or auth scheme glued after a non-sensitive separator
 (`foo:token <value>`, `foo:Bearer <value>`) likewise drops the token and
-its spaced value. Non-sensitive assignments stay untouched
+its spaced value, as does a glued separator-run assignment value
+(`token== <value>`, `foo:token%3D%3D <value>`), which counts as empty.
+Non-sensitive assignments stay untouched
 (`foo:bar=baz`, `Bad Request: missing field`).
 
 ## Callers
@@ -238,7 +243,9 @@ while literal raw text mentioning the property is not.
 - `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing308Tests.cs` — #308 direct
   helper tests: a sensitive key behind an earlier non-sensitive separator
   (`foo:token=…`, `a=b&token=…`, encoded and quoted/JSON-ish variants,
-  bare-tail spaced values) redacted with trailing-word preservation,
+  bare-tail spaced values, leading-sensitive broken-name shapes such as
+  `token."foo"=…`, and glued separator-run values such as `token== …`)
+  redacted with trailing-word preservation,
   benign phrases unchanged, plus the webhook plain-text fallback path
   (a >4096-char JSON error body truncated to invalid JSON) driven through
   `WebhookLightsClient`.

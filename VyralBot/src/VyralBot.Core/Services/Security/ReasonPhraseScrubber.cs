@@ -69,7 +69,9 @@ namespace VyralBot.Core.Services.Security;
 /// ("foo:", "error:") must not abandon the segment. A bare sensitive
 /// key / auth scheme glued after a non-sensitive separator
 /// ("foo:token &lt;value&gt;", "foo:Bearer &lt;value&gt;") likewise drops the
-/// token and its spaced value.
+/// token and its spaced value. Sensitivity for a separator is the union
+/// of the preceding-run key and the leading-run key, so a sensitive name
+/// broken by a quote/dot before a second name run still counts.
 ///
 /// Shared by <c>HttpRequestNode</c> (workflow error branch) and
 /// <c>DiscordService.ValidateTokenAsync</c> (rejection log warning) so every
@@ -307,13 +309,18 @@ public static class ReasonPhraseScrubber
             // non-sensitive earliest separator ("foo:token=…") no longer
             // abandons the segment. When no sensitive assignment exists,
             // fall through to the bare-tail check below.
-            if (TryFindAssignment(segments[s], out var key, out var value) && IsSensitiveKey(key))
+            var hasAssignment = TryFindAssignment(segments[s], out var key, out var value);
+            if (hasAssignment && IsSensitiveKey(key))
             {
                 drop = true;
                 if (s == lastNonEmpty)
                 {
                     var valueCore = TrimWrappers(value);
-                    if (valueCore.Length == 0 || IsBareAuthSchemeToken(value))
+                    // A glued separator-run remainder ("token== <value>",
+                    // "token%3D%3D <value>") is an empty value after the
+                    // one separator run (#250), so the spaced token that
+                    // follows is the credential, like "token= <value>".
+                    if (valueCore.Length == 0 || IsStandaloneSeparator(value) || IsBareAuthSchemeToken(value))
                         skipValueToken = true; // value is the next token
                 }
                 continue;
@@ -335,7 +342,12 @@ public static class ReasonPhraseScrubber
             // Bare sensitive key in a multi-segment token: the value is
             // glued in a following segment ("token;VALUE"), or — when the
             // key is the last non-empty segment ("token; VALUE") — spaced.
-            if (segments.Count > 1 && IsSensitiveKey(ExtractKey(segments[s])))
+            // Only when the segment has no assignment separator at all
+            // (the pre-#308 shape): a segment with a non-sensitive
+            // assignment ("==SECRET…" in "token;==SECRET…") is a glued
+            // value, not a bare key expecting a spaced one, so the
+            // following benign word must not be over-skipped (#328).
+            if (!hasAssignment && segments.Count > 1 && IsSensitiveKey(ExtractKey(segments[s])))
             {
                 drop = true;
                 if (s == lastNonEmpty)
@@ -524,13 +536,18 @@ public static class ReasonPhraseScrubber
     /// run immediately preceding each separator) and the first sensitive
     /// assignment wins; when no assignment is sensitive the earliest
     /// separator is returned as before, so callers that only test for the
-    /// presence of an assignment keep their earlier behaviour. Issue
-    /// #328: a repeated separator run after the chosen separator is
-    /// consumed whole ("token==…", "token:=…", "token%3D%3D…"), so a
-    /// run-only remainder reports an empty value (the credential is the
-    /// following spaced token) and a run before a bare auth scheme
-    /// reports the scheme itself, while a run before a glued value
-    /// reports that value.
+    /// presence of an assignment keep their earlier behaviour. A separator
+    /// is sensitive when EITHER key is sensitive (union, review of #320):
+    /// the run immediately preceding it ("foo:token=…" → "token") OR the
+    /// old leading-run key of the whole prefix (e.g. a sensitive name
+    /// broken by a quote/dot before a second name run: the leading run
+    /// is the sensitive one). Keying solely by the preceding run
+    /// regressed those leading-sensitive shapes. Issue #328: a repeated
+    /// separator run after the chosen separator is consumed whole
+    /// ("token==…", "token:=…", "token%3D%3D…"), so a run-only remainder
+    /// reports an empty value (the credential is the following spaced
+    /// token) and a run before a bare auth scheme reports the scheme
+    /// itself, while a run before a glued value reports that value.
     /// </summary>
     private static bool TryFindAssignment(string segment, out string normalizedKey, out string value)
     {
@@ -544,17 +561,28 @@ public static class ReasonPhraseScrubber
 
         foreach (var (index, length) in separators)
         {
-            var key = ExtractPrecedingKey(segment, index);
-            if (IsSensitiveKey(key))
+            var precedingKey = ExtractPrecedingKey(segment, index);
+            if (IsSensitiveKey(precedingKey))
             {
-                normalizedKey = key;
+                normalizedKey = precedingKey;
+                value = segment[ConsumeSeparatorRun(segment, index + length)..];
+                return true;
+            }
+
+            // Union with the pre-#308 leading-run key: a sensitive name
+            // broken by a quote/dot before a second name run (its
+            // preceding run is the second name) is still sensitive.
+            var leadingKey = ExtractKey(segment[..index]);
+            if (IsSensitiveKey(leadingKey))
+            {
+                normalizedKey = leadingKey;
                 value = segment[ConsumeSeparatorRun(segment, index + length)..];
                 return true;
             }
         }
 
         var (firstIndex, firstLength) = separators[0];
-        normalizedKey = ExtractPrecedingKey(segment, firstIndex);
+        normalizedKey = ExtractKey(segment[..firstIndex]);
         value = segment[ConsumeSeparatorRun(segment, firstIndex + firstLength)..];
         return true;
     }
@@ -664,7 +692,12 @@ public static class ReasonPhraseScrubber
     /// the following spaced token, mirroring the multi-segment bare-key
     /// handling ("token; &lt;value&gt;"). A segment with no assignment
     /// separator, or whose tail is a non-sensitive word
-    /// ("Bad Request:" / "foo:bar"), is false.
+    /// ("Bad Request:" / "foo:bar"), is false. The tail must be exactly
+    /// one canonical sensitive name / auth scheme: a longer glued value
+    /// that merely contains a sensitive substring ("==SECRET…" in
+    /// "token;==SECRET… trailing", issue #328) is a value in this token,
+    /// not a bare key expecting a spaced one, so the following word is
+    /// never over-skipped.
     /// </summary>
     private static bool HasBareSensitiveTail(string segment)
     {
@@ -677,8 +710,30 @@ public static class ReasonPhraseScrubber
         if (tail.Length == 0)
             return false;
 
-        return IsAuthScheme(tail) || IsSensitiveKey(ExtractKey(tail));
+        var decodedTail = DecodePercentEscapes(tail);
+        foreach (var c in decodedTail)
+        {
+            if (!(char.IsLetterOrDigit(c) || c is '_' or '-' or '.'))
+                return false;
+        }
+
+        var normalized = decodedTail.ToLowerInvariant()
+            .Replace("_", string.Empty).Replace("-", string.Empty).Replace(".", string.Empty);
+        return IsAuthScheme(decodedTail) || IsExactSensitiveKey(normalized);
     }
+
+    /// <summary>
+    /// True when a normalised name is exactly a canonical sensitive key
+    /// (the exact-match members of <see cref="IsSensitiveKey"/>'s set,
+    /// plus its contains-members as whole names). Used only for the
+    /// bare-tail check, where a substring match would mistake a glued
+    /// value for a key expecting a spaced value.
+    /// </summary>
+    private static bool IsExactSensitiveKey(string normalizedKey)
+        => normalizedKey is "token" or "password" or "passwd" or "secret"
+            or "apikey" or "auth" or "authorization" or "cookie" or "session"
+            or "credentials" or "credential" or "key" or "pass"
+            or "bearer" or "basic" or "oauth";
 
     /// <summary>
     /// Normalised credential-name key: percent-decoded, leading wrapper
