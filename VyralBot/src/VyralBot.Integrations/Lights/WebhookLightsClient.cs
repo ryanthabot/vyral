@@ -19,6 +19,13 @@ namespace VyralBot.Integrations.Lights;
 /// propagate <see cref="OperationCanceledException"/> from that token
 /// instead of returning a failure string (an HttpClient timeout, whose
 /// token is not cancelled, still collapses to the generic failure string).
+/// The error-body read additionally carries its own 5s deadline linked
+/// with the caller's token (issue #372, mirroring the Hue whole-body
+/// deadline from #351): deck/chat callers pass
+/// <see cref="CancellationToken.None"/>, and the HttpClient timeout does
+/// not cover a <c>ResponseHeadersRead</c> body read, so without it a
+/// drip-fed error body would hold the call — and, through
+/// <c>LightsManager</c>, the shared one-effect lock — indefinitely.
 /// <see cref="GetLightsAsync"/> has no discovery endpoint and returns an
 /// empty list.
 /// </summary>
@@ -54,6 +61,19 @@ public sealed class WebhookLightsClient(
     /// previous slice-after-read did.
     /// </summary>
     private const int MaxErrorBodyBytes = MaxErrorBodyChars * 4;
+
+    /// <summary>
+    /// Whole-read deadline for the bounded error-body read (issue #372):
+    /// mirrors the 5s HttpClient timeout and Hue's
+    /// <c>ResponseBodyReadTimeout</c> (#351) so a headers-first response
+    /// cannot trickle its error body forever — including when deck/chat
+    /// callers pass <see cref="CancellationToken.None"/> and
+    /// <c>LightsManager</c> holds the shared effect lock across this call.
+    /// Expiry surfaces as the numeric status alone (the generic catch in
+    /// <see cref="ReadErrorBodyAsync"/>), never as caller cancellation.
+    /// </summary>
+    private static readonly TimeSpan ErrorBodyReadTimeout = TimeSpan.FromSeconds(5);
+
     // Fail fast against an unreachable endpoint (default HttpClient timeout is 100s).
     private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
@@ -184,12 +204,21 @@ public sealed class WebhookLightsClient(
             // token, which would defeat the cap before the loop starts —
             // ct is instead passed to our own clamped reads below.
             var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+            // Whole-read deadline (issue #372): linked with the caller's
+            // token and cancelled after ErrorBodyReadTimeout, exactly as
+            // Hue's bounded body read does (#351), so a drip-fed body
+            // cannot hold this read — or LightsManager's shared effect
+            // lock above it — past the bound when callers pass None. A
+            // deadline expiry is not caller cancellation: the catches
+            // below key on ct alone, so it collapses to the status alone.
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readCts.CancelAfter(ErrorBodyReadTimeout);
             var buffer = new byte[4096];
             using var body = new MemoryStream();
             while (body.Length < MaxErrorBodyBytes)
             {
                 var toRead = (int)Math.Min(buffer.Length, MaxErrorBodyBytes - body.Length);
-                var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+                var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), readCts.Token).ConfigureAwait(false);
                 if (read == 0) break;
                 body.Write(buffer, 0, read);
             }

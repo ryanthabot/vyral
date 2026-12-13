@@ -520,7 +520,12 @@ public class FlowEditorSaveDuringSaveEditTests
             Assert.Contains("saved and live", vm.StatusText);
             Assert.Contains("component sub-flows could not be captured", vm.StatusText);
             Assert.DoesNotContain("Save failed", vm.StatusText);
-            Assert.False(vm.IsDirty);
+            // Issue #372: an incomplete component capture is an unsaved
+            // sub-persist — the dirty clear must account for it (the
+            // pre-#372 expectation of a clean editor here presented the
+            // uncaptured sub-flows as saved). The draft survives for the
+            // "SAVE again later" the status note promises.
+            Assert.True(vm.IsDirty);
 
             // The parts captured before the component capture (snapshot
             // workflow + per-platform replies) were persisted.
@@ -816,7 +821,11 @@ public class FlowEditorSaveDuringSaveEditTests
             Assert.Contains("component sub-flows could not be captured in full", vm.StatusText);
             Assert.Contains("(1 component sub-flow saved)", vm.StatusText);
             Assert.DoesNotContain("Save failed", vm.StatusText);
-            Assert.False(vm.IsDirty);
+            // Issue #372 (rebased over #371): a partial capture is an
+            // unsaved sub-persist — the good child synced but the bad
+            // node's sub-flow was not captured, so the editor stays
+            // dirty for the "SAVE again later" the status note promises.
+            Assert.True(vm.IsDirty);
 
             var rows = await inner.GetWorkflowsAsync();
             Assert.Contains(workflowId, rows.Select(w => w.Id));

@@ -189,6 +189,11 @@ public class FlowEditorSaveNeverLoadedWarningTests
             // replies were not saved, instead of claiming full success.
             Assert.Contains("per-platform replies were not loaded", vm.StatusText);
             Assert.Contains("not saved", vm.StatusText);
+
+            // Issue #372: the never-loaded skip is an unsaved
+            // sub-persist, so the dirty clear must not present this
+            // session's reply edit as saved.
+            Assert.True(vm.IsDirty);
         }
         finally
         {

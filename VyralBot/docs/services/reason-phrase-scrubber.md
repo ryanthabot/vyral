@@ -18,7 +18,8 @@ added by issue #362; prefix-glued lowercase credential names pinned
 as the accepted-risk bound by issue #370; Unicode-whitespace,
 multi-encoded `?`/`#`/`@` delimiters and `\uXXXX` escapes added by
 issue #369; quadruple-encoded backslash (`%5C`) letter budget
-corrected by issue #383).
+corrected by issue #383; continuation re-arm narrowed to run/wrapped
+shapes by issue #372).
 
 ## Overview
 
@@ -305,6 +306,30 @@ budget below four or extending it to five signals there. Decoding
 stays recognition-only: benign text that merely contains escaped
 text (`Bad%2525255Cu0065Request`) stays byte-identical.
 
+Issue #372 narrows the #339/#345 continuation re-arm to its
+run/wrapped-scheme rationale: a credential token consumed as an empty
+assignment's spaced value (or glued after a bare sensitive key) re-arms
+the skip only when its last segment still expects a spaced value
+because it ends in a separator run or a wrapped bare scheme, ends in
+an empty/bare-scheme assignment value, or carries a sensitive tail
+glued after a multi-unit run (`foo==access_token`, #362) — judged by
+`ExpectsSpacedValueAfterConsumedToken` at all three re-arm sites (the
+empty-assignment continuation, the spaced-key glued-value site, and
+the `\u`-escaped bare-key site). A consumed
+bare-tail token (`Authorization: foo:access_token expired`) or one
+ending in a trailing segment delimiter (`Authorization: token;
+expired`) no longer re-arms, so the benign following word survives;
+run/wrapped continuations (`Authorization: token;== …`,
+`Authorization: token;==Bearer …`, `Authorization: foo==access_token
+…`) still drop the real credential and keep the trailing word. The
+initial arm for a standalone token is unchanged
+(`foo:access_token <value>` still drops its spaced value, #344/#362).
+Accepted perf bound: recognition decoding remains the bounded decode
+(at most four percent passes plus unicode passes within five
+operations total, #383, each pass shrinking escapes or stopping) — a bounded linear multiplier, never a
+recursive blowup; no pathological input is known, so this is documented
+accepted rather than further pinned.
+
 ## Callers
 
 | Caller | Echo |
@@ -491,6 +516,17 @@ while literal raw text mentioning the property is not.
   material scrubbed, benign descriptions and adapter throws unchanged),
   plus a statement-level audit that every exception-message echo under
   `Integrations/Lights/` sits in a scrubbed statement.
+
+- `tests/VyralBot.UI.Tests/Issue372LateResidualsTests.cs` — #372 direct
+  helper tests: the narrowed re-arm keeps the benign word after a
+  consumed bare-tail / trailing-delimiter token at all three re-arm sites (including the `\u`-escaped bare-key site, review round)
+  (`Authorization: foo:access_token expired`,
+  `Authorization: token; expired`, spaced-key glued forms), while
+  run/wrapped-scheme continuations still redact only the credential;
+  the same file pins the WebServer pending-disposal reap, the
+  FlowEditor sub-persist dirty clear + deterministic Command row
+  identity, and the webhook drip-fed error-body deadline under the
+  shared effect lock.
 
 Note: this is deliberately distinct from `CrashReport.Scrub`
 (`VyralBot.UI/Services/CrashReport.cs`), which redacts secrets from exception
