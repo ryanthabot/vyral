@@ -762,8 +762,27 @@ public class SoundServicePathTraversalTests : IDisposable
     /// </summary>
     internal static readonly Lazy<string?> JunctionDeniedReason = new(ProbeJunctionDeniedReason);
 
+    /// <summary>
+    /// Issue #233 test seam: when set to <c>1</c>/<c>true</c>, the discovery
+    /// probe reports a forced OS-denied reason without running
+    /// <c>mklink /J</c>, so the [JunctionFact] skip path can be exercised on
+    /// junction-capable machines. Unset (normal runs) — the real probe runs.
+    /// </summary>
+    internal const string ForceJunctionDeniedEnvVar = "VYRAL_FORCE_JUNCTION_DENIED";
+
+    internal static string? ForcedJunctionDeniedReason(string? envValue) =>
+        string.Equals(envValue, "1", StringComparison.Ordinal) ||
+        string.Equals(envValue, "true", StringComparison.OrdinalIgnoreCase)
+            ? $"OS denied junction creation (mklink /J): forced by {ForceJunctionDeniedEnvVar} (#233 test seam)"
+            : null;
+
     private static string? ProbeJunctionDeniedReason()
     {
+        if (ForcedJunctionDeniedReason(Environment.GetEnvironmentVariable(ForceJunctionDeniedEnvVar)) is { } forced)
+        {
+            return forced;
+        }
+
         var root = Path.Combine(Path.GetTempPath(), "vyral-junction-probe-" + Guid.NewGuid().ToString("N"));
         var target = Path.Combine(root, "target");
         var link = Path.Combine(root, "link");
@@ -803,6 +822,86 @@ public class SoundServicePathTraversalTests : IDisposable
         var existingFile = Path.Combine(_soundsDir, "seed.wav");
 
         Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => CreateJunction(existingFile, target));
+    }
+
+    // ===== Issue #233: pinned forced OS-denied skip path =====
+
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData("true", true)]
+    [InlineData("TRUE", true)]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("0", false)]
+    [InlineData("false", false)]
+    public void ForcedJunctionDeniedReason_EnvGate(string? envValue, bool expectedForced)
+    {
+        var reason = ForcedJunctionDeniedReason(envValue);
+
+        if (expectedForced)
+        {
+            Assert.NotNull(reason);
+            Assert.Contains("OS denied junction creation", reason, StringComparison.Ordinal);
+            Assert.Contains("forced", reason, StringComparison.OrdinalIgnoreCase);
+        }
+        else
+        {
+            Assert.Null(reason);
+        }
+    }
+
+    [Fact]
+    public void ForcedOsDenied_EnvVar_ProducesSkipReasonViaDiscovererSeam()
+    {
+        // Live env read through the seam the probe uses at discovery: a
+        // forced denial must resolve to a non-empty skip reason — never a
+        // vacuous pass (null) and never a failure.
+        var previous = Environment.GetEnvironmentVariable(ForceJunctionDeniedEnvVar);
+        try
+        {
+            Environment.SetEnvironmentVariable(ForceJunctionDeniedEnvVar, "1");
+            var probeReason = ForcedJunctionDeniedReason(
+                Environment.GetEnvironmentVariable(ForceJunctionDeniedEnvVar));
+            var skipReason = JunctionFactDiscoverer.ResolveSkipReason(probeReason, null);
+
+            Assert.False(string.IsNullOrWhiteSpace(skipReason));
+            Assert.Contains("forced", skipReason, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(ForceJunctionDeniedEnvVar, previous);
+        }
+    }
+
+    [Fact]
+    public void JunctionFactDiscoverer_ForcedDeniedProbeReason_WinsOverFactSkip()
+    {
+        Assert.Equal(
+            "forced-denial",
+            JunctionFactDiscoverer.ResolveSkipReason("forced-denial", "fact-skip"));
+    }
+
+    [Fact]
+    public void JunctionFactDiscoverer_FactSkip_UsedWhenProbeAllows()
+    {
+        Assert.Equal(
+            "fact-skip",
+            JunctionFactDiscoverer.ResolveSkipReason(null, "fact-skip"));
+    }
+
+    [Fact]
+    public void JunctionFactDiscoverer_NoDenialAndNoFactSkip_RunsTest()
+    {
+        Assert.Null(JunctionFactDiscoverer.ResolveSkipReason(null, null));
+    }
+
+    [JunctionFact(Skip = "FORCED OS-denied pin (#233): simulated denial — discovery must skip this test with this reason; the body must never run")]
+    public void ForcedOsDenied_JunctionFact_SkipsWithReason_BodyMustNotRun()
+    {
+        // End-to-end pin: always Skipped at discovery with the reason above
+        // (or the probe's forced/real OS-denied reason). If the skip path
+        // regresses and this body runs, it fails loudly — not a vacuous pass.
+        Assert.Fail("FORCED-DENIED PIN BROKEN (#233): JunctionFact body executed despite a forced skip reason.");
     }
 
     private string CreateOutsideDirWithFile()
@@ -1165,18 +1264,28 @@ public sealed class JunctionFactDiscoverer : FactDiscoverer
     {
     }
 
+    /// <summary>
+    /// Issue #233 seam: the probe reason (real or env-forced OS denial)
+    /// wins over an attribute <c>Skip</c> reason; <c>null</c> means run.
+    /// Pure, so forced denial is pinned by unit tests on capable machines.
+    /// </summary>
+    internal static string? ResolveSkipReason(string? probeReason, string? factSkipReason) =>
+        probeReason ?? factSkipReason;
+
     protected override IXunitTestCase CreateTestCase(
         ITestFrameworkDiscoveryOptions discoveryOptions,
         ITestMethod testMethod,
         IAttributeInfo factAttribute)
     {
-        var skipReason = SoundServicePathTraversalTests.JunctionDeniedReason.Value
-            ?? factAttribute.GetNamedArgument<string>("Skip");
+        var skipReason = ResolveSkipReason(
+            SoundServicePathTraversalTests.JunctionDeniedReason.Value,
+            factAttribute.GetNamedArgument<string>("Skip"));
         return skipReason is null
             ? base.CreateTestCase(discoveryOptions, testMethod, factAttribute)
             : new JunctionTestCase(
                 DiagnosticMessageSink,
                 discoveryOptions.MethodDisplayOrDefault(),
+                discoveryOptions.MethodDisplayOptionsOrDefault(),
                 testMethod,
                 skipReason);
     }
@@ -1192,16 +1301,22 @@ public sealed class JunctionFactDiscoverer : FactDiscoverer
 /// </summary>
 public sealed class JunctionTestCase : XunitTestCase
 {
+    // Issue #233: xUnit marks the base parameterless ctor obsolete
+    // (CS0618) yet requires deriving classes to expose one for the
+    // de-serializer; keep it for the serialization round-trip only.
+#pragma warning disable CS0618 // Called by the de-serializer; required by xUnit TestCase serialization
     public JunctionTestCase()
     {
     }
+#pragma warning restore CS0618
 
     public JunctionTestCase(
         IMessageSink diagnosticMessageSink,
         TestMethodDisplay defaultMethodDisplay,
+        TestMethodDisplayOptions defaultMethodDisplayOptions,
         ITestMethod testMethod,
         string skipReason)
-        : base(diagnosticMessageSink, defaultMethodDisplay, testMethod)
+        : base(diagnosticMessageSink, defaultMethodDisplay, defaultMethodDisplayOptions, testMethod)
     {
         SkipReason = skipReason;
     }
