@@ -40,12 +40,21 @@ namespace VyralBot.Core.Services.Security;
 /// percent-decoding for separator detection ("token%2520…",
 /// "token%250B…", "token%253D…"). Issue #250 extends that bound by one
 /// more level — two extra re-encoding layers in total, so recognised
-/// escape lengths are 3, 5 or 7 characters ("token%252520…",
-/// "token%25253D…") — still bounded by construction with no decode loop,
-/// so quadruple-encoded forms stay untouched. A repeated separator run
-/// ("token %3D%3D …", "token %253D%253D …", mixed single-/double-/triple-
-/// encoded, or literal) is one separator run, so the spaced value after
-/// it is dropped like the value after a single separator.
+/// escape lengths were 3, 5 or 7 characters ("token%252520…",
+/// "token%25253D…"). Issue #307 extends it one level further — three
+/// extra re-encoding layers in total, recognised escape lengths are
+/// 3, 5, 7 or 9 characters ("token%25252520…", "token%2525253D…") —
+/// still bounded by construction with no decode loop, so
+/// quintuple-encoded-and-beyond forms ("%25252525XX") never match and
+/// stay untouched; that new cap is the accepted-risk bound pinned from
+/// both sides in ReasonPhraseScrubbing307Tests (quadruple sensitive-key
+/// forms redacted above; quintuple forms — sensitive-key and benign —
+/// asserted unchanged there), so any future change to the bound signals
+/// in tests instead of silently extending or shrinking it. A repeated
+/// separator run ("token %3D%3D …", "token %253D%253D …", mixed
+/// single-/double-/triple-/quadruple-encoded, or literal) is one
+/// separator run, so the spaced value after it is dropped like the value
+/// after a single separator.
 /// Issue #328: a separator run glued to the sensitive name itself is one
 /// separator too ("token== …", "token:= …", "token%3D%3D …",
 /// "token;== …"): finding an assignment consumes the whole run, so a
@@ -321,9 +330,10 @@ public static class ReasonPhraseScrubber
     /// "%0B"/"%0C" (issue #234 — glued inside one token they separate a
     /// credential name/scheme from its value: "token%20…", "Bearer%20…",
     /// "token%0B…"). Double-encoded forms ("%2520", "%250B", "%253B", …,
-    /// one extra decode level, #234) and triple-encoded forms ("%252520",
-    /// "%25250B", "%25253B", …, two extra decode levels, #250) delimit the
-    /// same way. A trailing
+    /// one extra decode level, #234), triple-encoded forms ("%252520",
+    /// "%25250B", "%25253B", …, two extra decode levels, #250) and
+    /// quadruple-encoded forms ("%25252520", "%2525250B", "%2525253B", …,
+    /// three extra decode levels, #307) delimit the same way. A trailing
     /// delimiter yields a trailing empty segment, which callers treat via
     /// the last non-empty segment ("token; VALUE" vs "token;VALUE",
     /// "token%20 VALUE" likewise).
@@ -370,11 +380,19 @@ public static class ReasonPhraseScrubber
     /// <paramref name="index"/>: 3 for the single-encoded "%XX" form, 5 for
     /// the double-encoded "%25XX" form (one extra decode level, issue
     /// #234), 7 for the triple-encoded "%2525XX" form (two extra decode
-    /// levels, issue #250), else 0. Bounded by construction — no decode
-    /// loop, so quadruple-encoded forms ("%252525XX") never match.
+    /// levels, issue #250), 9 for the quadruple-encoded "%252525XX" form
+    /// (three extra decode levels, issue #307), else 0. Bounded by
+    /// construction — no decode loop, so quintuple-encoded-and-beyond
+    /// forms ("%25252525XX") never match.
     /// </summary>
     private static int EncodedEscapeLengthAt(string text, int index, string code)
     {
+        if (index + 8 < text.Length && text[index] == '%' &&
+            text.AsSpan(index + 1, 2).Equals("25", StringComparison.OrdinalIgnoreCase) &&
+            text.AsSpan(index + 3, 2).Equals("25", StringComparison.OrdinalIgnoreCase) &&
+            text.AsSpan(index + 5, 2).Equals("25", StringComparison.OrdinalIgnoreCase) &&
+            text.AsSpan(index + 7, 2).Equals(code, StringComparison.OrdinalIgnoreCase))
+            return 9;
         if (index + 6 < text.Length && text[index] == '%' &&
             text.AsSpan(index + 1, 2).Equals("25", StringComparison.OrdinalIgnoreCase) &&
             text.AsSpan(index + 3, 2).Equals("25", StringComparison.OrdinalIgnoreCase) &&
@@ -391,9 +409,9 @@ public static class ReasonPhraseScrubber
     }
 
     /// <summary>
-    /// Length (3, 5 or 7) of an encoded assignment/segment punctuation
+    /// Length (3, 5, 7 or 9) of an encoded assignment/segment punctuation
     /// separator ("=", ":", ";", ",") at <paramref name="index"/>, single-,
-    /// double- or triple-encoded; 0 when there is none.
+    /// double-, triple- or quadruple-encoded (#307); 0 when there is none.
     /// </summary>
     private static int EncodedPunctuationSeparatorLengthAt(string text, int index)
     {
@@ -408,14 +426,21 @@ public static class ReasonPhraseScrubber
     }
 
     /// <summary>
-    /// Length (3, 5 or 7) of an encoded-whitespace escape at
+    /// Length (3, 5, 7 or 9) of an encoded-whitespace escape at
     /// <paramref name="index"/>: "%20" (space), "%09" (tab), "%0B"
     /// (vertical tab) or "%0C" (form feed), or the double-encoded "%2520"
-    /// / "%2509" / "%250B" / "%250C" forms (issues #204/#234) and the
-    /// triple-encoded "%252520"-style forms (issue #250); else 0.
+    /// / "%2509" / "%250B" / "%250C" forms (issues #204/#234), the
+    /// triple-encoded "%252520"-style forms (issue #250) and the
+    /// quadruple-encoded "%25252520"-style forms (issue #307); else 0.
     /// </summary>
     private static int EncodedWhitespaceLengthAt(string text, int index)
     {
+        if (index + 8 < text.Length && text[index] == '%' &&
+            text.AsSpan(index + 1, 2).Equals("25", StringComparison.OrdinalIgnoreCase) &&
+            text.AsSpan(index + 3, 2).Equals("25", StringComparison.OrdinalIgnoreCase) &&
+            text.AsSpan(index + 5, 2).Equals("25", StringComparison.OrdinalIgnoreCase) &&
+            IsEncodedWhitespaceCode(text[index + 7], text[index + 8]))
+            return 9;
         if (index + 6 < text.Length && text[index] == '%' &&
             text.AsSpan(index + 1, 2).Equals("25", StringComparison.OrdinalIgnoreCase) &&
             text.AsSpan(index + 3, 2).Equals("25", StringComparison.OrdinalIgnoreCase) &&
@@ -438,8 +463,8 @@ public static class ReasonPhraseScrubber
     /// <summary>
     /// True when the whole text is one separator run (issue #250): one or
     /// more separator units — literal "=", ":", ";" or ",", or an encoded
-    /// punctuation/whitespace escape (single-, double- or triple-encoded,
-    /// mixed freely) — and nothing else. A run is one separator, so
+    /// punctuation/whitespace escape (single-, double-, triple- or
+    /// quadruple-encoded, #307, mixed freely) — and nothing else. A run is one separator, so
     /// "token %3D%3D …" drops its spaced value like "token %3D …" does.
     /// </summary>
     private static bool IsSeparatorRun(string text)
@@ -468,14 +493,16 @@ public static class ReasonPhraseScrubber
     /// <summary>
     /// Finds the earliest assignment separator in a segment — '=' or ':'
     /// literally, or "%3D"/"%3A" percent-encoded (either hex case, the
-    /// double-encoded "%253D"/"%253A" forms, issue #234, or the
-    /// triple-encoded "%25253D"/"%25253A" forms, issue #250) — and returns
-    /// the normalised key before it and the raw value after it. A repeated
-    /// separator run after the earliest separator is consumed whole
-    /// ("token==…", "token:=…", "token%3D%3D…": issue #328), so a run-only
-    /// remainder reports an empty value (the credential is the following
-    /// spaced token) and a run before a bare auth scheme reports the
-    /// scheme itself, while a run before a glued value reports that value.
+    /// double-encoded "%253D"/"%253A" forms, issue #234, the
+    /// triple-encoded "%25253D"/"%25253A" forms, issue #250, or the
+    /// quadruple-encoded "%2525253D"/"%2525253A" forms, issue #307) — and
+    /// returns the normalised key before it and the raw value after it. A
+    /// repeated separator run after the earliest separator is consumed
+    /// whole ("token==…", "token:=…", "token%3D%3D…": issue #328), so a
+    /// run-only remainder reports an empty value (the credential is the
+    /// following spaced token) and a run before a bare auth scheme
+    /// reports the scheme itself, while a run before a glued value
+    /// reports that value.
     /// </summary>
     private static bool TryFindAssignment(string segment, out string normalizedKey, out string value)
     {
@@ -499,6 +526,8 @@ public static class ReasonPhraseScrubber
         Consider(segment.IndexOf("%253A", StringComparison.OrdinalIgnoreCase), 5);
         Consider(segment.IndexOf("%25253D", StringComparison.OrdinalIgnoreCase), 7);
         Consider(segment.IndexOf("%25253A", StringComparison.OrdinalIgnoreCase), 7);
+        Consider(segment.IndexOf("%2525253D", StringComparison.OrdinalIgnoreCase), 9);
+        Consider(segment.IndexOf("%2525253A", StringComparison.OrdinalIgnoreCase), 9);
 
         if (best < 0)
         {
@@ -515,8 +544,8 @@ public static class ReasonPhraseScrubber
     /// <summary>
     /// End index of the separator run starting at <paramref name="index"/>
     /// (issue #328): literal "=", ":", ";" or "," units plus their
-    /// single-/double-/triple-encoded punctuation and encoded-whitespace
-    /// forms, mixed freely — the same units <see cref="IsSeparatorRun"/>
+    /// single-/double-/triple-/quadruple-encoded (#307) punctuation and
+    /// encoded-whitespace forms, mixed freely — the same units <see cref="IsSeparatorRun"/>
     /// recognises. Returns <paramref name="index"/> unchanged when no
     /// separator starts there.
     /// </summary>
@@ -645,12 +674,19 @@ public static class ReasonPhraseScrubber
     }
 
     /// <summary>
-    /// Length (3, 5 or 7) of the encoded separator (punctuation or
-    /// whitespace, single-, double- or triple-encoded) a string ends
-    /// with; 0 if none.
+    /// Length (3, 5, 7 or 9) of the encoded separator (punctuation or
+    /// whitespace, single-, double-, triple- or quadruple-encoded, #307)
+    /// a string ends with; 0 if none.
     /// </summary>
     private static int TrailingEncodedSeparatorLength(string core)
     {
+        if (core.Length >= 9)
+        {
+            if (EncodedPunctuationSeparatorLengthAt(core, core.Length - 9) == 9 ||
+                EncodedWhitespaceLengthAt(core, core.Length - 9) == 9)
+                return 9;
+        }
+
         if (core.Length >= 7)
         {
             if (EncodedPunctuationSeparatorLengthAt(core, core.Length - 7) == 7 ||
@@ -788,6 +824,9 @@ public static class ReasonPhraseScrubber
         int tripleEncodedColon = token.IndexOf("%25253A", StringComparison.OrdinalIgnoreCase);
         if (tripleEncodedColon >= 0 && (encodedColon < 0 || tripleEncodedColon < encodedColon))
             encodedColon = tripleEncodedColon;
+        int quadrupleEncodedColon = token.IndexOf("%2525253A", StringComparison.OrdinalIgnoreCase);
+        if (quadrupleEncodedColon >= 0 && (encodedColon < 0 || quadrupleEncodedColon < encodedColon))
+            encodedColon = quadrupleEncodedColon;
         int separator = colon < 0 ? encodedColon
             : encodedColon < 0 ? colon
             : Math.Min(colon, encodedColon);
