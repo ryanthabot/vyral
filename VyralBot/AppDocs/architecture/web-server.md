@@ -32,8 +32,8 @@ Twitch and YouTube do **not** use this stack — Twitch receives events over an 
 
 `StartAsync(port)` (default 5000, actual value from the `WebServerSettings` DB row):
 
-1. **Port pre-check** — binds a loopback socket to the port and releases it (`IsPortAvailable`, `WebServerService.cs:227-239`); refuses to start if taken.
-2. `WebApplication.CreateBuilder()` with `ConfigureKestrel(options => options.ListenLocalhost(port, Http1AndHttp2))` — the server is reachable only from localhost (plus whatever ngrok exposes).
+1. **Port pre-check** (requested ports only) — binds a loopback socket to the port and releases it (`IsPortAvailable`); refuses to start if taken. Port `0` skips the probe: the listener assigns a free ephemeral port atomically at bind time (issue #194 — probe-and-release left a claim race).
+2. `WebApplication.CreateBuilder()` with `ConfigureKestrel(options => options.ListenLocalhost(port, Http1AndHttp2))` — the server is reachable only from localhost (plus whatever ngrok exposes). For port `0`, `ListenLocalhost` is rejected by Kestrel (its v4/v6 pair could get two different ephemeral ports), so it binds IPv4 loopback explicitly (`Listen(IPAddress.Loopback, 0, …)`); `Port` then reports the listener-bound port read back from `IServerAddressesFeature`.
 3. **Shared DI pull-through**: the parent WPF container's `IEventBus` and `ILoggerFactory` are registered into the child container (`WebServerService.cs:62-63`). This is the one line that makes webhook events and WebSocket chat events converge on the same handlers.
 4. **Middleware order** (order matters):
 
@@ -51,7 +51,7 @@ The `TunnelHostGateMiddleware` entry is the ngrok containment gate (issue #86): 
 
 The `ControlApiAuthMiddleware` entry gates the **Control API** (`ApiController`: `GET /api/status`, `GET /api/stats/today`, `GET /api/version`, `POST /api/events/test`) — every `/api` request must carry `Authorization: Bearer <webhook token>` (the ngrok auth token via `NgrokService`; fixed-time SHA-256 compare, 16 KB body cap, `503 api_disabled` when no token is configured). Because it is a path-prefix middleware, any future `/api` route is gated by construction. User-facing documentation: [API, Web Server & ngrok → The Control API](../settings/web-server-ngrok.md#the-control-api).
 
-5. The server runs via `Task.Run(() => _app.RunAsync(cts.Token))`; `StopAsync` cancels with a timeout.
+5. The server runs via `Task.Run(() => _app.RunAsync(cts.Token))`, but `StartAsync` no longer guesses with a fixed 500 ms sleep: it waits for the host's `ApplicationStarted` signal (listening), the run task exiting, or a 15 s bound, and a failed/timed-out start tears the host down so no socket leaks into a retry. `StopAsync` cancels with a timeout.
 
 ### `/audio-ws` and the static broadcaster bridge
 

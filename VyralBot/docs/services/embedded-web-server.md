@@ -7,6 +7,13 @@ so Kick can reach it from the internet). It is a separate host from the LAN
 VyralDeck `DeckServer` (`UI/Services/VyralDeck/DeckServer.cs`, `ListenAnyIP`,
 off by default, PIN-paired device tokens).
 
+**Starting**: `WebServerService.StartAsync(port)` waits for the host's
+`ApplicationStarted` signal (listening; 15 s bound, no timed sleep) before
+returning, and a failed start tears the host down. Port `0` binds an
+ephemeral IPv4-loopback port atomically (`ListenLocalhost` rejects dynamic
+ports) and `Port` reports the bound port — callers must not probe-and-release
+a guessed free port instead (issue #194).
+
 ## Endpoints
 
 | Route | Method | Auth | Notes |

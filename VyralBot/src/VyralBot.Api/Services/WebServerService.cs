@@ -1,4 +1,6 @@
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
@@ -32,6 +34,14 @@ public class WebServerService : IDisposable
         _metrics = metrics;
     }
 
+    /// <summary>
+    /// Starts the embedded server on <paramref name="port"/> (loopback only).
+    /// Port 0 asks the listener for an ephemeral IPv4-loopback port;
+    /// <see cref="Port"/> then reports the bound port once this returns true,
+    /// so callers never need a
+    /// probe-and-release port guess (issue #194). Returns only after the host
+    /// has signalled ApplicationStarted (listening), never on a timed sleep.
+    /// </summary>
     public async Task<bool> StartAsync(int port = 5000)
     {
         if (_isRunning)
@@ -40,8 +50,9 @@ public class WebServerService : IDisposable
             return true;
         }
 
-        // Check if port is available
-        if (!IsPortAvailable(port))
+        // Check if port is available. Port 0 needs no probe: the listener
+        // assigns a free ephemeral port atomically at bind time.
+        if (port != 0 && !IsPortAvailable(port))
         {
             _logger.LogError("Port {Port} is already in use. Cannot start web server.", port);
             return false;
@@ -53,13 +64,26 @@ public class WebServerService : IDisposable
 
             var builder = WebApplication.CreateBuilder();
 
-            // Configure Kestrel
+            // Configure Kestrel. ListenLocalhost rejects port 0 (its v4+v6
+            // pair could be assigned two different ephemeral ports), so the
+            // ephemeral case binds IPv4 loopback explicitly; a requested
+            // port keeps the ListenLocalhost (v4+v6) behaviour unchanged.
             builder.WebHost.ConfigureKestrel(options =>
             {
-                options.ListenLocalhost(port, listenOptions =>
+                if (port == 0)
                 {
-                    listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
-                });
+                    options.Listen(IPAddress.Loopback, 0, listenOptions =>
+                    {
+                        listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
+                    });
+                }
+                else
+                {
+                    options.ListenLocalhost(port, listenOptions =>
+                    {
+                        listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
+                    });
+                }
             });
 
             // Add services from parent DI container (includes EventBus, KickService, etc.)
@@ -260,7 +284,15 @@ public class WebServerService : IDisposable
             _cts = new CancellationTokenSource();
             _currentPort = port;
 
-            // Start the server in background
+            // Start the server in background, but do not call this "started"
+            // on a guess: wait for the host's ApplicationStarted signal (the
+            // listener is bound and accepting by then), a run-task exit, or a
+            // bounded timeout — whichever comes first (issue #194).
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var lifetime = _appLifetime
+                ?? throw new InvalidOperationException("Web host lifetime is unavailable; cannot signal server readiness.");
+            using var startedRegistration = lifetime.ApplicationStarted.Register(() => started.TrySetResult());
+
             _runTask = Task.Run(async () =>
             {
                 try
@@ -274,6 +306,7 @@ public class WebServerService : IDisposable
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Web server encountered an error");
+                    started.TrySetException(ex);
                 }
                 finally
                 {
@@ -281,19 +314,84 @@ public class WebServerService : IDisposable
                 }
             }, _cts.Token);
 
-            // Wait a bit to ensure server is up
-            await Task.Delay(500);
+            var startup = await Task.WhenAny(
+                started.Task,
+                _runTask,
+                Task.Delay(TimeSpan.FromSeconds(15)));
+            if (startup == _runTask && !started.Task.IsCompletedSuccessfully)
+            {
+                throw new InvalidOperationException(
+                    "Web server exited before it started listening (see the logged bind/start failure).");
+            }
 
+            if (startup != started.Task && startup != _runTask)
+            {
+                throw new TimeoutException(
+                    $"Web server did not start listening within 15s on port {port}.");
+            }
+
+            // Propagates a bind/start failure recorded by the run task.
+            await started.Task;
+
+            _currentPort = ResolveBoundPort(port);
             _isRunning = true;
-            _logger.LogInformation("Web server started successfully on http://localhost:{Port}", port);
+            _logger.LogInformation("Web server started successfully on http://localhost:{Port}", _currentPort);
             return true;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to start web server on port {Port}", port);
             _isRunning = false;
+
+            // Best-effort teardown so a failed/timeout start cannot leak a
+            // listening host (or its socket) into a retry or the next start.
+            try { _cts?.Cancel(); } catch { }
+            if (_runTask != null)
+            {
+                try { await _runTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+            }
+
+            if (_app != null)
+            {
+                try { await _app.DisposeAsync(); } catch { }
+            }
+
+            _cts?.Dispose();
+            _cts = null;
+            _runTask = null;
+            _app = null;
+            _appLifetime = null;
             return false;
         }
+    }
+
+    /// <summary>
+    /// The port the listener actually bound. For a requested port this is the
+    /// request itself; for port 0 (ephemeral) it is read back from the
+    /// server's bound addresses, which Kestrel populates once listening.
+    /// </summary>
+    private int ResolveBoundPort(int requestedPort)
+    {
+        if (requestedPort != 0)
+        {
+            return requestedPort;
+        }
+
+        var server = _app?.Services.GetService<IServer>();
+        var addresses = server?.Features.Get<IServerAddressesFeature>()?.Addresses;
+        if (addresses != null)
+        {
+            foreach (var address in addresses)
+            {
+                if (Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.Port > 0)
+                {
+                    return uri.Port;
+                }
+            }
+        }
+
+        throw new InvalidOperationException(
+            "Server started on ephemeral port 0 but reported no bound address.");
     }
 
     public async Task StopAsync()
