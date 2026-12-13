@@ -44,16 +44,25 @@ path instead of returning true), and both host disposals
 (failed-start teardown and stop) are bounded with a warning
 log, so a hung host disposal cannot hold the lifecycle gate and
 block every queued Start/Stop/Dispose forever. Gate-hold cap
-(issue #396): `Dispose` completes a shutdown signal before queueing
+(issue #396; symmetric stop wake and monotonic deadline since
+issue #409): `Dispose` completes a shutdown signal before queueing
 behind the gate, so a start parked in the readiness race before
 `ApplicationStarted` wakes promptly (returns `false` through the
 normal teardown) instead of out-waiting the tokenless 15 s delay
-while holding the gate; and each teardown site (failed-start and
-stop) runs its run-task wait and host disposal against ONE shared
-5 s deadline rather than stacking two sequential 5 s bounds,
-abandoning whatever has not settled by the deadline to the
-pending-disposal tracking below — worst-case gate hold drops from
-~25 s to one teardown budget. Start/stop honesty round (issue #366): the already-running
+while holding the gate — and a public `StopAsync` completes the
+same signal before queueing likewise, so an explicit stop cancels
+a parked start promptly instead of queueing behind the gate that
+start holds. The signal is per-start (recreated fresh by every
+generation before its readiness race), so completing it on stop
+never poisons a later restart on the same instance; each teardown
+site (failed-start and stop) runs its run-task wait and host
+disposal against ONE shared 5 s deadline rather than stacking two
+sequential 5 s bounds, abandoning whatever has not settled by
+the deadline to the pending-disposal tracking below — worst-case
+gate hold drops from ~25 s to one teardown budget. That deadline
+is a monotonic `Environment.TickCount64` instant, never wall-clock,
+so a system-clock adjustment cannot extend the budget or expire
+it instantly. Start/stop honesty round (issue #366): the already-running
 coalesce is port-aware — the same explicit port (or `0`, any port)
 still coalesces `true`, but a different explicit port returns honest
 `false` instead of true over the wrong port; out-of-range ports
