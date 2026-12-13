@@ -26,6 +26,17 @@ namespace VyralBot.UI.Tests;
 ///    under contention (one pinned holder for all concurrent issuers, and
 ///    evictable again once every pin is dropped).
 /// </summary>
+/// <remarks>
+/// Runs in <see cref="CurrencyGateCollectionDefinition"/> (#290): these
+/// tests assert/mutate the process-wide static bank and account gate
+/// maps (balanced-pin assertions, plus the eviction test that seeds a
+/// map past 10k entries and resets the sweep clock), so no parallel
+/// collection may pin the same gate or sweep the map mid-assertion.
+/// The bank viewer is also class-unique here ("saver162" — the numbered
+/// saver2/3/4 below were already unique to this class), not the shared
+/// "saver" Issue196/Issue213 used.
+/// </remarks>
+[Collection(CurrencyGateCollectionDefinition.Name)]
 public class Issue162BankWithdrawPlaceBidAndGatePinTests
 {
     private sealed class CapturingLogger<T> : ILogger<T>
@@ -127,28 +138,28 @@ public class Issue162BankWithdrawPlaceBidAndGatePinTests
     public async Task Withdraw_WhenWalletCreditReturnsFalse_RevertsBankDeductionAndNeverReportsSuccess()
     {
         var t = new BankHarness();
-        t.SeedAccount("saver", 1000);
+        t.SeedAccount("saver162", 1000);
         t.Currency.Mode = CreditMode.ReturnFalse;
 
-        var result = await t.Bank.WithdrawAsync("saver", "Twitch", 100);
+        var result = await t.Bank.WithdrawAsync("saver162", "Twitch", 100);
 
         Assert.False(result.Success, result.Message);
-        Assert.Equal(1000, t.BankBalanceOf("saver")); // deduction reverted
-        Assert.Equal(0, t.WalletOf("saver"));         // credit never landed, nothing invented
+        Assert.Equal(1000, t.BankBalanceOf("saver162")); // deduction reverted
+        Assert.Equal(0, t.WalletOf("saver162"));         // credit never landed, nothing invented
         Assert.DoesNotContain(t.Data.Transactions, tx => tx.TransactionType == "BankWithdrawal");
         AssertCritical(t.Logger, "credit");
 
         // Fault exit must still balance the bank gate pin (issue #162 item 3).
-        AssertBankGateBalanced("saver", "Twitch");
+        AssertBankGateBalanced("saver162", "Twitch");
 
         // Retryable, and the failed attempt did not consume the cooldown:
         // clearing the fault lets the same withdrawal land immediately.
         t.Currency.Mode = CreditMode.Normal;
-        var retry = await t.Bank.WithdrawAsync("saver", "Twitch", 100);
+        var retry = await t.Bank.WithdrawAsync("saver162", "Twitch", 100);
         Assert.True(retry.Success, retry.Message);
-        Assert.Equal(900, t.BankBalanceOf("saver"));
-        Assert.Equal(100, t.WalletOf("saver"));
-        AssertBankGateBalanced("saver", "Twitch");
+        Assert.Equal(900, t.BankBalanceOf("saver162"));
+        Assert.Equal(100, t.WalletOf("saver162"));
+        AssertBankGateBalanced("saver162", "Twitch");
     }
 
     [Fact]
@@ -523,4 +534,26 @@ public class Issue162BankWithdrawPlaceBidAndGatePinTests
         Assert.NotSame(stormHolder, fresh);
         SetHolderRefCount(fresh, 0);
     }
+}
+
+/// <summary>
+/// Serializes the currency-gate tests (Issue130/Issue162/Issue196)
+/// against every other test collection (#290). Those tests own/assert
+/// the process-wide static <c>CurrencyService</c>/<c>CurrencyBankService</c>
+/// gate maps — balanced-pin assertions, plus eviction tests that seed a
+/// map past the 10k threshold and reset the sweep clock — so without
+/// DisableParallelization a parallel collection pinning the same bank
+/// gate (the shared "saver" account all three bank classes used) or
+/// sweeping the map makes the balanced assertions flake under
+/// grouped/full-suite load (Issue196 observed RefCount 1, not 0, at its
+/// saver assertion). Members also use class-unique gate usernames.
+/// Incidental bank users (Issue213, withdrawal-cooldown tests) are not
+/// members: DisableParallelization already keeps every other collection
+/// out while this one runs, and their usernames are class-unique too, so
+/// their gate keys can never collide with a member's.
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class CurrencyGateCollectionDefinition
+{
+    public const string Name = "CurrencyGate";
 }

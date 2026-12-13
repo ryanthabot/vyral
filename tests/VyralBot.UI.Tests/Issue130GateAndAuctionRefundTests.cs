@@ -20,6 +20,14 @@ namespace VyralBot.UI.Tests;
 ///    auction in its previous state, and stay retryable — never claim the
 ///    refund landed.
 /// </summary>
+/// <remarks>
+/// Runs in <see cref="CurrencyGateCollectionDefinition"/> (#290): the
+/// eviction test seeds the process-wide static account-gate map past
+/// 10k entries and resets the sweep clock, so no parallel collection
+/// may assert on (or sweep) the currency gate maps while it runs; the
+/// bank-gate pin tests in Issue162/Issue196 share that collection.
+/// </remarks>
+[Collection(CurrencyGateCollectionDefinition.Name)]
 public class Issue130GateAndAuctionRefundTests
 {
     // ==================================================================
