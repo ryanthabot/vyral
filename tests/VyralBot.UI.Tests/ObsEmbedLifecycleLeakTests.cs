@@ -1,8 +1,10 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using VyralBot.Integrations.Obs.Engine;
 using VyralBot.Integrations.Obs.Hosting;
@@ -51,14 +53,43 @@ public class ObsEmbedLifecycleLeakTests
     // exactly this behind (see ObsEmbedRetryLockTests).
     private static readonly IntPtr DeadHwnd = new(0x0012_3456);
 
-    private static ObsWindowHostService NewService(out string root)
+    private static ObsWindowHostService NewService(out string root, ILogger<ObsWindowHostService>? logger = null)
     {
         root = Directory.CreateDirectory(
             Path.Combine(Path.GetTempPath(), "vyralbot-obs-lifecycle-" + Guid.NewGuid().ToString("N"))).FullName;
         return new ObsWindowHostService(
             new ObsInstallLocator(root),
+            logger: logger,
             hostMutexName: $@"Local\VyralBot.ObsWindowHost.Test.{Guid.NewGuid():N}");
     }
+
+    private sealed class CapturingLoggerObs<T> : ILogger<T>
+    {
+        private readonly ConcurrentQueue<string> _messages = new();
+
+        public int CountContaining(string text)
+            => _messages.Count(m => m.Contains(text, StringComparison.Ordinal));
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => _messages.Enqueue(formatter(state, exception));
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition()) return;
+            await Task.Delay(10);
+        }
+    }
+
+    private static int GetRestoreInFlight(ObsWindowHostService service) =>
+        (int)GetPrivateField(service, "restoreInFlight")!;
 
     private static void DeleteRoot(string root)
     {
@@ -127,16 +158,22 @@ public class ObsEmbedLifecycleLeakTests
     [Fact]
     public async Task Park_WithDeadHandle_SupersedesInFlightEmbed()
     {
-        var service = NewService(out string root);
+        var logger = new CapturingLoggerObs<ObsWindowHostService>();
+        var service = NewService(out string root, logger);
         try
         {
             SeedDeadEmbeddedWindow(service);
 
             // Attempt 1 fails on the dead handle; the embed is then in its
             // 1.2s inter-attempt wait (no lock held) — exactly the window in
-            // which the user switches tabs and Park() runs.
+            // which the user switches tabs and Park() runs. Signal-wait for
+            // the attempt-2 log line, which is emitted immediately before
+            // that wait begins (#228: no fixed sleep hoping attempt 1 landed).
             Task embed = service.EmbedIntoAsync(new IntPtr(EmbedOwnerHwnd), 0, 0, 800, 600);
-            await Task.Delay(300);
+            await WaitUntilAsync(() => logger.CountContaining("embed attempt 2/3") >= 1, timeoutMs: 10000);
+            Assert.True(logger.CountContaining("embed attempt 2/3") >= 1,
+                "precondition: embed never reached its inter-attempt wait");
+            Assert.False(embed.IsCompleted, "precondition: embed must still be in its inter-attempt wait");
 
             service.Park();
 
@@ -380,7 +417,11 @@ public class ObsEmbedLifecycleLeakTests
             gateHeld = true;
 
             restore = service.RestoreIntoAsync(windows.OwnerHwnd, 200, 200, 700, 500);
-            await Task.Delay(300);
+            // Signal-wait until the restore has captured its generation and
+            // marked itself in flight (#228) — it then queues behind the
+            // externally held gate, which is the window under test.
+            await WaitUntilAsync(() => GetRestoreInFlight(service) == 1, timeoutMs: 10000);
+            Assert.Equal(1, GetRestoreInFlight(service));
             Assert.False(restore.IsCompleted, "precondition: restore must still be in flight (queued behind the held gate)");
             Assert.Equal(ObsHostState.Parked, service.GetStatus().State);
 
@@ -677,15 +718,20 @@ public class ObsEmbedLifecycleLeakTests
     [Fact]
     public async Task UnembedToDesktop_WithDeadHandle_SupersedesInFlightEmbed()
     {
-        var service = NewService(out string root);
+        var logger = new CapturingLoggerObs<ObsWindowHostService>();
+        var service = NewService(out string root, logger);
         try
         {
             SeedDeadEmbeddedWindow(service);
 
             // Attempt 1 fails on the dead handle; the embed is in its 1.2s
-            // inter-attempt wait when the detach runs.
+            // inter-attempt wait when the detach runs. Signal-wait for the
+            // attempt-2 log line emitted just before that wait (#228).
             Task embed = service.EmbedIntoAsync(new IntPtr(EmbedOwnerHwnd), 0, 0, 800, 600);
-            await Task.Delay(300);
+            await WaitUntilAsync(() => logger.CountContaining("embed attempt 2/3") >= 1, timeoutMs: 10000);
+            Assert.True(logger.CountContaining("embed attempt 2/3") >= 1,
+                "precondition: embed never reached its inter-attempt wait");
+            Assert.False(embed.IsCompleted, "precondition: embed must still be in its inter-attempt wait");
 
             service.UnembedToDesktop();
 

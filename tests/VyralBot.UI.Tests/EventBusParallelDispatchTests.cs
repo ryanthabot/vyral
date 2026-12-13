@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using Microsoft.Extensions.Logging.Abstractions;
 using VyralBot.Core.Services.EventBus;
 using VyralBot.Core.Services.Performance;
@@ -101,9 +102,25 @@ public class EventBusParallelDispatchTests
                 await bus.PublishAsync(new TestEvent { Source = "test", Value = i });
             }
 
-            await WaitUntilAsync(() => Volatile.Read(ref started) >= 4, timeoutMs: 5000);
-            // Give any over-eager dispatch a chance to (incorrectly) start a 5th handler.
-            await Task.Delay(300);
+            // Poll until all 10 dispatches are launched (issue #228): the reader
+            // has drained the channel and queued every handler task behind the
+            // semaphore, so an over-eager 5th start would already be counted in
+            // `started`. A fixed sleep to "give it a chance" flakes under load.
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            var saturated = false;
+            while (DateTime.UtcNow < deadline)
+            {
+                if (Volatile.Read(ref started) == 4 && InFlightDispatchCount(bus) == 10)
+                {
+                    saturated = true;
+                    break;
+                }
+
+                await Task.Delay(10);
+            }
+
+            Assert.True(saturated,
+                $"precondition: cap saturation never observed within 10s (started={Volatile.Read(ref started)}, inFlight={InFlightDispatchCount(bus)})");
 
             Assert.Equal(4, Volatile.Read(ref started));
             lock (gateLock)
@@ -160,11 +177,13 @@ public class EventBusParallelDispatchTests
         var bus = new EventBus(NullLogger<EventBus>.Instance);
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handlerCompleted = 0;
 
         bus.Subscribe<TestEvent>(async e =>
         {
             started.TrySetResult();
             await gate.Task;
+            Interlocked.Increment(ref handlerCompleted);
         });
 
         await bus.PublishAsync(new TestEvent { Source = "test", Value = 1 });
@@ -180,11 +199,21 @@ public class EventBusParallelDispatchTests
 
         // Releasing the stranded handler afterwards must not crash the process
         // (no semaphore release on a disposed semaphore escaping a task).
+        // Signal-wait for the handler itself to run to completion (issue #228)
+        // instead of a fixed sleep hoping it got there.
         gate.TrySetResult();
-        await Task.Delay(300);
+        await WaitUntilAsync(() => Volatile.Read(ref handlerCompleted) >= 1, timeoutMs: 5000);
+        Assert.Equal(1, Volatile.Read(ref handlerCompleted));
 
         // Second Dispose is a no-op (via `using var` pattern equivalent).
         bus.Dispose();
+    }
+
+    private static int InFlightDispatchCount(EventBus bus)
+    {
+        var field = typeof(EventBus).GetField("_inFlightDispatches", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("_inFlightDispatches not found — update the #13/#228 tests");
+        return ((HashSet<Task>)field.GetValue(bus)!).Count;
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs)
