@@ -227,11 +227,14 @@ public class StreamEffectFollowUp191Tests
         public TaskCompletionSource FirstPutCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseFirstPut { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _puts;
+        // SetPower prior GETs run bounded-parallel (issue #216): recording must be thread-safe.
+        private readonly object _lock = new();
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var body = request.Content == null ? null : await request.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            Requests.Add((request.RequestUri!.ToString(), request.Method.ToString(), body));
+            lock (_lock)
+                Requests.Add((request.RequestUri!.ToString(), request.Method.ToString(), body));
 
             if (request.Method == HttpMethod.Get)
             {
