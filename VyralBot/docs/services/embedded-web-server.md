@@ -195,6 +195,16 @@ KickWebhookValidationMiddleware → controllers → `/audio-ws` map.
   logged (warning) and skipped instead of hanging the broadcast
   (`SoundService` awaits the delegate inline) or faulting the sends to
   the remaining clients.
+- Timed-out-client eviction (issue #380): a client whose send times
+  out or faults is evicted from the broadcast set
+  (`EvictFailedAudioClient`: thread-safe `ConcurrentDictionary`
+  removal, then best-effort `Abort()`/`Dispose()` by the removal
+  winner alone), so later broadcasts skip it immediately instead of
+  paying the 2s stall again; an evicted client is never resurrected
+  and healthy clients are unaffected. The `/audio-ws` endpoint's
+  finally still owns the connected-client count decrement and its
+  graceful close is best-effort, so eviction cannot double-count or
+  fault the endpoint teardown.
 - Broadcast-delegate lifecycle (issues #257/#276/#289): start installs the static
   `AudioWebSocketBroadcaster.BroadcastAsync` delegate over this instance's
   client set; stopping (or a failed start that got as far as installing it)

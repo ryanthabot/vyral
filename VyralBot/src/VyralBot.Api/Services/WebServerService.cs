@@ -478,7 +478,21 @@ public class WebServerService : IDisposable
                     {
                         audioClients.TryRemove(ws, out _);
                         VyralBot.Core.Services.Audio.AudioWebSocketBroadcaster.ClientDisconnected();
-                        await ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "Closing", context.RequestAborted).ConfigureAwait(false);
+                        try
+                        {
+                            await ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "Closing", context.RequestAborted).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) { }
+                        catch (Exception ex)
+                        {
+                            // Best-effort close (issue #380): broadcast
+                            // eviction may already have aborted/disposed
+                            // this socket, and a stalled peer may never
+                            // complete the close handshake — neither must
+                            // fault the endpoint after removal above.
+                            _logger.LogWarning(ex, "Audio WebSocket close failed on disconnect; continuing");
+                        }
+
                         _logger.LogInformation("Audio WebSocket client disconnected. Total: {Count}", audioClients.Count);
                     }
                 }
@@ -527,13 +541,15 @@ public class WebServerService : IDisposable
                         catch (OperationCanceledException ex)
                         {
                             _logger.LogWarning(ex,
-                                "Audio WebSocket broadcast send timed out after {TimeoutSeconds}s to a stalled client; continuing with remaining clients",
+                                "Audio WebSocket broadcast send timed out after {TimeoutSeconds}s to a stalled client; evicting it and continuing with remaining clients",
                                 sendTimeout.TotalSeconds);
+                            EvictFailedAudioClient(audioClients, ws);
                         }
                         catch (Exception ex)
                         {
                             _logger.LogWarning(ex,
-                                "Audio WebSocket broadcast send to a client failed; continuing with remaining clients");
+                                "Audio WebSocket broadcast send to a client failed; evicting it and continuing with remaining clients");
+                            EvictFailedAudioClient(audioClients, ws);
                         }
                     });
                 await Task.WhenAll(tasks).ConfigureAwait(false);
@@ -704,6 +720,30 @@ public class WebServerService : IDisposable
 
             return false;
         }
+    }
+
+    // Evicts a /audio-ws client whose broadcast send timed out or faulted
+    // (issue #380, follow-up to #365): without this the dead socket stayed
+    // in the broadcast set and every later broadcast paid the full 2s
+    // per-client timeout for it again. Whoever wins the
+    // ConcurrentDictionary removal owns the teardown, so concurrent
+    // broadcasts racing to evict the same socket abort/dispose it exactly
+    // once, never resurrect it, and leave healthy clients untouched.
+    // Best-effort and synchronous: a graceful CloseAsync could itself
+    // stall on the dead peer and reintroduce the hang, while Abort
+    // unblocks the endpoint's receive loop — whose finally still owns
+    // the ConnectedClientCount decrement, so eviction must not decrement
+    // here (that would double-count against the endpoint for real
+    // clients, and steal a healthy client's count for injected ones).
+    private static void EvictFailedAudioClient(
+        System.Collections.Concurrent.ConcurrentDictionary<System.Net.WebSockets.WebSocket, bool> audioClients,
+        System.Net.WebSockets.WebSocket ws)
+    {
+        if (!audioClients.TryRemove(ws, out _))
+            return;
+
+        try { ws.Abort(); } catch { }
+        try { ws.Dispose(); } catch { }
     }
 
     /// <summary>
