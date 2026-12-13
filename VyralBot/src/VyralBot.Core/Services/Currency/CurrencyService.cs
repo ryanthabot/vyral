@@ -31,6 +31,14 @@ public class CurrencyService : ICurrencyService
     // its values belong to the previous profile. Fills capture the
     // generation at start and check it again at write time.
     private long _profileCacheGeneration;
+    // Issue #413: the generation check and the cache write must be atomic
+    // w.r.t. the bump+clear in InvalidateProfileScopedCaches. Every
+    // generation-guarded fill re-checks the generation INSIDE this lock at
+    // write time, and invalidation bumps+clears under the same lock — so a
+    // fill's write is either wholly before the bump (and is then cleared)
+    // or wholly after (and its in-lock check fails). Leaf lock only: never
+    // held across an await or an external call.
+    private readonly object _profileCacheLock = new();
     private readonly Func<DateTime> _utcNow;
 
     // Issue #91: the generic chat handler calls AwardChatActivityAsync and
@@ -109,32 +117,46 @@ public class CurrencyService : ICurrencyService
     /// </summary>
     private void InvalidateProfileScopedCaches()
     {
-        // Bump first (issue #395): any in-flight fill stamped with the old
-        // generation observes the mismatch at write time and discards.
-        Interlocked.Increment(ref _profileCacheGeneration);
-        _cachedSettings = null;
-        _settingsCacheTime = DateTime.MinValue;
-        _unifiedCache.Clear();
-        _unifiedConfigCheckedAtUtc = DateTime.MinValue;
-        _chatActivityStamps.Clear();
-        _firstChatBonusKnown.Clear();
+        // Bump first (issue #395), then clear — both under
+        // _profileCacheLock (issue #413) so the bump+clear is atomic
+        // w.r.t. a fill's check+write: any in-flight fill stamped with the
+        // old generation observes the mismatch at its in-lock write check
+        // and discards, and a fill that wrote just before the bump is
+        // cleared here.
+        lock (_profileCacheLock)
+        {
+            Interlocked.Increment(ref _profileCacheGeneration);
+            _cachedSettings = null;
+            _settingsCacheTime = DateTime.MinValue;
+            _unifiedCache.Clear();
+            _unifiedConfigCheckedAtUtc = DateTime.MinValue;
+            _chatActivityStamps.Clear();
+            _firstChatBonusKnown.Clear();
+        }
     }
 
     public async Task<CurrencySetting?> GetSettingsAsync()
     {
         while (true)
         {
-            var generation = Volatile.Read(ref _profileCacheGeneration);
-
-            // Return cached settings if still valid (and still stamped
-            // with the current generation — an invalidation landing
-            // between the field reads must not serve the old profile).
-            var cached = _cachedSettings;
-            if (cached != null
-                && DateTime.UtcNow - _settingsCacheTime < _settingsCacheDuration
-                && Volatile.Read(ref _profileCacheGeneration) == generation)
+            // Cache-hit probe under the lock (issue #413): generation
+            // capture and the cached-field reads are atomic w.r.t. the
+            // bump+clear, so a hit can never serve the previous profile.
+            long generation;
+            CurrencySetting? cachedHit = null;
+            lock (_profileCacheLock)
             {
-                return cached;
+                generation = Volatile.Read(ref _profileCacheGeneration);
+                var cached = _cachedSettings;
+                if (cached != null && DateTime.UtcNow - _settingsCacheTime < _settingsCacheDuration)
+                {
+                    cachedHit = cached;
+                }
+            }
+
+            if (cachedHit != null)
+            {
+                return cachedHit;
             }
 
             var fetched = await _dataService.GetCurrencySettingsAsync();
@@ -154,14 +176,27 @@ public class CurrencyService : ICurrencyService
                     CurrencySymbol = "⭐"
                 };
                 await _dataService.SaveCurrencySettingsAsync(fetched);
-
-                if (Volatile.Read(ref _profileCacheGeneration) != generation)
-                    continue;
             }
 
-            _cachedSettings = fetched;
-            _settingsCacheTime = DateTime.UtcNow;
-            return _cachedSettings;
+            // Issue #413: re-check the generation and write atomically
+            // under _profileCacheLock — a switch landing between the
+            // checks above and this write must not leave the stale row
+            // cached under the new profile.
+            bool stale;
+            lock (_profileCacheLock)
+            {
+                stale = Volatile.Read(ref _profileCacheGeneration) != generation;
+                if (!stale)
+                {
+                    _cachedSettings = fetched;
+                    _settingsCacheTime = DateTime.UtcNow;
+                }
+            }
+
+            if (stale)
+                continue;
+
+            return fetched;
         }
     }
 
@@ -197,10 +232,14 @@ public class CurrencyService : ICurrencyService
         // Issue #395: if a profile switch landed during the save, this
         // object belongs to the previous profile — do not cache it under
         // the new one (the next read re-loads from the new profile).
-        if (Volatile.Read(ref _profileCacheGeneration) == generation)
+        // Issue #413: check+write atomic under _profileCacheLock.
+        lock (_profileCacheLock)
         {
-            _cachedSettings = settings;
-            _settingsCacheTime = DateTime.UtcNow;
+            if (Volatile.Read(ref _profileCacheGeneration) == generation)
+            {
+                _cachedSettings = settings;
+                _settingsCacheTime = DateTime.UtcNow;
+            }
         }
 
         _logger.LogInformation("Saved currency settings (Name: {CurrencyName})", settings.CurrencyName);
@@ -239,25 +278,44 @@ public class CurrencyService : ICurrencyService
     {
         while (true)
         {
-            var generation = Volatile.Read(ref _profileCacheGeneration);
-
-            if (DateTime.UtcNow - _unifiedConfigCheckedAtUtc < UnifiedConfigCacheTtl
-                && Volatile.Read(ref _profileCacheGeneration) == generation)
+            long generation;
+            bool hit = false;
+            bool hitValue = true;
+            lock (_profileCacheLock)
             {
-                return _unifiedConfigEnabled;
+                generation = Volatile.Read(ref _profileCacheGeneration);
+                if (DateTime.UtcNow - _unifiedConfigCheckedAtUtc < UnifiedConfigCacheTtl)
+                {
+                    hit = true;
+                    hitValue = _unifiedConfigEnabled;
+                }
+            }
+
+            if (hit)
+            {
+                return hitValue;
             }
 
             var raw = await _dataService.GetConfigValueAsync("Linking.UnifiedBalances");
+            var enabled = raw == null || !bool.TryParse(raw, out var parsed) || parsed;
 
-            // Issue #395: the config row read in flight belongs to the
-            // previous profile if a switch landed — discard and re-read
-            // instead of caching the stale answer under the new profile.
-            if (Volatile.Read(ref _profileCacheGeneration) != generation)
+            // Issue #395 + #413: discard a pre-switch answer, and make the
+            // generation check+write atomic under _profileCacheLock.
+            bool stale;
+            lock (_profileCacheLock)
+            {
+                stale = Volatile.Read(ref _profileCacheGeneration) != generation;
+                if (!stale)
+                {
+                    _unifiedConfigEnabled = enabled;
+                    _unifiedConfigCheckedAtUtc = DateTime.UtcNow;
+                }
+            }
+
+            if (stale)
                 continue;
 
-            _unifiedConfigEnabled = raw == null || !bool.TryParse(raw, out var parsed) || parsed;
-            _unifiedConfigCheckedAtUtc = DateTime.UtcNow;
-            return _unifiedConfigEnabled;
+            return enabled;
         }
     }
 
@@ -314,9 +372,14 @@ public class CurrencyService : ICurrencyService
             _logger.LogWarning(ex, "Unified balance resolution failed for {Username}/{Platform}", username, platform);
         }
 
-        if (Volatile.Read(ref _profileCacheGeneration) == generation)
+        // Issue #413: check+write atomic under _profileCacheLock — the
+        // invalidation Clear() runs under the same lock.
+        lock (_profileCacheLock)
         {
-            _unifiedCache[cacheKey] = (new UnifiedTarget(result?.Username ?? username, result?.Platform ?? platform), DateTime.UtcNow);
+            if (Volatile.Read(ref _profileCacheGeneration) == generation)
+            {
+                _unifiedCache[cacheKey] = (new UnifiedTarget(result?.Username ?? username, result?.Platform ?? platform), DateTime.UtcNow);
+            }
         }
         return result;
     }
@@ -425,7 +488,10 @@ public class CurrencyService : ICurrencyService
         // earned/spent history survives consolidation unchanged. Nothing to
         // aggregate here; only the unified-target cache needs invalidating in
         // case the canonical row moved.
-        _unifiedCache.Clear();
+        lock (_profileCacheLock)
+        {
+            _unifiedCache.Clear();
+        }
     }
 
     public async Task<int> GetBalanceAsync(string username, string platform)
@@ -995,11 +1061,15 @@ public class CurrencyService : ICurrencyService
                 {
                     // Seed the in-memory stamp from the persisted value so the
                     // rest of this cooldown window needs no further SELECTs.
-                    if (Volatile.Read(ref _profileCacheGeneration) == generation)
+                    // Issue #413: check+write atomic under _profileCacheLock.
+                    lock (_profileCacheLock)
                     {
-                        _chatActivityStamps[chatStampKey] = userCurrency.LastChatActivityUpdate.Value;
-                        PruneHotPathStamps(_chatActivityStamps, chatNow,
-                            TimeSpan.FromSeconds(Math.Max(settings.ChatActivityCooldown, 60)));
+                        if (Volatile.Read(ref _profileCacheGeneration) == generation)
+                        {
+                            _chatActivityStamps[chatStampKey] = userCurrency.LastChatActivityUpdate.Value;
+                            PruneHotPathStamps(_chatActivityStamps, chatNow,
+                                TimeSpan.FromSeconds(Math.Max(settings.ChatActivityCooldown, 60)));
+                        }
                     }
                     return; // Still on cooldown
                 }
@@ -1058,11 +1128,15 @@ public class CurrencyService : ICurrencyService
             // Mirror the award in memory whether or not the persisted stamp
             // landed: the payout succeeded, so repeats inside the cooldown
             // must be answered here, never paid twice.
-            if (Volatile.Read(ref _profileCacheGeneration) == generation)
+            // Issue #413: check+write atomic under _profileCacheLock.
+            lock (_profileCacheLock)
             {
-                _chatActivityStamps[chatStampKey] = awardedAt;
-                PruneHotPathStamps(_chatActivityStamps, awardedAt,
-                    TimeSpan.FromSeconds(Math.Max(settings.ChatActivityCooldown, 60)));
+                if (Volatile.Read(ref _profileCacheGeneration) == generation)
+                {
+                    _chatActivityStamps[chatStampKey] = awardedAt;
+                    PruneHotPathStamps(_chatActivityStamps, awardedAt,
+                        TimeSpan.FromSeconds(Math.Max(settings.ChatActivityCooldown, 60)));
+                }
             }
         }
         finally
@@ -1481,10 +1555,14 @@ public class CurrencyService : ICurrencyService
             if (existing != null)
             {
                 var decidedAt = _utcNow();
-                if (Volatile.Read(ref _profileCacheGeneration) == generation)
+                // Issue #413: check+write atomic under _profileCacheLock.
+                lock (_profileCacheLock)
                 {
-                    _firstChatBonusKnown[firstStampKey] = decidedAt;
-                    PruneHotPathStamps(_firstChatBonusKnown, decidedAt, FirstChatBonusKnownMaxAge);
+                    if (Volatile.Read(ref _profileCacheGeneration) == generation)
+                    {
+                        _firstChatBonusKnown[firstStampKey] = decidedAt;
+                        PruneHotPathStamps(_firstChatBonusKnown, decidedAt, FirstChatBonusKnownMaxAge);
+                    }
                 }
                 return;
             }
@@ -1495,10 +1573,14 @@ public class CurrencyService : ICurrencyService
             if (paid)
             {
                 var decidedAt = _utcNow();
-                if (Volatile.Read(ref _profileCacheGeneration) == generation)
+                // Issue #413: check+write atomic under _profileCacheLock.
+                lock (_profileCacheLock)
                 {
-                    _firstChatBonusKnown[firstStampKey] = decidedAt;
-                    PruneHotPathStamps(_firstChatBonusKnown, decidedAt, FirstChatBonusKnownMaxAge);
+                    if (Volatile.Read(ref _profileCacheGeneration) == generation)
+                    {
+                        _firstChatBonusKnown[firstStampKey] = decidedAt;
+                        PruneHotPathStamps(_firstChatBonusKnown, decidedAt, FirstChatBonusKnownMaxAge);
+                    }
                 }
                 _logger.LogInformation("Awarded first-chat bonus to {Username} ({Platform})", username, platform);
             }
