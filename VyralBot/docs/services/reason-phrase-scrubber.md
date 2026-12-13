@@ -98,9 +98,15 @@ forms stay untouched, and encoded separators between non-sensitive words
 | `HueLightsClient.SanitizeBridgeDescription` (`VyralBot.Integrations/Lights/HueLightsClient.cs`, issue #216) | Hue error-in-200 bridge description surfaced in flash/power failure strings (transport failures there use a generic reason instead — see `stream-effects-lights.md`); delegates to the shared `LightsFailureSanitizer.ScrubDescription` (#249) |
 | `LightsFailureSanitizer.ScrubDescription` (`VyralBot.Integrations/Lights/LightsFailureSanitizer.cs`, issues #216/#249) | Shared lights failure-text scrubber: `Scrub` plus dropping any remaining URL/path-shaped token. Used by the Hue bridge description above, `WebhookLightsClient` non-2xx body descriptions (transport failures there use a generic reason + numeric status, mirroring Hue), and `LightsServiceAdapter` unexpected-throw text (scrub-preserved, benign text unchanged) — see `stream-effects-lights.md` |
 
-A grep-audit regression test (`ReasonPhraseScrubbing189Tests`) pins every
-`.ReasonPhrase` echo in `src/` to a `Scrub…` call on the same line, so a new
-raw echo cannot creep in.
+A source-audit regression test (`ReasonPhraseScrubbing189Tests`) pins every
+`.ReasonPhrase` echo in `src/` to a `Scrub(` / `ScrubReasonPhrase(` call whose
+argument parentheses actually contain the `.ReasonPhrase` expression
+(strengthened in issue #225: comments/strings are stripped, each occurrence
+is checked individually over the whole file, so formatting — extra lines, a
+comment mentioning "Scrub", or `Scrub(other) + response.ReasonPhrase` — can
+no longer smuggle a raw echo past the pin, and a multi-line `Scrub(…)` wrap
+passes). Indirect shapes (assign the phrase to a local, scrub the local) are
+flagged on purpose. The scrubber's own definition file is excluded.
 
 ## Testing
 
@@ -124,6 +130,13 @@ raw echo cannot creep in.
   double-encoded (`%2520`-style, plus `%253D`-style punctuation) credential
   variant redacted (including the #205 empty-assignment continuation and
   trailing-word preservation), benign phrases unchanged.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing225Tests.cs` — #225 audit
+  regression tests over in-memory snippets: multi-line raw echoes,
+  `Scrub(other) + response.ReasonPhrase`, scrub mentions in comments/strings,
+  interpolation-hole echoes and `ScrubUrlTokens(`-only wraps are flagged;
+  multi-line/single-line `Scrub(…)` wraps, the `ScrubReasonPhrase` delegate,
+  interpolation-hole wraps, comment/string mentions and the scrubber
+  definition shape are accepted.
 - `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing250Tests.cs` — #250 direct
   helper tests: repeated standalone encoded punctuation runs
   (`token %3D%3D …`, `token %253D%253D …`, mixed runs, after a bare key /
