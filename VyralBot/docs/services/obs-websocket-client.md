@@ -53,11 +53,11 @@ UI consumers must marshal).
 
 ## Configuration sources
 
-- `ObsWebSocketConfigReader` — read-only view of `%APPDATA%\obs-studio\plugin_config\obs-websocket\config.json`.
-- `ObsWebSocketConfigEditor` (Hosting) — read + minimal `server_enabled` edit used by the OBS page.
+- `ObsWebSocketConfigEditor` (Hosting) — read + minimal `server_enabled` edit of `%APPDATA%\obs-studio\plugin_config\obs-websocket\config.json`, used by the OBS page and VyralDeck.
 
 ## Tests
 
 `tests/VyralBot.UI.Tests/ObsWebSocketClientTests.cs` — auth hash vectors,
-config parsing, loopback connect/request/event tests, fresh-password reconnect,
-user-disconnect cancels retry loop, oversized-frame drop.
+loopback connect/request/event tests, fresh-password reconnect,
+user-disconnect cancels retry loop, oversized-frame drop. Config-editor
+round-trips are covered in `ObsWindowHostTests.cs`.

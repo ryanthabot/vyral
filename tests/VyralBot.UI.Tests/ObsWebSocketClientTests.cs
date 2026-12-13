@@ -31,53 +31,6 @@ public class ObsWebSocketClientTests
         Assert.Equal(32, Convert.FromBase64String(actual).Length);
     }
 
-    // ---------- ObsWebSocketConfigReader ----------
-
-    [Fact]
-    public void ConfigReader_ReadsDocumentedKeys()
-    {
-        using var dir = new TempConfigDir();
-        File.WriteAllText(Path.Combine(dir.FullPath, "config.json"),
-            """{"server_enabled": true, "server_port": 4456, "server_password": "stream-secret", "alert_unknown_key": 1}""");
-
-        var config = ObsWebSocketConfigReader.Read(dir.FullPath);
-
-        Assert.NotNull(config);
-        Assert.Equal("stream-secret", config.Password);
-        Assert.Equal(4456, config.Port);
-        Assert.True(config.ServerEnabled);
-    }
-
-    [Fact]
-    public void ConfigReader_NoPassword_StillParsesWithDefaults()
-    {
-        using var dir = new TempConfigDir();
-        File.WriteAllText(Path.Combine(dir.FullPath, "config.json"), """{"server_enabled": false}""");
-
-        var config = ObsWebSocketConfigReader.Read(dir.FullPath);
-
-        Assert.NotNull(config);
-        Assert.Null(config.Password);
-        Assert.Equal(4455, config.Port);
-        Assert.False(config.ServerEnabled);
-    }
-
-    [Fact]
-    public void ConfigReader_MissingFile_ReturnsNull()
-    {
-        Assert.Null(ObsWebSocketConfigReader.Read(
-            Path.Combine(Path.GetTempPath(), "vyralbot-missing-" + Guid.NewGuid().ToString("N"))));
-    }
-
-    [Fact]
-    public void ConfigReader_CorruptJson_ReturnsNull()
-    {
-        using var dir = new TempConfigDir();
-        File.WriteAllText(Path.Combine(dir.FullPath, "config.json"), """{ "server_password": "x", """);
-
-        Assert.Null(ObsWebSocketConfigReader.Read(dir.FullPath));
-    }
-
     // ---------- ObsWebSocketClient (no network) ----------
 
     [Fact]
@@ -309,13 +262,6 @@ public class ObsWebSocketClientTests
         probe.Start();
         try { return ((IPEndPoint)probe.LocalEndpoint).Port; }
         finally { probe.Stop(); }
-    }
-
-    private sealed class TempConfigDir : IDisposable
-    {
-        public string FullPath { get; } = Directory.CreateTempSubdirectory("vyralbot-obs-ws-").FullName;
-
-        public void Dispose() => Directory.Delete(FullPath, recursive: true);
     }
 
     /// <summary>

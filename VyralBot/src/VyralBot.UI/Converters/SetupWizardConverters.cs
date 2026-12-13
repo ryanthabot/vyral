@@ -1,34 +1,8 @@
-using MaterialDesignThemes.Wpf;
 using System;
 using System.Globalization;
 using System.Windows.Data;
 
 namespace VyralBot.UI.Converters;
-
-public class BoolToIconConverter : IValueConverter
-{
-    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
-    {
-        if (value is bool boolValue && parameter is string iconPair)
-        {
-            var icons = iconPair.Split('|');
-            if (icons.Length == 2)
-            {
-                var iconName = boolValue ? icons[0] : icons[1];
-                if (Enum.TryParse<PackIconKind>(iconName, out var kind))
-                {
-                    return kind;
-                }
-            }
-        }
-        return PackIconKind.HelpCircle;
-    }
-
-    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
-    {
-        throw new NotImplementedException();
-    }
-}
 
 public class BoolToColorConverter : IValueConverter
 {
