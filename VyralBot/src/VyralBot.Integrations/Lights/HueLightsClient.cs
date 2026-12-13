@@ -14,7 +14,12 @@ namespace VyralBot.Integrations.Lights;
 /// pre-flash snapshot GETs are likewise abort-polled (in-flight GETs are
 /// cancelled when the check fires) under the same overall deadline as the
 /// mid-SetPower priors snapshot (issue #309), and both snapshots read with
-/// bounded concurrency (issue #351). Every bridge response body is read
+/// bounded concurrency (issue #351). The flash cycle PUTs and the
+/// finally-restores likewise run with the same bounded concurrency
+/// (issue #394) so a multi-light, multi-cycle flash does not stagger
+/// across sequential bridge RTTs, preserving first-in-target-order
+/// failure reporting, abort precedence and the exact restore count.
+/// Every bridge response body is read
 /// through a bounded stream copy (issue #351) so a buggy/hostile bridge
 /// cannot make the client buffer an unbounded body. Flash/SetPower return result
 /// strings for those failures — and for a cancelled caller token, which
@@ -62,7 +67,13 @@ public sealed class HueLightsClient(
     internal const string BridgeUnreachableReason =
         "the Hue bridge could not be reached (check the bridge IP and app key in Settings → Stream FX)";
 
-    /// <summary>Bounded concurrency for the snapshot reads — the mid-SetPower priors snapshot (issue #216) and the pre-flash originals snapshot (issue #351).</summary>
+    /// <summary>
+    /// Bounded concurrency shared by the snapshot reads (the mid-SetPower
+    /// priors snapshot, issue #216; the pre-flash originals snapshot,
+    /// issue #351) and — since issue #394 — the flash cycle PUTs and the
+    /// finally-restores, so bridge load on the write paths is identical
+    /// to what the snapshot reads already shipped.
+    /// </summary>
     internal const int MaxConcurrentPriorReads = 4;
 
     /// <summary>
@@ -134,12 +145,13 @@ public sealed class HueLightsClient(
 
             var restoreFailureCount = 0;
             // Mid-flash kill (issue #139): the abort check is polled between
-            // toggles — before each cycle and each PUT, and in ≤50ms slices
-            // of the inter-cycle delay — so saving Provider=None aborts the
-            // running flash promptly with no further toggles. LightsManager
-            // supplies the live provider check via shouldAbort; a caller
-            // cancellation (ct) aborts the same way. The finally restore
-            // below runs on every path.
+            // toggles — before each cycle and inside each cycle PUT task
+            // (issue #394), and in ≤50ms slices of the inter-cycle delay —
+            // so saving Provider=None aborts the running flash promptly
+            // with no further toggles. LightsManager supplies the live
+            // provider check via shouldAbort; a caller cancellation (ct)
+            // aborts the same way. The finally restore below runs on
+            // every path.
             string? abortReason = null;
             try
             {
@@ -149,14 +161,77 @@ public sealed class HueLightsClient(
                     if (abortReason is not null) break;
 
                     var body = FlashBody(xy);
-                    foreach (var id in targets)
+                    // Bounded-parallel cycle PUTs (issue #394), mirroring
+                    // the snapshot reads (#351): semaphore
+                    // MaxConcurrentPriorReads keeps bridge load identical
+                    // to the snapshot reads, and results land in indexed
+                    // slots so target order — not completion order —
+                    // decides the reported failure/abort. Each task
+                    // re-probes the abort check after acquiring its slot,
+                    // so a kill landing mid-cycle is honoured by every
+                    // queued PUT (never issued) while in-flight PUTs
+                    // complete, exactly as the sequential per-PUT probe
+                    // behaved for the lights it had not reached yet.
+                    var failures = new Exception?[targets.Count];
+                    var abortReasons = new string?[targets.Count];
+                    using var semaphore = new SemaphoreSlim(MaxConcurrentPriorReads);
+                    var puts = targets.Select(async (id, index) =>
                     {
-                        abortReason = await GetAbortReasonAsync(ct).ConfigureAwait(false);
-                        if (abortReason is not null) break;
-                        await PutStateAsync(bridgeIp!, appKey!, id, body, ct).ConfigureAwait(false);
+                        try
+                        {
+                            await semaphore.WaitAsync(ct).ConfigureAwait(false);
+                            try
+                            {
+                                if (await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } reason)
+                                {
+                                    abortReasons[index] = reason;
+                                    return;
+                                }
+                                await PutStateAsync(bridgeIp!, appKey!, id, body, ct).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                semaphore.Release();
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            // Recorded per-index instead of thrown
+                            // immediately so target order decides which
+                            // failure the flash reports.
+                            failures[index] = ex;
+                        }
+                    }).ToArray();
+                    await Task.WhenAll(puts).ConfigureAwait(false);
+
+                    // Abort precedence (issue #394, mirroring the
+                    // snapshot): a mid-cycle abort wins over any PUT
+                    // failure recorded in the same cycle — the kill
+                    // switch reporting takes precedence, and no further
+                    // cycles run.
+                    abortReason = abortReasons.FirstOrDefault(reason => reason is not null);
+                    if (abortReason is not null) break;
+
+                    var firstFailureIndex = Array.FindIndex(failures, failure => failure is not null);
+                    if (firstFailureIndex >= 0)
+                    {
+                        // Caller cancellation (or a probe flip) surfacing
+                        // only as OCEs from queued/in-flight PUTs wins
+                        // the same way the snapshot's abort-poll
+                        // cancellation does; a timeout-shaped OCE with
+                        // no abort reason falls through to the first
+                        // failure in target order, exactly as a timed-out
+                        // sequential PUT reported before.
+                        if (failures.Any(failure => failure is OperationCanceledException)
+                            && await GetAbortReasonAsync(ct).ConfigureAwait(false) is { } lateAbortReason)
+                        {
+                            abortReason = lateAbortReason;
+                            break;
+                        }
+
+                        throw failures[firstFailureIndex]!;
                     }
 
-                    if (abortReason is not null) break;
                     if (cycle < times - 1)
                         abortReason = await DelayUnlessAbortedAsync(intervalMs, ct).ConfigureAwait(false);
                 }
@@ -166,23 +241,38 @@ public sealed class HueLightsClient(
                 // Best-effort restore even when a mid-loop PUT fails (or the
                 // flash was cancelled) — otherwise the lights stay stuck in
                 // the flash color/on state. One failed restore must not leave
-                // the remaining lights stuck either. No ct: restore is two
-                // bounded PUTs and should run even while unwinding.
-                foreach (var (id, state) in originals)
+                // the remaining lights stuck either. Restores run with the
+                // same bounded concurrency as the cycle PUTs (issue #394):
+                // every original is attempted on every path, failures are
+                // counted per-index so the count stays exact, and no ct is
+                // used — restore should run even while unwinding.
+                var restoreFailures = new bool[originals.Count];
+                using var restoreSemaphore = new SemaphoreSlim(MaxConcurrentPriorReads);
+                var restores = originals.Select(async (entry, index) =>
                 {
                     try
                     {
-                        await PutStateAsync(bridgeIp!, appKey!, id, RestoreBody(state), CancellationToken.None)
-                            .ConfigureAwait(false);
+                        await restoreSemaphore.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                        try
+                        {
+                            await PutStateAsync(bridgeIp!, appKey!, entry.Id, RestoreBody(entry.State), CancellationToken.None)
+                                .ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            restoreSemaphore.Release();
+                        }
                     }
                     catch (Exception)
                     {
                         // Count only (issue #216): the raw exception text
                         // must never be retained for display/logging — it
                         // may embed the request URI/app key.
-                        restoreFailureCount++;
+                        restoreFailures[index] = true;
                     }
-                }
+                }).ToArray();
+                await Task.WhenAll(restores).ConfigureAwait(false);
+                restoreFailureCount = restoreFailures.Count(failed => failed);
             }
 
             if (abortReason is not null)
