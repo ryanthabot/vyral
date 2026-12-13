@@ -9,7 +9,8 @@ quintuple-and-beyond accepted-risk bound added by issue #307; glued
 separator runs added by issue #328; shared lights failure-text
 scrubbing built on it by issues
 #216/#249; source-audit bypass hardening — raw-string holes and
-whitespace-split member access — by issue #293).
+whitespace-split member access — by issue #293; all-separators segment
+scan added by issue #308).
 
 ## Overview
 
@@ -129,6 +130,16 @@ segment at the end of a multi-segment token (`token;== …`,
 benign word is never over-skipped. Runs between non-sensitive words
 (`Bad==Request`, `foo;== bar`) are left unchanged.
 
+Issue #308: every assignment separator in a segment is scanned, not just
+the earliest. The key for each separator is the name run immediately
+before it, and the first sensitive assignment wins — an earlier
+non-sensitive separator (`foo:` in `foo:token=…`, `error:` in
+`{"error":"token=…"}`) no longer abandons the segment. A bare sensitive
+key or auth scheme glued after a non-sensitive separator
+(`foo:token <value>`, `foo:Bearer <value>`) likewise drops the token and
+its spaced value. Non-sensitive assignments stay untouched
+(`foo:bar=baz`, `Bad Request: missing field`).
+
 ## Callers
 
 | Caller | Echo |
@@ -224,6 +235,13 @@ while literal raw text mentioning the property is not.
   preserved (including the glued-value counterexample `Bearer:SECRET …`),
   benign phrases unchanged, plus the webhook plain-text body fallback
   shape driven through `WebhookLightsClient`.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing308Tests.cs` — #308 direct
+  helper tests: a sensitive key behind an earlier non-sensitive separator
+  (`foo:token=…`, `a=b&token=…`, encoded and quoted/JSON-ish variants,
+  bare-tail spaced values) redacted with trailing-word preservation,
+  benign phrases unchanged, plus the webhook plain-text fallback path
+  (a >4096-char JSON error body truncated to invalid JSON) driven through
+  `WebhookLightsClient`.
 - `tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — #249 lights
   tests driven through the webhook handler seam and the adapter's throwing
   client fake (credential-bearing transport/status/body/reason-phrase
