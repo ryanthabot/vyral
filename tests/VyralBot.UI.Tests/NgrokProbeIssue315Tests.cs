@@ -39,6 +39,11 @@ namespace VyralBot.UI.Tests;
 /// continuously (never stable for the 500ms window) keeps polling to the
 /// 3s hard cap and terminates there — with the version line among the
 /// growing output the verdict is installed, without it not-installed.
+/// Issue #397 lowers the >=2.4s elapsed floors to 1.2s (still excluding
+/// the old ~600ms grace with startup included) and carries the cap-path
+/// proof behaviourally: the post-drain kill only happens on the
+/// no-EOF timeout path, and the growing tests assert the flood was
+/// actually consumed. The &lt;6s ceilings are unchanged.
 /// </summary>
 [Collection("NgrokVersionProbe")]
 public class NgrokProbeIssue315Tests
@@ -54,21 +59,47 @@ public class NgrokProbeIssue315Tests
     private static readonly TimeSpan FastBound = TimeSpan.FromSeconds(6);
 
     /// <summary>
-    /// Lower bound for the silent-pipe test: the extended grace must poll
-    /// to its hard cap (~3s) when the stdout buffer never grows, instead of
-    /// giving up after the old fixed ~600ms (one 100ms slice + 500ms grace).
-    /// Deliberately loose (2.4s) to tolerate cap/slice scheduling jitter.
+    /// Lower bound (#397): the extended grace must poll past the old fixed
+    /// ~600ms (one 100ms slice + 500ms grace) when the stdout buffer never
+    /// grows. Lowered from 2.4s — under full-suite parallel load a grandchild
+    /// that fails to start or whose pipe closes early legitimately returns
+    /// the probe well before 2.4s through no production fault, and timing
+    /// alone cannot distinguish that from the old grace. 1.2s still excludes
+    /// the old ~600ms behaviour with process-startup time included
+    /// (startup + slice + grace ≈ 0.7–0.9s typically); the cap path itself is
+    /// pinned behaviourally by <see cref="AssertDrainTimedOutViaKill"/> (the
+    /// production drain only kills via the manager when it ended WITHOUT
+    /// reaching EOF), not by wall-clock proximity to the 3s cap.
     /// </summary>
-    private static readonly TimeSpan SilentCapFloor = TimeSpan.FromSeconds(2.4);
+    private static readonly TimeSpan SilentCapFloor = TimeSpan.FromSeconds(1.2);
 
     /// <summary>
-    /// Lower bound for the continuously-growing tests (#339): the flood
-    /// grows the buffer in every slice and never satisfies the 500ms
-    /// stability window, so the drain must
-    /// poll to its 3s hard cap instead of stopping at the first stable
-    /// slice. Same loose 2.4s floor rationale as <see cref="SilentCapFloor"/>.
+    /// Lower bound for the continuously-growing tests (#339, lowered per
+    /// #397 like <see cref="SilentCapFloor"/>): the flood grows the buffer
+    /// in every slice and never satisfies the 500ms stability window, so
+    /// the drain must poll to its 3s hard cap instead of stopping at the
+    /// first stable slice. The floor excludes the old ~600ms grace with
+    /// startup included; cap-path proof is behavioural — the flood was
+    /// actually consumed (<see cref="MinFloodLinesConsumed"/>) and the
+    /// drain timed out without EOF (<see cref="AssertDrainTimedOutViaKill"/>).
     /// </summary>
-    private static readonly TimeSpan GrowingCapFloor = TimeSpan.FromSeconds(2.4);
+    private static readonly TimeSpan GrowingCapFloor = TimeSpan.FromSeconds(1.2);
+
+    /// <summary>
+    /// Minimum flood lines the growing-buffer tests require in the captured
+    /// stdout (#397 behavioural signal): the old ~600ms grace stops after
+    /// roughly the first slice+500ms of flood, while polling to the 3s cap
+    /// consumes the whole window. Measured on the dev machine the full-cap
+    /// window captures ~1.2–1.4k junk lines (cmd echo loop ≈400 lines/s,
+    /// backpressure-paced by the pump), so the old 600ms window captures
+    /// only a few hundred. 600 sits well above the old-window count and
+    /// well below a load-slowed full-cap count; together with the 1.2s
+    /// floor it keeps the old behaviour excluded without reintroducing a
+    /// load-sensitive wall-clock pin at the cap.
+    /// </summary>
+    private const int MinFloodLinesConsumed = 600;
+
+    private const string FloodLine = "growing junk line";
 
     // ------------------------------------------------------------------
     // Fake process manager replicating the real manager's lifecycle:
@@ -316,10 +347,12 @@ public class NgrokProbeIssue315Tests
             $"Silent pipe must not contain the version signal, got: '{result.Stdout}'.");
         Assert.False(NgrokVersionProbe.IsInstalled(result),
             "Silent-pipe probe (no version line ever) reported installed.");
+        AssertDrainTimedOutViaKill(manager, "silent-pipe");
         Assert.True(stopwatch.Elapsed >= SilentCapFloor,
             $"Silent-pipe probe returned after {stopwatch.Elapsed.TotalSeconds:0.0}s — it gave up after the old fixed " +
             $"~600ms grace instead of polling to the hard cap. A silent buffer is indistinguishable from a starved " +
-            $"pump that has not run yet, so the grace must extend to the cap when nothing was captured (issue #315).");
+            $"pump that has not run yet, so the grace must extend to the cap when nothing was captured (issue #315). " +
+            $"Floor lowered per #397 (old ~600ms + startup remains excluded; kill-path assert above proves the cap branch).");
         Assert.True(stopwatch.Elapsed < FastBound,
             $"Silent-pipe probe took {stopwatch.Elapsed.TotalSeconds:0.0}s — the hard cap must stay well under the " +
             $"previous ~7s bound (< {FastBound.TotalSeconds:0}s) (issue #315).");
@@ -353,6 +386,8 @@ public class NgrokProbeIssue315Tests
             $"Version line in the continuously growing output was missed, stdout captured: '{result.Stdout}' (issue #339).");
         Assert.True(NgrokVersionProbe.IsInstalled(result),
             "Growing output containing the version line reported not installed (issue #339).");
+        AssertFloodConsumed(result.Stdout);
+        AssertDrainTimedOutViaKill(manager, "growing-buffer-with-version");
         Assert.True(stopwatch.Elapsed >= GrowingCapFloor,
             $"Growing-buffer probe returned after {stopwatch.Elapsed.TotalSeconds:0.0}s — it stopped before the hard cap " +
             $"even though the buffer never had a 500ms-stable window. Continuous growth must keep polling to the cap (issue #339).");
@@ -381,11 +416,68 @@ public class NgrokProbeIssue315Tests
             $"Growing junk output must not contain the version signal, got: '{result.Stdout}'.");
         Assert.False(NgrokVersionProbe.IsInstalled(result),
             "Continuously growing junk output (no version line ever) reported installed (issue #339).");
+        AssertFloodConsumed(result.Stdout);
+        AssertDrainTimedOutViaKill(manager, "growing-buffer-without-version");
         Assert.True(stopwatch.Elapsed >= GrowingCapFloor,
             $"Growing-buffer probe returned after {stopwatch.Elapsed.TotalSeconds:0.0}s — it stopped before the hard cap " +
             $"even though the buffer never had a 500ms-stable window. Continuous growth must keep polling to the cap (issue #339).");
         Assert.True(stopwatch.Elapsed < FastBound,
             $"Growing-buffer probe took {stopwatch.Elapsed.TotalSeconds:0.0}s — the hard cap must stay well under the " +
             $"previous ~7s bound (< {FastBound.TotalSeconds:0}s) (issue #339).");
+    }
+
+    // ------------------------------------------------------------------
+    // #397 behavioural signals replacing the old >=2.4s wall-clock floors
+    // as the cap-path proof (the lowered floors remain as a coarse guard).
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// The production drain calls KillProcessAsync ONLY when its poll loop
+    /// ended without the pumps reaching EOF (hard cap or stability break,
+    /// NgrokVersionProbe !drained path). A clean-EOF drain never kills.
+    /// Asserting the kill therefore proves the probe exercised the
+    /// extended-grace/cap branch — a signal no wall-clock floor can fake
+    /// or flake on. (Failing this means the fake grandchild did not hold
+    /// the pipe — an environment precondition failure, now diagnosed as
+    /// such instead of a misleading elapsed-time failure.)
+    /// </summary>
+    private static void AssertDrainTimedOutViaKill(FakeProcessManager manager, string scenario)
+    {
+        Assert.Single(manager.StartedPids);
+        Assert.True(manager.KilledPids.Contains(manager.StartedPids[0]),
+            $"[{scenario}] probe never attempted the post-drain kill — it drained via EOF (grandchild did not " +
+            $"hold the pipe) instead of timing out the extended grace at the hard cap (#397).");
+    }
+
+    /// <summary>
+    /// Asserts the continuously-growing flood was actually consumed into
+    /// the captured stdout (#397): at least <see cref="MinFloodLinesConsumed"/>
+    /// junk lines arrived, which the old ~600ms grace (first slice + 500ms)
+    /// cannot accumulate at the measured flood rate.
+    /// </summary>
+    private static void AssertFloodConsumed(string? stdout)
+    {
+        var consumed = CountOccurrences(stdout, FloodLine);
+        Assert.True(consumed >= MinFloodLinesConsumed,
+            $"Only {consumed} flood lines ('{FloodLine}') were consumed — the drain stopped during/just after " +
+            $"the old ~600ms grace instead of polling the continuously growing buffer toward the hard cap (#397).");
+    }
+
+    private static int CountOccurrences(string? text, string needle)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return 0;
+        }
+
+        var count = 0;
+        var index = 0;
+        while ((index = text.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += needle.Length;
+        }
+
+        return count;
     }
 }
