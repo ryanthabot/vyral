@@ -44,7 +44,16 @@ path instead of returning true), and both host disposals
 (failed-start teardown and stop) are bounded to 5 s with a warning
 log, matching the run-task waits, so a hung host disposal cannot
 hold the lifecycle gate and block every queued Start/Stop/Dispose
-forever. Port `0` binds an
+forever. Start/stop honesty round (issue #366): the already-running
+coalesce is port-aware — the same explicit port (or `0`, any port)
+still coalesces `true`, but a different explicit port returns honest
+`false` instead of true over the wrong port; out-of-range ports
+(`< 0` or `> 65535`) return `false` with a warning instead of throwing
+out of `StartAsync`; and a host disposal that times out at either
+site is tracked as pending — its eventual fault is logged (never
+unobserved), a same-port restart is refused while it may still hold
+the listener, and a timed-out stop logs a pending-disposal message
+instead of the clean unconditional "Web server stopped". Port `0` binds an
 ephemeral IPv4-loopback port atomically (`ListenLocalhost` rejects dynamic
 ports) and `Port` reports the bound port — callers must not probe-and-release
 a guessed free port instead (issue #194).
