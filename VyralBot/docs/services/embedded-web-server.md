@@ -192,15 +192,18 @@ KickWebhookValidationMiddleware → controllers → `/audio-ws` map.
   probe is implemented once in the shared **`NgrokVersionProbe`**
   (VyralBot.Core `ProcessManagement`, issue #152) used by `NgrokService`,
   the settings page and the setup wizard alike. The post-exit pipe drain
-  polls stdout-buffer progress once the process has exited and stops when
-  stable after observed growth (stdout is captured line by line, so a
-  grandchild holding the pipe open past ngrok's exit cannot hang the probe,
-  lose the version-line installed signal, or stretch a broken ngrok with no
-  version line to the old ~7 s — issue #224; such probes return in ~1 s).
-  While the buffer is still growing — or nothing has been captured yet,
-  which a starved pump looks like — the drain keeps polling up to a 3 s
-  hard cap, so a late-pumped version line is not missed and a silent pipe
-  terminates at the cap (issue #315). A probe that never exits still waits the
+  polls stdout-buffer progress once the process has exited (stdout is
+  captured line by line, so a grandchild holding the pipe open past ngrok's
+  exit cannot hang the probe or lose the version-line installed signal).
+  Once growth has been observed the drain stops after the buffer has been
+  stable for 500 ms — the #224 short grace repurposed as a stability window
+  from last observed growth; while the buffer is still growing — or nothing
+  has been captured yet, which a starved pump looks like — it keeps polling
+  up to a 3 s hard cap, so a late-pumped version line is not missed and a
+  silent or continuously growing pipe terminates at the cap (issues #224/#315;
+  worst post-exit wait ~3.5 s incl. pump observation, well under the old
+  ~7 s — a healthy probe whose pipe reaches EOF still returns immediately,
+  no grace spent). A probe that never exits still waits the
   full 5 s budget, is killed via the manager, and owes its teardown
   observation. All three call sites use
   the same captured-stdout signal, since the manager disposes exited

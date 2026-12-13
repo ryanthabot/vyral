@@ -17,6 +17,13 @@ namespace VyralBot.UI.Tests;
 /// the run survived. Started as the reproduction probe for #328 (the
 /// spaced-value cases fail before the fix); glued-value cases, trailing
 /// benign words, and benign phrases must stay correct either way.
+///
+/// Issue #339 pins the separator-run continuation shapes probed during the
+/// #328 review (multi-segment runs and separator-wrapped scheme segments),
+/// including the empty-assignment / spaced-key continuations that leaked
+/// before the #339 fix ("Authorization: token;== …", "token :token;== …") and
+/// the glued-value counterexamples that must not over-skip ("Authorization:
+/// token==SECRET trailing").
 /// </summary>
 public class ReasonPhraseScrubbing328Tests
 {
@@ -55,6 +62,17 @@ public class ReasonPhraseScrubbing328Tests
     [InlineData("Oops token;==Bearer SECRET_REASON_328")]
     [InlineData("Oops token==; SECRET_REASON_328")]
     [InlineData("Oops token==;== SECRET_REASON_328")]
+    // Continuation shapes (#339): a multi-segment credential consumed as an
+    // empty assignment's spaced value, or glued after a bare sensitive key,
+    // still expects its own spaced value when it ends in a separator run or
+    // a wrapped bare scheme. These leaked before the #339 fix.
+    [InlineData("Oops Authorization: token;== SECRET_REASON_328")]
+    [InlineData("Oops Authorization: token;==Bearer SECRET_REASON_328")]
+    [InlineData("Oops Authorization: token;Bearer== SECRET_REASON_328")]
+    [InlineData("Oops token: token;== SECRET_REASON_328")]
+    [InlineData("Oops token :token;== SECRET_REASON_328")]
+    [InlineData("Oops token =token;==Bearer SECRET_REASON_328")]
+    [InlineData("Oops token :=token;== SECRET_REASON_328")]
     // Glued separator run + glued value (value inside the same token).
     [InlineData("Oops token==SECRET_REASON_328")]
     [InlineData("Oops token:=SECRET_REASON_328")]
@@ -80,6 +98,55 @@ public class ReasonPhraseScrubbing328Tests
     [InlineData("Oops token== Bearer SECRET_REASON_328 trailing")]
     [InlineData("Oops token;== SECRET_REASON_328 trailing")]
     [InlineData("Oops token;==SECRET_REASON_328 trailing")]
+    // Probed multi-segment runs (#339): repeated segment delimiters, several
+    // run segments, trailing delimiters, encoded delimiters/runs, '&'/','.
+    [InlineData("Oops token;Bearer== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token;;== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token;==;== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token,;== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token;==; SECRET_REASON_328 trailing")]
+    [InlineData("Oops Bearer;;== SECRET_REASON_328 trailing")]
+    [InlineData("Oops Bearer;==;== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token;%3D%3D SECRET_REASON_328 trailing")]
+    [InlineData("Oops token%3B== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token&== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token&Bearer SECRET_REASON_328 trailing")]
+    [InlineData("Oops token==;Bearer SECRET_REASON_328 trailing")]
+    [InlineData("Oops token;Bearer;== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token;;Bearer SECRET_REASON_328 trailing")]
+    // Probed separator-wrapped scheme segments (#339), glued and spaced-key.
+    [InlineData("Oops token;==Bearer== SECRET_REASON_328 trailing")]
+    [InlineData("Oops Authorization;==Bearer SECRET_REASON_328 trailing")]
+    [InlineData("Oops Authorization;Bearer== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token;==Basic SECRET_REASON_328 trailing")]
+    [InlineData("Oops token;Basic== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token,==Bearer SECRET_REASON_328 trailing")]
+    [InlineData("Oops token==Bearer SECRET_REASON_328 trailing")]
+    [InlineData("Oops token:=Bearer SECRET_REASON_328 trailing")]
+    [InlineData("Oops token==Bearer== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token ==Bearer SECRET_REASON_328 trailing")]
+    [InlineData("Oops token ==Bearer== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token ;==Bearer SECRET_REASON_328 trailing")]
+    [InlineData("Oops token ;== SECRET_REASON_328 trailing")]
+    // Continuations while an empty assignment's skip is armed (#339).
+    // These leaked before the #339 fix; trailing-word preservation pins
+    // that the re-armed skip stops at the real value.
+    [InlineData("Oops Authorization: token;== SECRET_REASON_328 trailing")]
+    [InlineData("Oops Authorization: token;==Bearer SECRET_REASON_328 trailing")]
+    [InlineData("Oops Authorization: token;Bearer== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token: token;== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token :token;== SECRET_REASON_328 trailing")]
+    [InlineData("Oops token =token;==Bearer SECRET_REASON_328 trailing")]
+    [InlineData("Oops token :=token;== SECRET_REASON_328 trailing")]
+    [InlineData("Oops Authorization: == SECRET_REASON_328 trailing")]
+    [InlineData("Oops Authorization: ;== SECRET_REASON_328 trailing")]
+    [InlineData("Oops Authorization: ==Bearer SECRET_REASON_328 trailing")]
+    [InlineData("Oops Authorization: Bearer== SECRET_REASON_328 trailing")]
+    [InlineData("Oops Authorization:token;== SECRET_REASON_328 trailing")]
+    // Glued-value counterexamples: the consumed token already holds the
+    // credential, so the following benign word must survive (#339).
+    [InlineData("Oops Authorization: token==SECRET_REASON_328 trailing")]
+    [InlineData("Oops Authorization: Bearer:SECRET_REASON_328 trailing")]
     public void Scrub_GluedSeparatorRun_RedactsOnlyTheValue(string reason)
     {
         var result = ReasonPhraseScrubber.Scrub(reason);
@@ -96,6 +163,9 @@ public class ReasonPhraseScrubbing328Tests
     [InlineData("Bad:=Request")]
     [InlineData("Bad == Request")]
     [InlineData("foo;== bar")]
+    [InlineData("Oops foo;==;== bar")]
+    [InlineData("Oops Bad;==;== Request")]
+    [InlineData("Oops foo;;== bar")]
     public void Scrub_BenignPhrases_AreUnchanged(string reason)
         => Assert.Equal(reason, ReasonPhraseScrubber.Scrub(reason));
 
