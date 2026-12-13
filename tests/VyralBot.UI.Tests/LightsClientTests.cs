@@ -11,13 +11,18 @@ public sealed class RecordingHandler : HttpMessageHandler
 {
     public List<(string Url, string? Method, string? Body)> Requests { get; } = new();
     public List<string?> AuthorizationHeaders { get; } = new();
+    // SetPower prior GETs run bounded-parallel (issue #216): recording must be thread-safe.
+    private readonly object _lock = new();
     private readonly Func<HttpRequestMessage, string?, HttpResponseMessage> _respond;
     public RecordingHandler(Func<HttpRequestMessage, string?, HttpResponseMessage> respond) => _respond = respond;
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         var body = request.Content == null ? null : await request.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        Requests.Add((request.RequestUri!.ToString(), request.Method.ToString(), body));
-        AuthorizationHeaders.Add(request.Headers.Authorization?.ToString());
+        lock (_lock)
+        {
+            Requests.Add((request.RequestUri!.ToString(), request.Method.ToString(), body));
+            AuthorizationHeaders.Add(request.Headers.Authorization?.ToString());
+        }
         return _respond(request, body);
     }
     public static HttpResponseMessage Json(string json) =>

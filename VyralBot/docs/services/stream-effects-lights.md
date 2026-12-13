@@ -10,7 +10,7 @@ LIFX cloud style).
 
 ## Source Files
 - `src/VyralBot.Integrations/Lights/ILightsClient.cs` — provider contract; every method returns a user-facing result string and never throws; also carries the default `CheckGateAsync` guardrail preflight (null = no block) that `LightsManager` overrides for the Discord command path
-- `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power); polls an injected live abort check between flash toggles (and in ≤50ms slices of the inter-cycle delay) so a mid-flash provider kill stops the loop and restores; a mid-SetPower abort/failure likewise restores every already-switched light to its pre-batch power and reports switched/restored/not-attempted counts (issue #191)
+- `src/VyralBot.Integrations/Lights/HueLightsClient.cs` — Hue bridge v1 API client (flash with sRGB→CIE xy color conversion, snapshot + best-effort restore, power); polls an injected live abort check between flash toggles (and in ≤50ms slices of the inter-cycle delay) so a mid-flash provider kill stops the loop and restores; a mid-SetPower abort/failure likewise restores every already-switched light to its pre-batch power and reports switched/restored/not-attempted counts (issue #191); failure strings carry only a sanitized generic reason plus the scrubbed bridge error description — raw `ex.Message` never reaches chat (issue #216); the SetPower prior snapshot runs bounded-parallel (4-wide, 5s overall deadline) so a dead bridge cannot multiply its timeout per light (issue #216)
 - `src/VyralBot.Integrations/Lights/WebhookLightsClient.cs` — POSTs `{action, color, times, intervalMs}` JSON with optional Bearer token
 - `src/VyralBot.Integrations/Lights/LightsManager.cs` — facade routing to the configured provider ("Hue" | "Webhook" | "None"); config re-read per call so Settings changes apply without restart; holds the flash debounce lock (one flash loop at a time — concurrent triggers are dropped, not queued); **enforces the device guardrails** (Provider=None kill — including aborting a Hue flash already running, via a live provider check handed to the Hue client that probes the provider only (single-key read) on the hot path, never the full snapshot per ≤50ms delay slice (issue #191) — offline gate, per-action flash cooldown, SetPower debounce, Settings-test exemption — see **Device guardrails** below) for every gated entry point, since they all funnel through this singleton; its `CheckGateAsync` peek is the non-consuming preflight the Discord dispatch runs before audit/publish
 - `src/VyralBot.UI/Services/StreamEffectsConfigService.cs` — config KV facade + `StreamEffectsSnapshot`
@@ -111,6 +111,20 @@ LIFX cloud style).
    them as failures carrying the bridge's description — never as a false
    "Flashed"/"Lights on." A failed restore PUT is counted and reported as
    `restore(s) failed` without blocking the remaining lights' restores.
+   **Failure-string sanitization (issue #216)**: flash/power failure
+   strings (and the `GetLightsAsync` load error) never echo raw
+   `ex.Message` — like the lights-gate generic reason (#191), non-bridge
+   failures collapse to a generic reason from the exception's safe shape
+   only (bridge HTTP status / timed out or cancelled / bridge could not
+   be reached / unexpected error), so no app key (URL path segment),
+   query token, local path or control char can reach Discord/logs/chat.
+   The bridge's own error-in-200 description still surfaces (#73), but
+   scrubbed: configured app key and bridge IP removed, URL/path/`=`-
+   shaped tokens dropped, control chars stripped, capped at 120 chars.
+   The SetPower prior snapshot now runs 4-wide bounded-parallel under
+   a 5s overall deadline (issue #216) instead of sequential per-light
+   GETs, so a dead bridge bounds at ~one timeout total; per-light
+   priors, restore behaviour and honest counts are unchanged.
 
 ### Device guardrails (issue #89)
 
@@ -354,3 +368,14 @@ and a gate check throwing an exception laden with credential/path/URL
 material produces only the generic `Lights gate check failed.` blocked
 reason in chat (no secrets, paths or URLs), with nothing published or
 audited.
+`tests/VyralBot.UI.Tests/StreamEffectFollowUp216Tests.cs` — the issue #216
+follow-ups from the PR #207 review: a fake Hue handler throwing a
+credential-bearing exception (app-key URL, query token, Bearer/password,
+file path, control chars) produces sanitized flash/power failure strings
+and a sanitized `GetLightsAsync` error (no secret material, raw exception
+not attached as inner); the bridge error-in-200 description still
+surfaces, scrubbed when it itself embeds secret-shaped tokens; and the
+SetPower prior snapshot over a gated slow fake (400ms/GET, 8 lights)
+completes bounded (<2s, concurrency ≤4 and ≥2) instead of sequential
+per light, while per-light restore priors and honest counts are
+preserved under a mid-batch abort.
