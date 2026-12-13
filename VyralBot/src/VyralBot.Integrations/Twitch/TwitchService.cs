@@ -1548,7 +1548,10 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
         // An intentional disconnect landing AFTER this recheck still
         // finds the fresh source published in _reconnectCts and cancels
         // its token via CancelReconnectLoop, so the dispatched loop
-        // observes cancellation at its first token check (#235).
+        // observes cancellation at its first token check (#235) — and the
+        // loops recheck again immediately before and after their
+        // token-less ConnectAsync, covering a disconnect landing during
+        // teardown or during the connect itself (#303).
         if (_disposed || _intentionalDisconnect)
         {
             try { cts.Cancel(); } catch (ObjectDisposedException) { }
@@ -1700,7 +1703,56 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
                 _client.Disconnected += OnDisconnected;
                 _client.AuthenticationFailed += OnAuthenticationFailed;
 
+                // Cancelled (#303) during the teardown/create above, after
+                // the last token check: ConnectAsync takes no token, so
+                // observe the deliberate disconnect/dispose here — immediately
+                // before opening the socket — and tear down the never-connected
+                // replacement instead of resurrecting the client.
+                if (cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed)
+                {
+                    _logger.LogInformation("Twitch token refresh cancelled before reconnect - not reconnecting");
+                    var cancelledClient = _client;
+                    if (cancelledClient != null)
+                    {
+                        cancelledClient.Connected -= OnConnected;
+                        cancelledClient.MessageReceived -= OnMessageReceived;
+                        cancelledClient.Disconnected -= OnDisconnected;
+                        cancelledClient.AuthenticationFailed -= OnAuthenticationFailed;
+                        cancelledClient.Dispose();
+                        if (ReferenceEquals(_client, cancelledClient))
+                        {
+                            _client = null;
+                        }
+                    }
+
+                    return;
+                }
+
                 await _client.ConnectAsync(_botUsername!, _accessToken, _channel!);
+
+                // Cancelled (#303) during the token-less ConnectAsync await:
+                // only observable now. Tear down the just-connected client
+                // and skip the success path instead of ending JOINed after
+                // a deliberate disconnect.
+                if (cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed)
+                {
+                    _logger.LogInformation("Twitch reconnect cancelled after connect - disconnecting replacement client");
+                    var cancelledClient = _client;
+                    if (cancelledClient != null)
+                    {
+                        cancelledClient.Connected -= OnConnected;
+                        cancelledClient.MessageReceived -= OnMessageReceived;
+                        cancelledClient.Disconnected -= OnDisconnected;
+                        cancelledClient.AuthenticationFailed -= OnAuthenticationFailed;
+                        cancelledClient.Dispose();
+                        if (ReferenceEquals(_client, cancelledClient))
+                        {
+                            _client = null;
+                        }
+                    }
+
+                    return;
+                }
 
                 _logger.LogInformation("Successfully reconnected to Twitch with refreshed token");
             }
@@ -1793,10 +1845,67 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
                 _client.Disconnected += OnDisconnected;
                 _client.AuthenticationFailed += OnAuthenticationFailed;
 
+                // Cancelled (#303) during the teardown/create above, after
+                // the post-delay token check: ConnectAsync takes no token,
+                // so observe the deliberate disconnect/dispose here —
+                // immediately before opening the socket — and tear down the
+                // never-connected replacement instead of resurrecting it.
+                if (cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed)
+                {
+                    _logger.LogInformation("Twitch reconnection cancelled before reconnect - not reconnecting");
+                    var cancelledClient = _client;
+                    if (cancelledClient != null)
+                    {
+                        cancelledClient.Connected -= OnConnected;
+                        cancelledClient.MessageReceived -= OnMessageReceived;
+                        cancelledClient.Disconnected -= OnDisconnected;
+                        cancelledClient.AuthenticationFailed -= OnAuthenticationFailed;
+                        cancelledClient.Dispose();
+                        if (ReferenceEquals(_client, cancelledClient))
+                        {
+                            _client = null;
+                        }
+                    }
+
+                    break;
+                }
+
                 await _client.ConnectAsync(_botUsername!, _accessToken!, _channel!);
+
+                // Cancelled (#303) during the token-less ConnectAsync
+                // await: only observable now. Tear down the just-connected
+                // client and stop instead of returning success and ending
+                // JOINed after a deliberate disconnect.
+                if (cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed)
+                {
+                    _logger.LogInformation("Twitch reconnection cancelled after connect - disconnecting replacement client");
+                    var cancelledClient = _client;
+                    if (cancelledClient != null)
+                    {
+                        cancelledClient.Connected -= OnConnected;
+                        cancelledClient.MessageReceived -= OnMessageReceived;
+                        cancelledClient.Disconnected -= OnDisconnected;
+                        cancelledClient.AuthenticationFailed -= OnAuthenticationFailed;
+                        cancelledClient.Dispose();
+                        if (ReferenceEquals(_client, cancelledClient))
+                        {
+                            _client = null;
+                        }
+                    }
+
+                    break;
+                }
 
                 _logger.LogInformation("Successfully reconnected to Twitch");
                 return; // Success
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Deliberate disconnect/Dispose during the backoff delay
+                // (#303): cancellation, not a failed attempt — stop quietly
+                // instead of logging an attempt failure and retrying.
+                _logger.LogInformation("Twitch reconnection cancelled");
+                break;
             }
             catch (Exception ex)
             {

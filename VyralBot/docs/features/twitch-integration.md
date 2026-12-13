@@ -36,7 +36,7 @@ Custom Twitch integration using LightweightTwitchIrc (custom WebSocket IRC clien
   - `OnConnected` — logging
   - `OnAuthenticationFailed` → `RefreshAndReconnectAsync()` (uses TwitchOAuthService to refresh); early-outs on intentional disconnect/disposed (#208)
   - `OnDisconnected` → `ReconnectAsync()` with exponential backoff (max 5 retries, up to 30 seconds); early-outs on intentional disconnect/disposed
-  - Both paths are single-flight (#107) and run on a token captured before dispatch (#208) — see `services/twitch-service.md`
+  - Both paths are single-flight (#107) and run on a token captured before dispatch (#208) — see `services/twitch-service.md`; both loops also recheck cancellation/intentional-disconnect/disposed immediately before and after the token-less connect, so a disconnect landing during teardown or during the connect cannot resurrect the client (#303)
   - `OnMessageReceived` → publishes `TwitchChatMessageEvent` to EventBus, stores in `IChatMessageStore` (respects `TwitchChatEnabled` flag from Platform entity)
 
 ### LightweightTwitchIrc (Custom WebSocket IRC Client)
