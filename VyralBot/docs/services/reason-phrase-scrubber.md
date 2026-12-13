@@ -17,7 +17,8 @@ run-adjacent bare tails and word-boundary sensitive-key matching
 added by issue #362; prefix-glued lowercase credential names pinned
 as the accepted-risk bound by issue #370; Unicode-whitespace,
 multi-encoded `?`/`#`/`@` delimiters and `\uXXXX` escapes added by
-issue #369).
+issue #369; quadruple-encoded backslash (`%5C`) letter budget
+corrected by issue #383).
 
 ## Overview
 
@@ -268,12 +269,41 @@ to the same bound) are recognised for the separators `=`, `:`, `;`,
 `,` and whitespace at every separator site (segment splitting,
 standalone runs, leading-separator stripping, bare-scheme wrapping,
 assignment search) and — through the bounded recognition decode
-(four operations total, percent and `\u` passes) — for letters inside
+(at most four percent passes plus unicode passes within five
+operations total, issue #383 — see below) — for letters inside
 sensitive names/schemes (`Bear\u0065r …`, `tok\u0065n …`,
 `foo:\u0074oken …`, `api\u005Fkey=`), including the spaced-value form
 of a `\u`-escaped bare key. Quintuple-and-beyond encoding stays past
 the accepted-risk bound (#354), pinned from both sides in
 `ReasonPhraseScrubbing369Tests`.
+
+Issue #383 corrects the decode-budget accounting for
+backslash-escaped letters. A `\uXXXX`-escaped letter whose backslash
+is itself percent-encoded needs one percent pass per encoding layer
+plus the final unicode pass, so the quadruple form
+(`tok%2525255Cu0065n=…`, `Bear%2525255Cu0065r …`) needs four percent
+passes and a fifth, unicode, operation — beyond a shared
+four-operation budget, which recognised every lesser form (plain
+`\uXXXX`, `%5CuXXXX`, `%255CuXXXX`, `%25255CuXXXX`) but leaked the
+quadruple form. The bounded recognition decode therefore budgets
+the two kinds separately: at most four percent passes (the #307
+quadruple bound, unchanged for straight percent-encoded letters)
+plus unicode passes within five operations total, with no unbounded
+decode loop. Quadruple-encoded backslash letters now redact at
+every key/scheme recognition site (glued assignment, segment, bare
+tail, bare key with separator, auth scheme spaced and `#205`
+continuations, and the deliberately-obfuscated bare-key spaced
+form, whose following token is its value exactly like the plain
+`\uXXXX` spelling), in `Scrub` and by delegation in
+`LightsFailureSanitizer.ScrubDescription`, with trailing benign
+words preserved and glued-value counterexamples never over-skipping
+the following word. Quintuple-encoded backslashes
+(`%252525255CuXXXX`, five percent passes plus the unicode pass)
+stay past the accepted-risk bound unchanged — pinned from both
+sides in `ReasonPhraseScrubbing383Tests`, so shrinking the percent
+budget below four or extending it to five signals there. Decoding
+stays recognition-only: benign text that merely contains escaped
+text (`Bad%2525255Cu0065Request`) stays byte-identical.
 
 ## Callers
 
@@ -444,6 +474,17 @@ while literal raw text mentioning the property is not.
   `Scrub` and `ScrubDescription`, glued-value counterexamples keeping
   the following benign word; benign `\u`/encoded text and
   quintuple-encoded forms pinned unchanged (the bounded quadruple cap).
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing383Tests.cs` — #383
+  direct helper tests: quadruple-encoded backslash letters
+  (`%2525255CuXXXX`) inside sensitive key names and auth schemes
+  (`tok%2525255Cu0065n=…`, `api%2525255Cu005Fkey=…`,
+  `Bear%2525255Cu0065r …`, `%2525255Cu0042earer`, #205 continuations,
+  bare-tail and bare-spaced-key forms) redacted in `Scrub` and
+  `ScrubDescription` with trailing-word preservation and glued-value
+  counterexamples, lesser `%5C`-u forms as controls, and
+  quintuple-encoded backslash forms pinned unchanged (the corrected
+  budget: at most four percent passes plus the unicode pass within
+  five operations total, mirroring the #307 bound).
 - `tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — #249 lights
   tests driven through the webhook handler seam and the adapter's throwing
   client fake (credential-bearing transport/status/body/reason-phrase

@@ -78,7 +78,17 @@ namespace VyralBot.Core.Services.Security;
 /// "token: Bear%65r …") — bounded to four decode passes, recognition
 /// only, so benign encoded text stays untouched and quintuple-encoded
 /// name/scheme letters stay past the accepted-risk bound (pinned in
-/// ReasonPhraseScrubbing350Tests).
+/// ReasonPhraseScrubbing350Tests). Issue #383 completes the budget
+/// accounting for \uXXXX-escaped letters: the bounded decode now
+/// allows at most four percent passes (the #307 quadruple bound,
+/// unchanged) plus unicode passes within five operations total, so
+/// a letter whose backslash is quadruple-encoded
+/// ("tok%2525255Cu0065n=…", "Bear%2525255Cu0065r …", incl. the #205
+/// continuations and the deliberately-obfuscated bare-key spaced
+/// form) is recognised within the same quadruple percent bound,
+/// while quintuple-encoded backslashes ("%252525255CuXXXX") stay
+/// past the accepted-risk bound — pinned from both sides in
+/// ReasonPhraseScrubbing383Tests.
 /// Issue #339 pins the probed continuation shapes of that fix: a
 /// multi-segment credential token consumed as an empty assignment's spaced
 /// value ("Authorization: token;== …", "token: token;==Bearer …") or after a
@@ -337,11 +347,14 @@ public static class ReasonPhraseScrubber
                 }
 
                 // Issue #369: a bare sensitive key whose letters are
-                // \uXXXX-escaped ("tok\u0065n <value>") is deliberately
-                // obfuscated — unlike the plain benign word in "Token
-                // Expired" — so the following spaced token is its value.
-                // A consumed bare scheme / credential still expecting its
-                // own spaced value re-arms the skip (#205/#339 continuations).
+                // \uXXXX-escaped ("tok\u0065n <value>", incl. the
+                // quadruple-encoded backslash form
+                // "tok%2525255Cu0065n <value>", issue #383) is
+                // deliberately obfuscated — unlike the plain benign
+                // word in "Token Expired" — so the following spaced
+                // token is its value. A consumed bare scheme /
+                // credential still expecting its own spaced value
+                // re-arms the skip (#205/#339 continuations).
                 if (HasUnicodeEscapeLetter(rawToken))
                 {
                     i++; // consume the spaced value token
@@ -403,18 +416,25 @@ public static class ReasonPhraseScrubber
 
     /// <summary>
     /// True when the token contains a \uXXXX escape for a letter/digit/
-    /// '_'-style key character, directly or after up to three percent
-    /// passes revealing one ("tok\u0065n", "tok%5Cu0065n", #369) — the
-    /// bounded recognition budget shared with <see cref="DecodeEscapesBounded"/>.
+    /// '_'-style key character, directly or after up to four percent
+    /// passes revealing one ("tok\u0065n", "tok%5Cu0065n",
+    /// "tok%2525255Cu0065n", issues #369/#383) — the same bounded
+    /// budget as <see cref="DecodeEscapesBounded"/>: at most four
+    /// percent passes (the #307 quadruple bound), with the unicode
+    /// check applied at every stage including once after the fourth
+    /// percent pass, so a quadruple-encoded backslash is covered
+    /// within the same quadruple percent bound, while a
+    /// quintuple-encoded backslash ("%252525255Cu0065") stays past
+    /// the bound.
     /// </summary>
     private static bool HasUnicodeEscapeLetter(string token)
     {
         var stage = token;
-        for (var pass = 0; pass < 4; pass++)
+        for (var pass = 0; pass <= 4; pass++)
         {
             if (DecodeUnicodeEscapes(stage) != stage)
                 return true;
-            if (!stage.Contains('%'))
+            if (pass == 4 || !stage.Contains('%'))
                 return false;
             var next = DecodePercentEscapes(stage);
             if (next == stage)
@@ -1431,31 +1451,58 @@ public static class ReasonPhraseScrubber
 
     /// <summary>
     /// Bounded repeated percent- and \u-decoding for name/scheme
-    /// recognition (issues #350/#369): up to four decode operations in
-    /// total, each a single pass of <see cref="DecodePercentEscapes"/>
-    /// (while '%' escapes remain) or <see cref="DecodeUnicodeEscapes"/>
-    /// (once percent-stable), so single- ("%XX"), double- ("%25XX"),
-    /// triple- ("%2525XX") and quadruple- ("%252525XX") encoded
-    /// letters/underscore inside a sensitive key name or auth scheme
-    /// are recognised ("t%256Fken" → "token", "Bear%65r" → "Bearer",
-    /// "api%255Fkey" → "api_key") — the same quadruple bound the
-    /// separator logic uses (#307), pinned from both sides in
-    /// ReasonPhraseScrubbing350Tests — and \uXXXX-escaped letters are
-    /// recognised the same way ("Bear\u0065r" → "Bearer",
-    /// "tok\u0065n" → "token", "api\u005Fkey" → "api_key", incl. the
-    /// percent-encoded-backslash "%5Cu0065" form within the budget).
-    /// There is no unbounded decode loop: quintuple-encoded-and-beyond
-    /// forms stay (partially) encoded after four operations and
-    /// therefore unrecognised, the accepted-risk bound.
-    /// Recognition-only — never used to build output, so benign text
-    /// that merely contains encoded text passes through byte-identical.
+    /// recognition (issues #350/#369/#383): at most four
+    /// percent-decode passes over <see cref="DecodePercentEscapes"/>
+    /// and at most five decode operations in total, each operation a
+    /// percent pass (while the percent budget lasts and '%' escapes
+    /// remain) or a <see cref="DecodeUnicodeEscapes"/> pass when
+    /// percent decoding made no change (percent-stable), so single-
+    /// ("%XX"), double- ("%25XX"), triple- ("%2525XX") and quadruple-
+    /// ("%252525XX") encoded letters/underscore inside a sensitive
+    /// key name or auth scheme are recognised ("t%256Fken" →
+    /// "token", "Bear%65r" → "Bearer", "api%255Fkey" → "api_key") —
+    /// the same quadruple bound the separator logic uses (#307),
+    /// pinned from both sides in ReasonPhraseScrubbing350Tests —
+    /// and \uXXXX-escaped letters are recognised the same way
+    /// ("Bear\u0065r" → "Bearer", "tok\u0065n" → "token",
+    /// "api\u005Fkey" → "api_key"), including the
+    /// percent-encoded-backslash ladder ("%5Cu0065", "%255Cu0065",
+    /// "%25255Cu0065", "%2525255Cu0065", issue #383): revealing a
+    /// quadruple-encoded backslash costs the four percent passes
+    /// and decoding the revealed \uXXXX is the fifth operation, so
+    /// the unicode pass must not consume the percent budget — the
+    /// percent sub-budget alone determines the encoding depth,
+    /// keeping %5C handling consistent with the #307 quadruple
+    /// bound and with the "%2525255CuXXXX" separator ladder.
+    /// There is no unbounded decode loop: quintuple-encoded letters
+    /// ("%25252525XX", five percent passes) and quintuple-encoded
+    /// backslashes ("%252525255CuXXXX", five percent passes plus
+    /// the unicode pass) stay (partially) encoded within the budget
+    /// and therefore unrecognised, the accepted-risk bound pinned
+    /// from both sides in ReasonPhraseScrubbing350Tests,
+    /// ReasonPhraseScrubbing369Tests and
+    /// ReasonPhraseScrubbing383Tests. Recognition-only — never used
+    /// to build output, so benign text that merely contains encoded
+    /// text passes through byte-identical.
     /// </summary>
     private static string DecodeEscapesBounded(string text)
     {
         var decoded = text;
-        for (var op = 0; op < 4; op++)
+        var percentPasses = 0;
+        for (var op = 0; op < 5; op++)
         {
-            var next = DecodePercentEscapes(decoded);
+            string next;
+            if (percentPasses < 4)
+            {
+                next = DecodePercentEscapes(decoded);
+                if (next != decoded)
+                    percentPasses++;
+            }
+            else
+            {
+                next = decoded;
+            }
+
             if (next == decoded)
                 next = DecodeUnicodeEscapes(decoded);
             if (next == decoded)
