@@ -11,14 +11,17 @@ namespace VyralBot.Integrations.Lights;
 /// config (re-read per call), the flash debounce lock and the fail-fast
 /// provider behavior are shared, not duplicated.
 ///
-/// The client contract returns a user-facing result string and never throws,
-/// so success is mapped off its message prefix — the same convention
+/// The client contract returns a user-facing result string and does not
+/// throw for transport/bridge failures (failure strings returned), so
+/// success is mapped off its message prefix — the same convention
 /// DeckActionExecutor.Msg uses: "❌"/"⚠️" (invalid color, not configured,
 /// bridge offline, effect already running) are failures; "💡 …", "✅ …" and
 /// the webhook client's plain "Webhook light flash triggered." are
 /// successes. Defensive catches turn any unexpected throw into a failed
-/// result so workflow nodes can route their error branch; run-level
-/// cancellation (the caller's token) still propagates. The caught text is
+/// result so workflow nodes can route their error branch; caller
+/// cancellation is the one exception — an
+/// <see cref="OperationCanceledException"/> from the caller's token (e.g.
+/// the webhook path, issue #309) still propagates. The caught text is
 /// scrubbed through the shared <see cref="LightsFailureSanitizer"/> before
 /// it reaches the workflow error branch, logs or chat (issue #249, the
 /// same sanitization Hue received in #216): credentials, URLs, paths and
