@@ -698,7 +698,7 @@ public class KickLibChatService : IKickService, IDisposable
             MessageId = string.IsNullOrEmpty(msg.Id) ? null : msg.Id
         };
 
-        // Publish to EventBus (triggers ChatViewModel, TriggerEngine, etc.).
+        // Publish to EventBus (triggers ChatViewModel, etc.).
         // SafePublishAsync is invoked directly: its channel write enqueues
         // synchronously in callback order without blocking this thread on handlers.
         _ = SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));

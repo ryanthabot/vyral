@@ -23,9 +23,9 @@ Twitch IRC WebSocket ─────┐
 Twitch EventSub WS ───────┤   typed events        ┌─► ChatViewModel (~20 subscriptions: feed,
 Kick Pusher WebSocket ────┼─► EventBus ───────────┤     sounds, alerts, currency, auto-replies,
 YouTube polling loop ─────┤   (Channel<(IEvent,Type)>,  │     statistics, command pipeline)
-Discord.Net gateway ──────┤    500 cap, DropOldest,    ├─► TriggerEngine (stub — subscribes to
-ngrok → Kestrel →         │    1 reader, ≤4 handlers)  │    everything but does nothing)
-  WebhooksController ─────┘                           └─► MainViewModel (ProfileSwitchedEvent)
+Discord.Net gateway ──────┤    500 cap, DropOldest,    └─► MainViewModel (ProfileSwitchedEvent)
+ngrok → Kestrel →         │    1 reader, ≤4 handlers)
+  WebhooksController ─────┘
 
 Also publishing: EventTestingViewModel (synthetic events), ProfileService (ProfileSwitchedEvent),
 settings ViewModels (PlatformChatRoutingChangedEvent), chat services (PlatformConnectionChangedEvent),
@@ -55,7 +55,6 @@ Typed event classes live in `src/VyralBot.Integrations/{Twitch,Kick,YouTube,Disc
 |---|---|
 | `ChatViewModel` | ~20 subscriptions: all chat-message events, every follow/sub/gift/host/raid/cheer/reward event from Twitch and Kick, `PlatformChatRoutingChangedEvent`, `PlatformConnectionChangedEvent`, and `ChatMessageReceivedEvent` |
 | `MainViewModel` | `ProfileSwitchedEvent` (teardown/reload on profile change) |
-| `TriggerEngine` | Subscribes to everything but its handler is a TODO stub — currently inert |
 
 ### Side-effect variable writes
 

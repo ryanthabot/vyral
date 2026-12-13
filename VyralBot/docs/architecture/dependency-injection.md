@@ -47,8 +47,6 @@ Uses the current profile to resolve the correct SQLite database path so each pro
 | `IChatEventSettingsService` | `ChatEventSettingsService` | Singleton |
 | `IRuleEvaluator` | `RuleEvaluator` | Singleton |
 | `IAutoReplyService` | `AutoReplyService` | Singleton |
-| `IActionDispatcher` | `ActionDispatcher` | Singleton |
-| `ITriggerEngine` | `TriggerEngine` | Singleton |
 | `IProcessManager` | `ProcessManager` | Singleton |
 | `PerformanceMonitor` | — | Hosted Service |
 
@@ -480,37 +478,6 @@ public interface IDataService
     Task SaveVariableAsync(Variable variable);
     Task DeleteVariableAsync(string id);
     Task UpdateVariableValueAsync(string name, string? value);
-}
-```
-
-### IActionDispatcher
-
-Located in `VyralBot.Core.Services.ActionDispatcher`. Executes actions with timeout and cancellation support.
-
-```csharp
-public interface IActionDispatcher
-{
-    Task<bool> ExecuteActionAsync(Guid actionId, ActionContext context);
-    Task<bool> ExecuteSequenceAsync(IEnumerable<Guid> actionIds, ActionContext context);
-    void CancelTriggerActions(Guid triggerId);
-
-    int ActiveActionCount { get; }
-}
-```
-
-### ITriggerEngine
-
-Located in `VyralBot.Core.Services.TriggerEngine`. Matches EventBus events to triggers and dispatches actions.
-
-```csharp
-public interface ITriggerEngine
-{
-    Task StartAsync(CancellationToken cancellationToken = default);
-    Task StopAsync();
-    Task FireTriggerAsync(Guid triggerId, Dictionary<string, object>? variables = null);
-    Task ReloadTriggersAsync();
-
-    int ActiveTriggerCount { get; }
 }
 ```
 

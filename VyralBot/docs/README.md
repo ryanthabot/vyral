@@ -72,8 +72,6 @@ Principal ViewModels in `VyralBot.UI/ViewModels/` (see the Documentation Index U
 | Service | Location | Description |
 |---------|----------|-------------|
 | EventBus | `VyralBot.Core/Services/EventBus/` | Channel-based pub/sub (capacity 500, 4 concurrent) |
-| TriggerEngine | `VyralBot.Core/Services/TriggerEngine/` | Event-driven trigger matching and action dispatch |
-| ActionDispatcher | `VyralBot.Core/Services/ActionDispatcher/` | Action execution with timeout/cancellation |
 | Chat | `VyralBot.Core/Services/Chat/` | Message store, auto-reply, event settings |
 | Commands | `VyralBot.Core/Services/Commands/` | Command registration, execution, cooldowns |
 | Currency | `VyralBot.Core/Services/Currency/` | Points, rewards, redemptions |
@@ -190,7 +188,6 @@ Where the major subsystems live and which doc covers them:
 |-----|-------------|
 | [models/entities.md](models/entities.md) | All data entities |
 | [models/platform-events.md](models/platform-events.md) | All event records |
-| [models/action-context-model.md](models/action-context-model.md) | ActionContext model |
 | [models/trigger-and-action-entities.md](models/trigger-and-action-entities.md) | Trigger/BotAction entities |
 
 ### UI
