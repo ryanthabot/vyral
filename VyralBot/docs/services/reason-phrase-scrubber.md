@@ -14,7 +14,8 @@ whitespace-split member access — by issue #293; all-separators segment
 scan added by issue #308; bounded repeated decoding of encoded
 letters inside sensitive names/auth schemes added by issue #350;
 run-adjacent bare tails and word-boundary sensitive-key matching
-added by issue #362).
+added by issue #362; prefix-glued lowercase credential names pinned
+as the accepted-risk bound by issue #370).
 
 ## Overview
 
@@ -218,6 +219,33 @@ failed`, `foo:auth-tokenize failed`, `tokenizer=…`, `auth-tokenize=…`,
 `secretary=…` — pinned both ways against `access_token` /
 `accessToken` / `auth_token`, which still scrub.
 
+Issue #370 pins the residual bound of that matcher, raised in the
+independent review of #362/#363: a sensitive stem used as a
+**prefix** of a single lowercase piece, with letters glued after it
+and no piece boundary on either side of the stem, stays past the
+bound at every recognition site (assignment key, bare tail,
+run-adjacent tail, multi-segment bare key, spaced bare key) — so
+`tokenvalue=…`, `tokens=…`, `tokenvalues=…`, `secretvalue=…`,
+`passwordvalue=…`, `apikeyvalue=…`, `secretkey=…`, `authvalue=…`,
+`keyvalue=…` and `accesstokenvalue=…` pass through unchanged. This
+is an accepted-risk decision, not an oversight: the scrubber is a
+name-list defence-in-depth for canonical credential names (a hostile
+or buggy server can spell a value under any invented name, so no
+finite name list closes that shape), and distinguishing
+`tokenvalue`/`tokens` from the benign `tokenizer`/`secretary`
+shapes pinned in #362 would need an arbitrary glued-suffix
+allow-list (`value`, `s`, …) that the next spelling (`tokenid`, …)
+defeats anyway. The bound still covers the spellings real
+credential parameters use: the stem
+as a whole piece after a delimiter/camelCase/digit boundary
+(`token_value=…`, `tokenValue=…`, `token-value=…`, `token.value=…`,
+`token123=…`, `secret_value=…`, `api_key_value=…`) and a strong stem
+glued as a suffix (`accesstoken=…`, `mysecret=…`) both scrub, with
+trailing benign words preserved. Both sides are pinned in
+`ReasonPhraseScrubbing370Tests`, so tightening (or loosening) the
+bound signals there instead of changing silently; the #362
+tokenizer pins remain the benign side of the same boundary.
+
 ## Callers
 
 | Caller | Echo |
@@ -361,6 +389,16 @@ while literal raw text mentioning the property is not.
   `secretary=…`, bare-key and multi-segment forms) against the sensitive
   `access_token`/`accessToken`/`auth_token` counterparts, plus the webhook
   plain-text body fallback shape driven through `WebhookLightsClient`.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing370Tests.cs` — #370 direct
+  helper tests pinning the prefix-glued lowercase accepted-risk bound:
+  single-piece prefix-glued names (`tokenvalue=…`, `tokens=…`,
+  `secretvalue=…`, `accesstokenvalue=…`, …) asserted unchanged at the
+  assignment, colon, bare-tail, run-adjacent, multi-segment and spaced
+  bare-key sites, against boundary counterparts (`tokenValue=…`,
+  `token_value=…`, `token123=…`, glued-suffix `accesstoken=…`, …)
+  redacted with trailing-word preservation. A neutral marker
+  (`ZZMARKER370`) is used throughout so the value side cannot trigger
+  scrubbing itself.
 - `tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — #249 lights
   tests driven through the webhook handler seam and the adapter's throwing
   client fake (credential-bearing transport/status/body/reason-phrase

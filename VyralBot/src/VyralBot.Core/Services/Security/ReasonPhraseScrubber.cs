@@ -102,7 +102,19 @@ namespace VyralBot.Core.Services.Security;
 /// benign stems ("foo:tokenizer failed", "auth-tokenize=…", "secretary=…")
 /// do not trigger scrubbing while delimited/camelCase/glued-suffix
 /// credential names ("access_token", "accessToken", "accesstoken",
-/// "auth_token") still do.
+/// "auth_token") still do. Issue #370 pins the residual bound of
+/// that matcher as accepted risk: a sensitive stem glued as the
+/// prefix of a single lowercase piece, with no piece boundary after
+/// it ("tokenvalue=…", "tokens=…", "secretvalue=…",
+/// "accesstokenvalue=…"), stays untouched at every recognition
+/// site, while the boundary spellings above (delimited, camelCase,
+/// letter↔digit, glued suffix) still scrub — pinned from both
+/// sides in ReasonPhraseScrubbing370Tests, so any future tightening
+/// of the bound signals in tests. Distinguishing those prefix-glued
+/// names from the benign "tokenizer"/"secretary" stems would need
+/// an arbitrary glued-suffix allow-list over an unbounded space
+/// of invented names; the scrubber is a
+/// canonical-name defence-in-depth, not a general secret detector.
 ///
 /// Shared by <c>HttpRequestNode</c> (workflow error branch) and
 /// <c>DiscordService.ValidateTokenAsync</c> (rejection log warning) so every
@@ -887,6 +899,12 @@ public static class ReasonPhraseScrubber
     /// whole key) and "secretary" stay benign, while delimited or
     /// camelCase compounds ("access_token", "accessToken",
     /// "client_secret", "auth_token", "password_hint") still scrub.
+    /// Issue #370: a stem glued as the prefix of a single lowercase
+    /// piece likewise carries no boundary and stays benign here
+    /// ("tokenvalue", "tokens", "secretvalue", "accesstokenvalue")
+    /// — the pinned accepted-risk bound (ReasonPhraseScrubbing370Tests);
+    /// the glued-suffix spellings ("accesstoken") remain sensitive
+    /// via <see cref="HasStrongSuffix"/>.
     /// </summary>
     private static bool IsSensitiveKey(string key)
     {
