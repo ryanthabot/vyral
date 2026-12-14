@@ -87,12 +87,15 @@ public class SocialGoalService : ISocialGoalService
 
     // "goalId|viewerId" keys whose currency reward has landed in this process
     // but whose RewardApplied=true save has not yet succeeded (issue #499).
-    // Marked BEFORE the save and removed only after the save succeeds (the
-    // persisted row is then the durable guard): if the save throws, the next
-    // evaluation retries only the save/announcement and never re-credits.
-    // Guarded by _rewardGate. Limitation: a process restart between credit
-    // and a successful save loses the mark — the credit and the completion
-    // row live in separate writes with no shared transaction to atomize.
+    // Marked BEFORE the save and removed only after the save succeeds: the
+    // in-process fast path that lets a retry skip both the credit and the
+    // ledger check. Guarded by _rewardGate.
+    //
+    // Restart durability is NOT carried by this set any more (issue #518):
+    // the durable guard is the RewardCreditPending marker persisted BEFORE
+    // the credit (write-ahead). A restart between credit and applied-save
+    // leaves the marker in the completion row; the next evaluation recovers
+    // it exactly once (ledger-checked) instead of crediting blindly.
     private readonly HashSet<string> _creditedAwaitingPersist = new(StringComparer.OrdinalIgnoreCase);
 
     // Subscription id for the ViewerStatusUpdatedEvent handler. SubscribeAsync
@@ -281,7 +284,8 @@ public class SocialGoalService : ISocialGoalService
             return;
         }
 
-        var linkedPlatforms = (await _dataService.GetLinkedAccountsByViewerIdAsync(viewerId))
+        var linkedAccounts = (await _dataService.GetLinkedAccountsByViewerIdAsync(viewerId)).ToList();
+        var linkedPlatforms = linkedAccounts
             .Select(a => a.Platform)
             .Where(p => !string.IsNullOrWhiteSpace(p))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -332,10 +336,11 @@ public class SocialGoalService : ISocialGoalService
                         .DefaultIfEmpty(0)
                         .Max();
 
-                // An unapplied completion row means the goal was already met and
-                // recorded when its reward credit failed (issue #466) — retry the
-                // reward even if the aggregates have since dropped (e.g. a
-                // delink). A goal with no row must still satisfy IsMet now.
+                // An unapplied completion row (RewardApplied=false, with or
+                // without the pending marker) means the goal was already met
+                // and recorded earlier — retry/discharge the reward even if
+                // the aggregates have since dropped (e.g. a delink). A goal
+                // with no row must still satisfy IsMet now.
                 if (completion == null
                     && !_creditedAwaitingPersist.Contains(rewardKey)
                     && !GoalEvaluator.IsMet(goal, linkedPlatformCount, followedPlatformCount, subbedPlatformCount, bestSubTier))
@@ -343,34 +348,96 @@ public class SocialGoalService : ISocialGoalService
                     continue;
                 }
 
-                // Credit the currency reward BEFORE persisting RewardApplied=true
-                // (issue #466): AddCurrencyAsync reports failure by returning false
-                // (it never throws), so the bool MUST be checked. On failure the
-                // reward stays unapplied — recorded with RewardApplied=false when
-                // no completion row exists yet, so the next evaluation retries the
-                // credit instead of the reward being lost behind a row claiming it
-                // was already applied — and neither the completion log nor the
-                // completion event fires. The RewardValue > 0 guard short-circuits
-                // zero-cost rewards here; AddCurrencyAsync's <= 0 guard stays for
-                // other callers.
-                //
-                // Issue #499: a retry whose credit already landed but whose
-                // RewardApplied=true save failed skips the credit entirely via
-                // _creditedAwaitingPersist (marked below, before that save) and
-                // goes straight to re-attempting the persist + announcement.
+                // Currency reward protocol (issues #466/#499/#518):
+                // 1. Write-ahead: persist RewardCreditPending=true BEFORE any
+                //    credit attempt, so the intent survives a process restart.
+                //    If that save throws, no credit is attempted at all.
+                // 2. Credit (bool checked — AddCurrencyAsync reports failure by
+                //    false, never throws). On failure the marker is rolled back
+                //    to a plain RewardApplied=false row (#466 shape) and the
+                //    next evaluation retries; a lost rollback leaves the marker
+                //    pending, which the recovery branch below discharges via
+                //    the ledger (no credit row there → credit again).
+                // 3. Persist RewardApplied=true (marker cleared). A failure
+                //    here keeps BOTH guards: the durable pending marker and
+                //    the in-memory _creditedAwaitingPersist mark (#499), so a
+                //    retry in this process — or after a restart — finalizes
+                //    without ever re-crediting.
+                // The RewardValue > 0 guard short-circuits zero-cost rewards
+                // here; AddCurrencyAsync's <= 0 guard stays for other callers.
                 var rewardAmount = (int)goal.RewardValue;
                 var isCurrencyReward = goal.RewardType.Equals(CurrencyRewardType, StringComparison.OrdinalIgnoreCase) && rewardAmount > 0;
-                if (isCurrencyReward && !_creditedAwaitingPersist.Contains(rewardKey))
+                if (isCurrencyReward)
                 {
-                    var rewardApplied = await _currencyService.AddCurrencyAsync(
-                        username, platform, rewardAmount, "Vyral goal: " + goal.Name, BonusTransactionType);
-                    if (!rewardApplied)
+                    var creditedInThisProcess = _creditedAwaitingPersist.Contains(rewardKey);
+                    var pendingOnEntry = completion?.RewardCreditPending == true;
+                    var mustCredit = false;
+
+                    if (!creditedInThisProcess && !pendingOnEntry)
                     {
-                        _logger.LogCritical(
-                            "CRITICAL: currency reward of {Amount} for social goal {Goal} was not applied to {Username} ({Platform}, viewer {ViewerId}) — completion recorded with RewardApplied=false and the reward will be retried on the next evaluation",
-                            rewardAmount, goal.Name, username, platform, viewerId);
-                        if (completion == null)
+                        // Fresh attempt: durable intent first, credit second.
+                        try
                         {
+                            await _dataService.SaveViewerGoalCompletionAsync(new ViewerGoalCompletion
+                            {
+                                GoalId = goal.Id,
+                                ViewerId = viewerId,
+                                Username = username,
+                                Platform = platform,
+                                RewardApplied = false,
+                                RewardCreditPending = true
+                            });
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogCritical(ex,
+                                "CRITICAL: failed to persist the pending-credit marker for social goal {Goal} (viewer {ViewerId}) — the currency reward of {Amount} was NOT credited to {Username} ({Platform}) and will be retried on the next evaluation",
+                                goal.Name, viewerId, rewardAmount, username, platform);
+                            continue;
+                        }
+
+                        mustCredit = true;
+                    }
+                    else if (!creditedInThisProcess && pendingOnEntry)
+                    {
+                        // Recovery (#518): a previous process died between the
+                        // marker save and the applied save. The ledger decides
+                        // whether the credit landed — never guess-credit.
+                        var ledger = await GoalRewardCreditInLedgerAsync(
+                            linkedAccounts, username, platform, goal, rewardAmount);
+                        if (ledger == true)
+                        {
+                            // Credit already landed: finalize only.
+                            _creditedAwaitingPersist.Add(rewardKey);
+                        }
+                        else if (ledger == false)
+                        {
+                            // Marker written but no credit row: the process
+                            // died before (or the credit itself failed and the
+                            // rollback save was lost). Discharge the intent.
+                            mustCredit = true;
+                        }
+                        else
+                        {
+                            // Ledger unavailable: never double-pay on a guess.
+                            _logger.LogWarning(
+                                "Could not verify the currency ledger while recovering a pending social-goal reward for social goal {Goal} (viewer {ViewerId}) — assuming the credit already landed and finalizing without re-crediting",
+                                goal.Name, viewerId);
+                            _creditedAwaitingPersist.Add(rewardKey);
+                        }
+                    }
+                    // creditedInThisProcess: #499 fast path — the credit landed
+                    // in this process and only the final save is outstanding.
+
+                    if (mustCredit)
+                    {
+                        var rewardApplied = await _currencyService.AddCurrencyAsync(
+                            username, platform, rewardAmount, "Vyral goal: " + goal.Name, BonusTransactionType);
+                        if (!rewardApplied)
+                        {
+                            _logger.LogCritical(
+                                "CRITICAL: currency reward of {Amount} for social goal {Goal} was not applied to {Username} ({Platform}, viewer {ViewerId}) — completion recorded with RewardApplied=false and the reward will be retried on the next evaluation",
+                                rewardAmount, goal.Name, username, platform, viewerId);
                             try
                             {
                                 await _dataService.SaveViewerGoalCompletionAsync(new ViewerGoalCompletion
@@ -379,26 +446,29 @@ public class SocialGoalService : ISocialGoalService
                                     ViewerId = viewerId,
                                     Username = username,
                                     Platform = platform,
-                                    RewardApplied = false
+                                    RewardApplied = false,
+                                    RewardCreditPending = false
                                 });
                             }
                             catch (Exception ex)
                             {
-                                // No credit landed, so a lost false-row is safe:
-                                // the next evaluation re-evaluates IsMet and retries.
+                                // The pending marker survives: the next
+                                // evaluation recovers it via the ledger (no
+                                // credit row → the credit is retried there).
                                 _logger.LogError(ex,
-                                    "Failed to record unapplied reward for social goal {Goal} (viewer {ViewerId}) — the reward will be retried on the next evaluation",
+                                    "Failed to roll back the pending-credit marker for social goal {Goal} (viewer {ViewerId}) — the reward will be retried on the next evaluation",
                                     goal.Name, viewerId);
                             }
+
+                            continue;
                         }
 
-                        continue;
+                        // Mark the credit as landed BEFORE the final save
+                        // (#499): a retry in this process then skips both the
+                        // credit and the ledger check. Removed only once the
+                        // final save succeeds.
+                        _creditedAwaitingPersist.Add(rewardKey);
                     }
-
-                    // Mark the credit as landed BEFORE persisting (#499): if the
-                    // save below throws, this mark is what stops the retry from
-                    // crediting again. Removed only once the save succeeds.
-                    _creditedAwaitingPersist.Add(rewardKey);
                 }
 
                 try
@@ -409,20 +479,23 @@ public class SocialGoalService : ISocialGoalService
                         ViewerId = viewerId,
                         Username = username,
                         Platform = platform,
-                        RewardApplied = true
+                        RewardApplied = true,
+                        RewardCreditPending = false
                     });
                 }
                 catch (Exception ex)
                 {
                     if (isCurrencyReward)
                     {
-                        // Credit landed but the completion did not persist. Keep
-                        // the in-memory mark: the next evaluation retries only
-                        // this save (and then announces once), never the credit.
-                        // No announcement now — it must match the single credit
-                        // and the persisted completion.
+                        // Credit landed but the applied-save did not persist.
+                        // The durable pending marker (and the in-memory mark)
+                        // stay: the next evaluation — in this process or after
+                        // a restart — retries only this save (and then
+                        // announces once), never the credit. No announcement
+                        // now: it must match the single credit and the
+                        // persisted completion.
                         _logger.LogCritical(ex,
-                            "CRITICAL: currency reward of {Amount} for social goal {Goal} was credited to {Username} ({Platform}, viewer {ViewerId}) but persisting RewardApplied=true failed — the credit is held in memory so the next evaluation retries only the save and will not credit again",
+                            "CRITICAL: currency reward of {Amount} for social goal {Goal} was credited to {Username} ({Platform}, viewer {ViewerId}) but persisting RewardApplied=true failed — the pending-credit marker is held durably so the next evaluation retries only the save and will not credit again",
                             rewardAmount, goal.Name, username, platform, viewerId);
                     }
                     else
@@ -464,6 +537,70 @@ public class SocialGoalService : ISocialGoalService
                     goal.Name, viewerId);
             }
         }
+    }
+
+    /// <summary>
+    /// Recovery check (issue #518): did a Bonus credit for this goal already
+    /// land in the currency ledger? Returns true when a matching transaction
+    /// (type, amount and "Vyral goal: {name}" reason) exists, false when the
+    /// ledger was searched and no match exists, and null when the ledger
+    /// could not be fully searched (caller must not guess-credit).
+    /// Identities searched: the triggering (username, platform) plus every
+    /// linked account — unified balances may have routed the original credit
+    /// to a linked account's canonical row under a different pair.
+    /// Residual: a goal renamed/repriced while its marker was pending makes
+    /// the original credit unmatchable; recovery then credits at the current
+    /// goal settings. (The audit row itself is best-effort in CurrencyService,
+    /// so recovery also relies on the marker + in-memory mark when the row
+    /// check comes back empty in the same process.)
+    /// </summary>
+    private async Task<bool?> GoalRewardCreditInLedgerAsync(
+        IEnumerable<LinkedAccount> linkedAccounts, string username, string platform, SocialGoal goal, int rewardAmount)
+    {
+        var reason = "Vyral goal: " + goal.Name;
+        var candidates = new List<(string Username, string Platform)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddCandidate(string? u, string? p)
+        {
+            if (!string.IsNullOrWhiteSpace(u) && !string.IsNullOrWhiteSpace(p)
+                && seen.Add($"{u}|{p}"))
+            {
+                candidates.Add((u, p));
+            }
+        }
+
+        AddCandidate(username, platform);
+        foreach (var account in linkedAccounts)
+        {
+            AddCandidate(account.Username, account.Platform);
+        }
+
+        var anyError = false;
+        foreach (var (candidateUsername, candidatePlatform) in candidates)
+        {
+            try
+            {
+                var history = await _currencyService.GetTransactionHistoryAsync(
+                    candidateUsername, candidatePlatform, 200);
+                if (history.Any(t =>
+                        t.Amount == rewardAmount
+                        && string.Equals(t.TransactionType, BonusTransactionType, StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(t.Reason?.Trim(), reason, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                anyError = true;
+                _logger.LogWarning(ex,
+                    "Failed to read currency history for {Username} ({Platform}) while recovering a pending social-goal reward for {Goal}",
+                    candidateUsername, candidatePlatform, goal.Name);
+            }
+        }
+
+        return anyError ? null : false;
     }
 
     /// <summary>

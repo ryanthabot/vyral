@@ -267,9 +267,27 @@ fault is now covered too: if the currency credit lands but persisting
 (and the completion row is re-read under a serialization gate, so concurrent
 evaluations cannot both credit); the failed save is CRITICAL-logged and the
 next evaluation retries only the save and the single completion announcement —
-never the credit. The mark is dropped once the save succeeds; its known limit
-is a process restart between credit and successful save. Pinned by
+never the credit. The mark is dropped once the save succeeds. Pinned by
 `tests/VyralBot.UI.Tests/Issue499PayoutRefundAndSocialGoalSaveRetryTests.cs`.
+
+**Follow-up (issue #518).** The #499 in-memory mark did not survive a process
+restart between credit and successful save, so the reward could credit twice
+across a restart. `SocialGoalService` now persists a durable write-ahead
+intent marker first (`ViewerGoalCompletions.RewardCreditPending=true`, saved
+*before* any credit attempt; if that save fails, no credit is attempted),
+credits, then persists `RewardApplied=true` with the marker cleared. A failed
+credit rolls the marker back to a plain `RewardApplied=false` row (#466
+shape). A row left pending by a dead process is recovered on that viewer's
+next evaluation exactly once: the currency ledger (searched across the
+triggering account and every linked identity, matching type/amount/reason)
+decides — credit found → finalize without re-crediting; no credit row →
+discharge the intent with one credit; ledger unreadable → finalize without
+crediting (never double-pay on a guess). The in-process #499 gate/mark
+semantics are unchanged. Residuals: a goal renamed/repriced while its marker
+was pending makes the original credit unmatchable (recovery credits at the
+current settings), and the ledger audit row is best-effort in
+`CurrencyService`. Pinned by
+`tests/VyralBot.UI.Tests/Issue518SocialGoalRestartDurabilityTests.cs`.
 
 ## Watchtime behavior
 
