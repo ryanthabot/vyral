@@ -39,21 +39,27 @@ namespace VyralBot.UI.Tests;
 public class Issue372ScrubberTests
 {
     [Theory]
-    // Benign following word must survive: the consumed token
-    // ("token;" / "foo:access_token") is not a run-end or wrapped-scheme
-    // shape, so it must not re-arm the skip onto "expired".
+    // Benign following word must survive a trailing-delimiter consumed
+    // token ("token;"): it is not a run-end or wrapped-scheme shape, so
+    // it must not re-arm the skip onto "expired" (#372, preserved by
+    // #432). Issue #432 supersedes the #372 bare-tail pin: a consumed
+    // token whose tail is a bare sensitive key name ("foo:access_token")
+    // itself expects its spaced value, so the following word is dropped
+    // at all three re-arm sites (see ReasonPhraseScrubbing432Tests for
+    // the credential forms).
     [InlineData("Oops Authorization: token; expired", "Oops expired")]
-    [InlineData("Oops Authorization: foo:access_token expired", "Oops expired")]
+    [InlineData("Oops Authorization: foo:access_token expired", "Oops")]
     // Same narrowing at the spaced-key glued-value re-arm site (#372):
-    // "token :<glued>" consumes the glued token; a bare-tail or
-    // trailing-delimiter glued value must not re-arm onto "expired".
-    [InlineData("Oops token :foo:access_token expired", "Oops expired")]
+    // "token :<glued>" consumes the glued token; a trailing-delimiter
+    // glued value must not re-arm onto "expired", while a bare-tail
+    // glued value re-arms per #432.
+    [InlineData("Oops token :foo:access_token expired", "Oops")]
     [InlineData("Oops token :token; expired", "Oops expired")]
     // Third re-arm site (#372 review round): a \uXXXX-escaped bare key
     // ("tok\u0065n") consumes the following spaced token as its value;
-    // a bare-tail / trailing-delimiter consumed token must not re-arm
-    // onto "expired" there either.
-    [InlineData("Oops tok\\u0065n foo:access_token expired", "Oops expired")]
+    // a trailing-delimiter consumed token must not re-arm onto
+    // "expired" there either, while a bare-tail token re-arms per #432.
+    [InlineData("Oops tok\\u0065n foo:access_token expired", "Oops")]
     [InlineData("Oops tok\\u0065n token; expired", "Oops expired")]
     public void Scrub_ConsumedCredentialToken_NotEndingInRunOrScheme_KeepsBenignWord(string reason, string expected)
     {

@@ -19,7 +19,8 @@ as the accepted-risk bound by issue #370; Unicode-whitespace,
 multi-encoded `?`/`#`/`@` delimiters and `\uXXXX` escapes added by
 issue #369; quadruple-encoded backslash (`%5C`) letter budget
 corrected by issue #383; continuation re-arm narrowed to run/wrapped
-shapes by issue #372).
+shapes by issue #372 and extended to bare sensitive key names and
+non-final bare-tail segments by issue #432).
 
 ## Overview
 
@@ -330,6 +331,31 @@ operations total, #383, each pass shrinking escapes or stopping) — a bounded l
 recursive blowup; no pathological input is known, so this is documented
 accepted rather than further pinned.
 
+Issue #432 extends that re-arm narrowly where the consumed token
+itself expects a spaced value, at all three re-arm sites (judged by
+`ExpectsSpacedValueAfterConsumedToken`): a bare/compound sensitive key
+name with no glued value consumed as an assignment's spaced value
+(`Authorization: token <value>`, `token: access_token <value>`,
+`token: apitoken <value>`, `Bearer token <value>`) re-arms — the
+trailing-word-segment rule (#362) applies, so a consumed value that
+merely starts with a sensitive piece (`SECRET…`) does not chain the
+skip onto the following word — and a single-separator bare sensitive
+tail (`Authorization: foo:access_token <value>`) re-arms provided the
+segment carries no sensitive assignment with a glued value
+(`foo:access_token=SECRET` never arms through its tail). Standalone,
+a bare-tail segment followed only by benign junk segments
+(`foo:access_token;bar <value>`, `foo:access_token;bar: <value>`)
+arms its spaced-value skip even when it is not the last non-empty
+segment; an assignment-bearing following segment with a glued value
+(`foo:access_token;bar=baz …`) is not junk and never arms via the
+bare-tail segment. Glued values never arm, and the #372
+trailing-delimiter pin (`Authorization: token; expired` keeps
+"expired") stays green; the #372 bare-tail consumed pins
+(`Authorization: foo:access_token expired` and its spaced-key /
+\u-escaped counterparts) now drop the following word, per the #432
+acceptance carve-out for consumed tokens that are themselves a
+sensitive key name.
+
 ## Callers
 
 | Caller | Echo |
@@ -517,11 +543,23 @@ while literal raw text mentioning the property is not.
   plus a statement-level audit that every exception-message echo under
   `Integrations/Lights/` sits in a scrubbed statement.
 
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing432Tests.cs` — #432 direct
+  helper tests: a consumed bare/compound sensitive key name
+  (`Authorization: token <value>`, `token: access_token <value>`,
+  `token: apitoken <value>`, `Bearer token <value>`, consumed
+  `foo:access_token` tails) re-arms at all three re-arm sites, and a
+  non-final bare-tail segment followed only by benign junk segments
+  (`foo:access_token;bar <value>`, `foo:access_token;bar: <value>`)
+  arms its spaced-value skip, in `Scrub` and `ScrubDescription`;
+  glued-value counterexamples, the trailing-delimiter pin, and the
+  assignment-bearing following-segment guard
+  (`foo:access_token;bar=baz …`) stay green.
 - `tests/VyralBot.UI.Tests/Issue372LateResidualsTests.cs` — #372 direct
   helper tests: the narrowed re-arm keeps the benign word after a
-  consumed bare-tail / trailing-delimiter token at all three re-arm sites (including the `\u`-escaped bare-key site, review round)
-  (`Authorization: foo:access_token expired`,
-  `Authorization: token; expired`, spaced-key glued forms), while
+  consumed trailing-delimiter token at all three re-arm sites (including the `\u`-escaped bare-key site, review round)
+  (`Authorization: token; expired`, spaced-key glued forms; the
+  consumed bare-tail pins now drop the following word per #432 — see
+  `ReasonPhraseScrubbing432Tests`), while
   run/wrapped-scheme continuations still redact only the credential;
   the same file pins the WebServer pending-disposal reap, the
   FlowEditor sub-persist dirty clear + deterministic Command row

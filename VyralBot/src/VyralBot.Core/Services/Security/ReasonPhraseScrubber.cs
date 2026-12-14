@@ -114,6 +114,21 @@ namespace VyralBot.Core.Services.Security;
 /// token/segment — a linear multiplier (≤4× per decode site), never a
 /// recursive or exponential blowup, so no further pinning is warranted
 /// absent a demonstrated pathological input.
+/// Issue #432 extends the #372 re-arm narrowly where the consumed token
+/// itself expects a spaced value: a bare/compound sensitive key name
+/// with no glued value consumed as an assignment's spaced value
+/// ("Authorization: token <value>", "token: access_token <value>",
+/// "Bearer token <value>") re-arms through
+/// <see cref="ExpectsSpacedValueAfterConsumedToken"/> at all three
+/// re-arm sites, as does a single-separator bare sensitive tail
+/// ("foo:access_token <value>") with no sensitive glued assignment in
+/// the segment; and a standalone bare-tail segment followed only by
+/// benign junk segments ("foo:access_token;bar <value>",
+/// "foo:access_token;bar: <value>") arms its spaced-value skip even
+/// when it is not the last non-empty segment. Glued values never arm
+/// ("token=SECRET", "Bearer:SECRET", "foo:access_token=SECRET",
+/// "foo:access_token;bar=baz …"), and the #372 trailing-delimiter pin
+/// ("Authorization: token; expired" keeps "expired") stays green.
 /// Issue #344: the bare-tail check also recognises a compound sensitive
 /// name as the trailing segment after a non-sensitive separator
 /// ("foo:access_token &lt;value&gt;", "a:b:client_secret &lt;value&gt;", delimited /
@@ -335,11 +350,15 @@ public static class ReasonPhraseScrubber
                 // Issue #372: the re-arm is narrowed to exactly those
                 // run/wrapped-scheme expectations
                 // (ExpectsSpacedValueAfterConsumedToken) — NOT any
-                // skipValueToken. A consumed token whose only expectation
-                // is a bare sensitive tail ("Authorization:
-                // foo:access_token expired") or a trailing segment
-                // delimiter ("Authorization: token; expired") is already
-                // the complete value, so the benign word after it survives.
+                // skipValueToken; a consumed token whose only expectation
+                // is a trailing segment delimiter ("Authorization:
+                // token; expired") is already the complete value, so the
+                // benign word after it survives. Issue #432 extends the
+                // predicate to a consumed bare/compound sensitive key
+                // name ("Authorization: token <value>") and a
+                // single-separator bare sensitive tail
+                // ("Authorization: foo:access_token <value>"), never to
+                // glued values.
                 if (IsStandaloneSeparator(rawToken) || IsBareAuthSchemeToken(rawToken) ||
                     ExpectsSpacedValueAfterConsumedToken(rawToken))
                     skipNext = true;
@@ -365,13 +384,14 @@ public static class ReasonPhraseScrubber
                     i++; // consume the separator+value token
                     // Empty remainder, a bare auth scheme ("token :Bearer
                     // <value>"), or a credential still expecting its spaced
-                    // value for a run/wrapped-scheme reason ("token
-                    // :token;== <value>", issue #339, narrowed by issue
-                    // #372 to ExpectsSpacedValueAfterConsumedToken) means
-                    // the credential is the following token. A bare-tail /
-                    // trailing-delimiter glued value ("token
-                    // :foo:access_token expired") does not re-arm, so the
-                    // benign word after it survives.
+                    // value ("token :token;== <value>", issue #339,
+                    // narrowed by issue #372 to
+                    // ExpectsSpacedValueAfterConsumedToken, extended by
+                    // issue #432 to bare sensitive key names and bare
+                    // sensitive tails) means the credential is the
+                    // following token. A trailing-delimiter glued value
+                    // ("token :token; expired") or a glued value does
+                    // not re-arm, so the benign word after it survives.
                     skipNext = TrimWrappers(gluedValue).Length == 0 ||
                                IsBareAuthSchemeToken(gluedValue) ||
                                ExpectsSpacedValueAfterConsumedToken(gluedValue);
@@ -387,12 +407,12 @@ public static class ReasonPhraseScrubber
                 // token is its value. A consumed bare scheme /
                 // credential still expecting its own spaced value
                 // re-arms the skip (#205/#339 continuations) — narrowed
-                // to the same run/wrapped-scheme condition as the other
-                // re-arm sites (issue #372 review round): a bare-tail
-                // ("tok\u0065n foo:access_token expired") or
-                // trailing-delimiter ("tok\u0065n token; expired")
-                // consumed token does not re-arm, so the benign word
-                // after it survives.
+                // to the same condition as the other re-arm sites
+                // (issue #372 review round, extended by issue #432 to
+                // bare sensitive key names and bare sensitive tails):
+                // a trailing-delimiter ("tok\u0065n token; expired") or
+                // glued-value consumed token does not re-arm, so the
+                // benign word after it survives.
                 if (HasUnicodeEscapeLetter(rawToken))
                 {
                     i++; // consume the spaced value token
@@ -507,6 +527,9 @@ public static class ReasonPhraseScrubber
         }
 
         var drop = false;
+        // Issue #432 suffix-junk cache, computed lazily on the first
+        // non-final bare-tail segment so plain tokens pay nothing.
+        bool[]? followingAllJunk = null;
         for (var s = 0; s < segments.Count; s++)
         {
             var core = TrimWrappers(segments[s]);
@@ -575,10 +598,19 @@ public static class ReasonPhraseScrubber
             // spaced in the following token when this segment is the last
             // non-empty one ("foo:token <value>", "foo:Bearer <value>"),
             // mirroring the multi-segment bare-key handling below.
+            // Issue #432: a non-final bare-tail segment also arms the skip
+            // when every following non-empty segment is benign junk
+            // ("foo:access_token;bar <value>", "foo:access_token;bar:
+            // <value>") — trailing junk must not move the sensitive tail
+            // out of last position to hide its spaced value. An
+            // assignment-bearing following segment with a glued value
+            // ("foo:access_token;bar=baz …") is not junk and never arms
+            // via this segment (the #372 glued-value guard).
             if (HasBareSensitiveTail(segments[s]))
             {
                 drop = true;
-                if (s == lastNonEmpty)
+                if (s == lastNonEmpty ||
+                    (followingAllJunk ??= FollowingAllJunkBySegment(segments))[s])
                     skipValueToken = true;
                 continue;
             }
@@ -620,28 +652,38 @@ public static class ReasonPhraseScrubber
     /// <summary>
     /// True when a credential token that was CONSUMED as another
     /// assignment's spaced/glued value still expects its own spaced value
-    /// — the narrow re-arm condition of issue #372. Only
-    /// run/wrapped-scheme expectations qualify, judged on the token's
-    /// last non-empty segment:
+    /// — the narrow re-arm condition of issue #372, extended by issue
+    /// #432. Qualifications are judged on the token's segments:
     /// <list type="bullet">
-    /// <item>the segment is a separator run ("token;=="), or a bare /
+    /// <item>the token itself is a bare/compound sensitive key name with
+    /// no glued value ("token", "access_token", "apitoken"), judged by
+    /// <see cref="IsBareSensitiveKeyToken"/> — a single segment with no
+    /// assignment separator, so a trailing-delimiter token ("token;")
+    /// never qualifies (issue #432);</item>
+    /// <item>the last non-empty segment is a separator run ("token;=="),
+    /// or a bare /
     /// separator-wrapped auth scheme ("token;==Bearer", "token;Bearer==",
     /// "Bearer");</item>
-    /// <item>the segment is an assignment whose value is a bare auth
+    /// <item>the last segment is an assignment whose value is a bare auth
     /// scheme ("token==Bearer", "foo:Bearer": the scheme's spaced value
     /// is the credential) or whose sensitive key's value is empty after
     /// its separator run ("token==": the spaced token is the value);</item>
-    /// <item>the segment's tail after its last separator is a bare auth
-    /// scheme ("a:b:Bearer");</item>
+    /// <item>the last segment's tail after its last separator is a bare
+    /// auth scheme ("a:b:Bearer");</item>
     /// <item>the segment carries a sensitive bare tail glued after a
     /// multi-unit separator run ("foo==access_token", and the
-    /// "==access_token" segment of "token;==access_token", issue #362).</item>
+    /// "==access_token" segment of "token;==access_token", issue #362),
+    /// or — issue #432 — a bare sensitive tail after a single separator
+    /// ("foo:access_token"), including a non-final such segment followed
+    /// only by benign junk segments ("foo:access_token;bar"), provided
+    /// the segment carries no sensitive assignment with a glued value.</item>
     /// </list>
-    /// A bare sensitive tail after a SINGLE separator
-    /// ("foo:access_token"), a trailing segment delimiter ("token;"),
-    /// and glued values ("token=SECRET", "Bearer:SECRET") do NOT qualify:
-    /// as a consumed value they are already complete, so the following
-    /// benign word survives (#372). The token must still be
+    /// A trailing segment delimiter ("token;") and glued values
+    /// ("token=SECRET", "Bearer:SECRET", "foo:access_token=SECRET") do
+    /// NOT qualify: as a consumed value they are already complete, so the
+    /// following benign word survives (#372, preserved by #432). Apart
+    /// from the bare-key-name check (which is by definition not a
+    /// credential token on its own), the token must still be
     /// credential-shaped overall (<see cref="IsCredentialToken"/>), so a
     /// benign run tail ("foo;==") never arms a skip. This predicate is
     /// used ONLY at the three re-arm sites in
@@ -654,15 +696,32 @@ public static class ReasonPhraseScrubber
     /// </summary>
     private static bool ExpectsSpacedValueAfterConsumedToken(string token)
     {
+        // Issue #432: the consumed token is itself a bare/compound
+        // sensitive key name with no glued value ("Authorization: token
+        // <value>", "token: access_token <value>", "Bearer token
+        // <value>"). A bare key alone is not a credential token, so this
+        // check precedes the credential-shape gate; a trailing segment
+        // delimiter ("token;") is multi-segment and never qualifies.
+        // The trailing-word-segment rule (#362) applies here too, so a
+        // consumed value that merely starts with a sensitive piece
+        // ("SECRET…") does not chain the skip onto the following word.
+        if (IsBareSensitiveKeyToken(token) &&
+            HasTrailingSensitiveSegment(ExtractKey(token)))
+            return true;
+
         if (!IsCredentialToken(token, out _))
             return false;
 
         var segments = SplitSegments(token);
         string? lastSegment = null;
-        foreach (var segment in segments)
+        var lastNonEmpty = -1;
+        for (var s = 0; s < segments.Count; s++)
         {
-            if (TrimWrappers(segment).Length > 0)
-                lastSegment = segment;
+            if (TrimWrappers(segments[s]).Length > 0)
+            {
+                lastSegment = segments[s];
+                lastNonEmpty = s;
+            }
         }
 
         if (lastSegment == null)
@@ -689,7 +748,81 @@ public static class ReasonPhraseScrubber
                 return true;
         }
 
-        return HasBareSensitiveTail(lastSegment) && HasAdjacentSeparators(lastSegment);
+        if (HasBareSensitiveTail(lastSegment) && HasAdjacentSeparators(lastSegment))
+            return true;
+
+        // Issue #432: a bare sensitive tail after a single separator
+        // ("foo:access_token") also expects its spaced value when the
+        // token was consumed ("Authorization: foo:access_token
+        // <value>"), as does a non-final such segment followed only by
+        // benign junk segments ("foo:access_token;bar <value>"). A
+        // segment carrying a sensitive assignment with a glued value
+        // ("foo:access_token=SECRET") never qualifies through its tail:
+        // the value is already inside the token (#372 glued guard).
+        bool[]? followingAllJunk = null;
+        for (var s = 0; s < segments.Count; s++)
+        {
+            if (TrimWrappers(segments[s]).Length == 0)
+                continue;
+            if (!HasBareSensitiveTail(segments[s]))
+                continue;
+            if (TryFindAssignment(segments[s], out var tailKey, out var tailValue) &&
+                IsSensitiveKey(tailKey) &&
+                TrimWrappers(tailValue).Length > 0 &&
+                !IsBareAuthSchemeToken(tailValue))
+                continue;
+            if (s == lastNonEmpty ||
+                (followingAllJunk ??= FollowingAllJunkBySegment(segments))[s])
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// For each segment index, whether every following segment is benign
+    /// junk (issue #432): an empty or separator-run segment, a plain
+    /// non-sensitive word ("bar"), or a non-sensitive assignment with an
+    /// empty value ("bar:"). An assignment-bearing segment with a glued
+    /// value ("bar=baz"), a sensitive assignment, a bare sensitive key,
+    /// or a bare auth scheme is not junk — its own handling decides any
+    /// skip, so a bare-tail segment never arms through it. Computed as
+    /// one reverse suffix scan (each segment judged once), keeping the
+    /// recognition work a bounded linear multiplier per token.
+    /// </summary>
+    private static bool[] FollowingAllJunkBySegment(List<string> segments)
+    {
+        var result = new bool[segments.Count];
+        var suffixAllJunk = true;
+        for (var s = segments.Count - 1; s >= 0; s--)
+        {
+            result[s] = suffixAllJunk;
+            if (!IsBenignJunkSegment(segments[s]))
+                suffixAllJunk = false;
+        }
+
+        return result;
+    }
+
+    private static bool IsBenignJunkSegment(string segment)
+    {
+        var core = TrimWrappers(segment);
+        if (core.Length == 0)
+            return true;
+        if (IsSeparatorRun(core))
+            return true;
+        if (IsAuthScheme(DecodeEscapesBounded(core)))
+            return false;
+        if (TryFindAssignment(segment, out var key, out var value))
+        {
+            if (IsSensitiveKey(key))
+                return false;
+            // Assignment-bearing with a glued value ("bar=baz") is not
+            // junk; an empty-value non-sensitive assignment ("bar:") is.
+            return TrimWrappers(value).Length == 0;
+        }
+
+        return !IsSensitiveKey(ExtractKey(segment));
     }
 
     /// <summary>
