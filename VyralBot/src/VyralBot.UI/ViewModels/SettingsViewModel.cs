@@ -695,7 +695,12 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
     {
         _logger.LogInformation("User clicked: Change PIN for Profile '{DisplayName}' ({Name})", profile.DisplayName, profile.Name);
         
-        if (profile != CurrentProfile)
+        // Compare by NAME, not reference (issue #491, same pattern as
+        // RequestDeleteProfile/#470): a refreshed list can hand the view a
+        // new instance of the still-current profile while CurrentProfile
+        // holds the old one, and a reference guard would wrongly refuse
+        // the PIN dialog for the active profile.
+        if (CurrentProfile is null || profile.Name != CurrentProfile.Name)
         {
             StatusMessage = "You can only change the PIN for the currently active profile.";
             return;
@@ -893,7 +898,14 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
 
             await _profileService.DeleteProfileAsync(deletedProfile.Name);
 
-            Profiles.Remove(deletedProfile);
+            // Remove by NAME, not the (possibly stale) instance reference:
+            // Profile has no Equals override, so Remove(staleInstance)
+            // would silently leave the deleted profile in the list (#491).
+            var listedProfile = Profiles.FirstOrDefault(p => p.Name == deletedProfile.Name);
+            if (listedProfile is not null)
+            {
+                Profiles.Remove(listedProfile);
+            }
 
             // Issue #470: if the deleted profile was the current one (the
             // confirm path can be reached even though RequestDeleteProfile
@@ -1227,39 +1239,77 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
     partial void OnWorkflowHistoryRetentionDaysChanged(int value) => SaveAutomationSettingAsync();
 
     private bool _savingAutomationSettings;
+    private bool _automationSettingsSavePending;
+    private readonly object _automationSettingsSaveLock = new();
 
     private async void SaveAutomationSettingAsync()
     {
-        if (!_categorySettingsLoaded || _savingAutomationSettings)
+        if (!_categorySettingsLoaded)
         {
             return;
         }
 
-        try
+        lock (_automationSettingsSaveLock)
         {
+            if (_savingAutomationSettings)
+            {
+                // A save is already in flight: remember that the settings
+                // changed again so the loop below re-saves the latest values
+                // instead of silently dropping this toggle (#467).
+                _automationSettingsSavePending = true;
+                return;
+            }
+
             _savingAutomationSettings = true;
-            await _dataService.SetConfigValueAsync("Automation.WorkflowsEnabled", WorkflowsEnabled.ToString(), "Automation");
-            await _dataService.SetConfigValueAsync("Automation.CommandTriggersEnabled", WorkflowCommandTriggersEnabled.ToString(), "Automation");
-            await _dataService.SetConfigValueAsync("Automation.EventTriggersEnabled", WorkflowEventTriggersEnabled.ToString(), "Automation");
-            await _dataService.SetConfigValueAsync("Automation.TimerTriggersEnabled", WorkflowTimerTriggersEnabled.ToString(), "Automation");
-            await _dataService.SetConfigValueAsync("Automation.TimerIntervalSeconds", Math.Clamp(WorkflowTimerIntervalSeconds, 30, 600).ToString(), "Automation");
-            await _dataService.SetConfigValueAsync("Automation.ExecutionHistoryRetentionDays", Math.Max(0, WorkflowHistoryRetentionDays).ToString(), "Automation");
-
-            await _workflowTriggerService.ReloadSettingsAsync();
-
-            StatusMessage = "Automation settings saved";
-            _logger.LogInformation("Automation settings saved (enabled={Enabled}, interval={Interval}s, retention={Retention}d)",
-                WorkflowsEnabled, WorkflowTimerIntervalSeconds, WorkflowHistoryRetentionDays);
-            await ClearStatusAfterDelayAsync();
         }
-        catch (Exception ex)
+
+        var saved = false;
+        while (true)
         {
-            _logger.LogError(ex, "Error saving automation settings");
-            StatusMessage = $"Error saving automation settings: {ex.Message}";
+            lock (_automationSettingsSaveLock)
+            {
+                _automationSettingsSavePending = false;
+            }
+
+            try
+            {
+                await _dataService.SetConfigValueAsync("Automation.WorkflowsEnabled", WorkflowsEnabled.ToString(), "Automation");
+                await _dataService.SetConfigValueAsync("Automation.CommandTriggersEnabled", WorkflowCommandTriggersEnabled.ToString(), "Automation");
+                await _dataService.SetConfigValueAsync("Automation.EventTriggersEnabled", WorkflowEventTriggersEnabled.ToString(), "Automation");
+                await _dataService.SetConfigValueAsync("Automation.TimerTriggersEnabled", WorkflowTimerTriggersEnabled.ToString(), "Automation");
+                await _dataService.SetConfigValueAsync("Automation.TimerIntervalSeconds", Math.Clamp(WorkflowTimerIntervalSeconds, 30, 600).ToString(), "Automation");
+                await _dataService.SetConfigValueAsync("Automation.ExecutionHistoryRetentionDays", Math.Max(0, WorkflowHistoryRetentionDays).ToString(), "Automation");
+
+                await _workflowTriggerService.ReloadSettingsAsync();
+
+                StatusMessage = "Automation settings saved";
+                _logger.LogInformation("Automation settings saved (enabled={Enabled}, interval={Interval}s, retention={Retention}d)",
+                    WorkflowsEnabled, WorkflowTimerIntervalSeconds, WorkflowHistoryRetentionDays);
+                saved = true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error saving automation settings");
+                StatusMessage = $"Error saving automation settings: {ex.Message}";
+                saved = false;
+            }
+
+            lock (_automationSettingsSaveLock)
+            {
+                if (!_automationSettingsSavePending)
+                {
+                    _savingAutomationSettings = false;
+                    break;
+                }
+            }
         }
-        finally
+
+        if (saved)
         {
-            _savingAutomationSettings = false;
+            // The 2s status-clear delay runs only after the guard has been
+            // released, so a toggle made during that window starts its own
+            // save instead of being dropped (#467).
+            _ = ClearStatusAfterDelayAsync();
         }
     }
 

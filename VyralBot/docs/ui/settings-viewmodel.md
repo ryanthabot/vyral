@@ -24,6 +24,14 @@ Manages profile settings, PIN security, and exposes sub-ViewModels for web serve
 - `PlatformStartupSettingsViewModel PlatformStartupSettingsViewModel`
 - `DataManagementViewModel DataManagementViewModel`
 
+## Profile PIN change (issue #491)
+- `ShowChangePinDialogForProfileCommand` allows the PIN dialog only for
+  the currently active profile — compared by **name**, not reference
+  (same pattern as the #470 delete guard), so a refreshed profile list
+  holding a new instance of the still-current profile does not wrongly
+  refuse it. `ConfirmDeleteCommand` likewise removes the deleted profile
+  from `Profiles` by name.
+
 ## Profile deletion (issue #470)
 - `RequestDeleteProfileCommand` refuses the currently active profile —
   compared by **name**, not reference, so a refreshed profile list with a
