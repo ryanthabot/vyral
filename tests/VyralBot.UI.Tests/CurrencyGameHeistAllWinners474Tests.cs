@@ -141,6 +141,49 @@ public class CurrencyGameHeistAllWinners474Tests
     }
 
     [Fact]
+    public async Task Heist_AllWinnersUnequalBets_LeavesWinnersWholeAndCreditsFullPot()
+    {
+        var currency = new HeistCurrency();
+        using var service = CreateService(currency);
+        var exercised = false;
+
+        // Unequal bets 30 + 14 (pot 44): in the old double computation
+        // 30/44*44 = 29.999... truncates to 29, shorting alice by 1 and
+        // crediting only 43 of the announced 44 pot. Integer share math
+        // must return each stake exactly (share == stake when all win).
+        for (var attempt = 0; attempt < 80 && !exercised; attempt++)
+        {
+            currency.Seed("alice", SeedBalance);
+            currency.Seed("bob", SeedBalance);
+            currency.ResetAttempts();
+
+            Assert.Contains("joined", await service.JoinHeistAsync("alice", Platform, 30));
+            Assert.Contains("joined", await service.JoinHeistAsync("bob", Platform, 14));
+            Assert.Equal(SeedBalance - 30, currency.BalanceOf("alice"));
+            Assert.Equal(SeedBalance - 14, currency.BalanceOf("bob"));
+
+            currency.ResetAttempts();
+            var result = await service.ResolveHeistAsync(Platform);
+
+            if (result.Winners != result.Participants || result.Participants != 2)
+            {
+                continue; // not the all-winners outcome this test pins
+            }
+
+            exercised = true;
+            Assert.Equal(SeedBalance, currency.BalanceOf("alice"));
+            Assert.Equal(SeedBalance, currency.BalanceOf("bob"));
+            var credits = currency.AttemptedAdds.Where(a => a.Success).ToList();
+            Assert.Equal(44, credits.Sum(a => a.Amount));
+            Assert.Equal(30, credits.Single(a => a.Username == "alice").Amount);
+            Assert.Equal(14, credits.Single(a => a.Username == "bob").Amount);
+            Assert.Contains("split 44", result.Message);
+        }
+
+        Assert.True(exercised, "No all-winners resolution occurred (test is vacuous).");
+    }
+
+    [Fact]
     public async Task Heist_SingleWinner_CreditedFullShareSoAnnouncementMatchesCredit()
     {
         var currency = new HeistCurrency();

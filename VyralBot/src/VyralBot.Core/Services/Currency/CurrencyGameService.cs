@@ -455,7 +455,10 @@ public class CurrencyGameService : ICurrencyGameService, IDisposable
         var winnerTotalBet = winners.Sum(w => w.Amount);
         foreach (var winner in winners)
         {
-            var share = (int)((double)winner.Amount / winnerTotalBet * totalPot);
+            // Integer arithmetic: the double form float-truncates exact shares
+            // (30/44*44 = 29.999... -> 29), shorting winners in the all-winners
+            // case where share must equal stake exactly (#474 review).
+            var share = (int)((long)winner.Amount * totalPot / winnerTotalBet);
 
             var paid = await _currencyService.AddCurrencyAsync(winner.Username, platform, share, "Heist win", "Gamble");
             if (paid)
