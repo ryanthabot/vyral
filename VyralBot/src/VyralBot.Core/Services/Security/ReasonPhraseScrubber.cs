@@ -129,6 +129,19 @@ namespace VyralBot.Core.Services.Security;
 /// ("token=SECRET", "Bearer:SECRET", "foo:access_token=SECRET",
 /// "foo:access_token;bar=baz …"), and the #372 trailing-delimiter pin
 /// ("Authorization: token; expired" keeps "expired") stays green.
+/// Issue #452 pins the over-skip bound of that junk rule: a PLAIN glued
+/// segment after a bare-sensitive tail ("foo:access_token;hunter2 …")
+/// is junk by the same scan, so the following word is dropped
+/// fail-closed even when the glued segment was the credential value
+/// and the following word benign ("…;hunter2 trailing" loses
+/// "trailing"). A plain segment is indistinguishable from
+/// attacker-inserted junk hiding a spaced credential
+/// ("foo:access_token;bar <value>", #432) — any shape rule over the
+/// glued segment is evadable by the server controlling the phrase —
+/// so the fail-closed over-skip of one benign word is the accepted
+/// bound, pinned from both sides in ReasonPhraseScrubbing452Tests
+/// (same glued segment: benign following word dropped, spaced secret
+/// redacted with the word after it kept), mirroring #307/#370.
 /// Issue #344: the bare-tail check also recognises a compound sensitive
 /// name as the trailing segment after a non-sensitive separator
 /// ("foo:access_token &lt;value&gt;", "a:b:client_secret &lt;value&gt;", delimited /
@@ -783,7 +796,12 @@ public static class ReasonPhraseScrubber
     /// For each segment index, whether every following segment is benign
     /// junk (issue #432): an empty or separator-run segment, a plain
     /// non-sensitive word ("bar"), or a non-sensitive assignment with an
-    /// empty value ("bar:"). An assignment-bearing segment with a glued
+    /// empty value ("bar:"). Issue #452 pins the plain-word case as the
+    /// fail-closed accepted bound: a plain segment ("hunter2") may be
+    /// the glued credential value, but it is indistinguishable from
+    /// junk hiding a spaced credential, so the following word is
+    /// dropped too (see class remarks).
+    /// An assignment-bearing segment with a glued
     /// value ("bar=baz"), a sensitive assignment, a bare sensitive key,
     /// or a bare auth scheme is not junk — its own handling decides any
     /// skip, so a bare-tail segment never arms through it. Computed as
@@ -822,6 +840,8 @@ public static class ReasonPhraseScrubber
             return TrimWrappers(value).Length == 0;
         }
 
+        // Plain non-sensitive word: junk (#432), pinned fail-closed
+        // even though it may be a glued value ("hunter2", #452).
         return !IsSensitiveKey(ExtractKey(segment));
     }
 
