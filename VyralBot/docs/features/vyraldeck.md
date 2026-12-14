@@ -70,6 +70,11 @@ through PIN pairing.
   warnings (disposal timeout/fault, direct-send and broadcast stall/fault)
   and the `Log()` helper are try/catch-guarded (#414): a throwing logger
   can never fault shutdown or skip pending tracking / client eviction.
+  Disposal-task creation sits inside the try (#461, mirroring WebServer
+  #433/#453): a synchronous throw from `DisposeAsync()` is caught as a
+  settled faulted disposal (logged, `StopAsync` cleanup still runs) instead
+  of escaping `StopAsync`; a settled fault retains no pending entry, while
+  a timeout still tracks the abandoned disposal before logging.
 - **Stream-context keys:** the state map also carries optional strings the
   mobile app renders as status chips — `nowPlaying` (current song-request
   title via `ISongRequestService.GetCurrentSongRequestAsync`), `uptimeText`
@@ -172,7 +177,10 @@ reuses the socket and drops it on any failure so the next press reconnects.
   `Issue436DeckServerSendLockWaitTests.cs` (concurrent broadcasts: a queued
   broadcast no longer evicts a slow-but-healthy client on lock-wait budget,
   and a stalled client's actual-send timeout still evicts while the queued
-  broadcast drops its frame without a second send).
-- Mobile: `mobile/vyral_deck/test/widget_test.dart`;
+  broadcast drops its frame without a second send);
+  `Issue461DeckServerSyncThrowDisposalTests.cs` (synchronous-throw host
+  disposal is a settled fault: bounded `StopAsync` cleanup, guarded fault
+  warning, no pending entry; timeout still tracks pending before logging).
+- Mobile: `mobile/vyral_deck/test/widget_test.dart` (`flutter test`);
   `mobile/vyral_deck/test/deck_connection_test.dart` (live-state parsing +
   #448 connect/close timeout and failure-mapping tests).
