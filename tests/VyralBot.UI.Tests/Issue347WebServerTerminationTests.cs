@@ -451,8 +451,9 @@ public class Issue347WebServerTerminationTests
     // original per-site "await app.DisposeAsync" shape is gone). Issue
     // #372 adds the reap retry on top of the same pending slot: the next
     // lifecycle call (Stop top / Start before binding) re-awaits the
-    // tracked disposal with a fresh bound, pinned below alongside the
-    // routine checks.
+    // tracked disposal (issue #424: Stop within the shared teardown
+    // deadline, Start for the requested port only), pinned below
+    // alongside the routine checks.
     // ------------------------------------------------------------------
 
     [Fact]
@@ -475,10 +476,16 @@ public class Issue347WebServerTerminationTests
 
         // Issue #372 reap retry: both lifecycle entries (Stop top and
         // Start before binding/refusal) re-await the tracked pending
-        // disposal through ReapPendingHostDisposalAsync.
-        var reapSites = FindAll(source, "ReapPendingHostDisposalAsync().ConfigureAwait(false)");
+        // disposal through ReapPendingHostDisposalAsync. Issue #424: the
+        // Stop site passes the shared teardown deadline (created before
+        // the reap) and the Start site passes onlyPort (requested
+        // explicit port, null/reap-all for port 0) — neither site may
+        // revert to a fresh unbounded-by-sharing parameterless reap.
+        var reapSites = FindAll(source, "ReapPendingHostDisposalAsync(");
         Assert.True(reapSites.Count >= 2,
             $"expected at least 2 ReapPendingHostDisposalAsync sites (stop + start), found {reapSites.Count}");
+        Assert.Contains("ReapPendingHostDisposalAsync(teardownDeadline: teardownDeadline)", source);
+        Assert.Contains("ReapPendingHostDisposalAsync(onlyPort: port == 0 ? null : port)", source);
     }
 
     // ------------------------------------------------------------------

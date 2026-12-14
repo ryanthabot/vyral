@@ -95,12 +95,31 @@ public sealed class HueLightsClient(
     internal const int MaxResponseBodyBytes = 1024 * 1024;
 
     /// <summary>
-    /// Whole-body deadline for one bounded response read (issue #351):
-    /// mirrors the 5s HttpClient timeout so the headers-first completion
-    /// option below cannot reopen an unbounded trickle wait on the body
-    /// (including the <see cref="CancellationToken.None"/> restore PUTs).
+    /// Per-request deadline covering BOTH the send (headers) and the
+    /// bounded body read (issues #351/#424): one linked CTS per request
+    /// (<see cref="CreateRequestDeadlineCts"/>) so a bridge that answers
+    /// headers at 4.9s and then trickles the body cannot stack a fresh
+    /// body window on top of the send window (&asymp;9.9s/request before
+    /// #424). This also bounds the <see cref="CancellationToken.None"/>
+    /// restore PUTs, whose caller token never fires.
     /// </summary>
     private static readonly TimeSpan ResponseBodyReadTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The one deadline CTS for a single bridge request (issue #424):
+    /// linked to the caller's token (or a snapshot deadline token) with
+    /// <see cref="ResponseBodyReadTimeout"/> applied ONCE, at request
+    /// start. The same token drives the send and the body read, so the
+    /// total wait per request is one window, never send-window plus
+    /// body-window. Callers dispose it when the request (send + body)
+    /// is done.
+    /// </summary>
+    private static CancellationTokenSource CreateRequestDeadlineCts(CancellationToken ct)
+    {
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(ResponseBodyReadTimeout);
+        return deadline;
+    }
 
     /// <summary>
     /// Overall deadline for a whole snapshot (issues #216/#309): one
@@ -699,28 +718,43 @@ public sealed class HueLightsClient(
     private async Task<(int Restored, int Failures, int UnknownPriors)> RestoreToggledPowerAsync(
         string bridgeIp, string appKey, IReadOnlyList<(string Id, bool? PriorOn)> toggled)
     {
-        var restored = 0;
-        var failures = 0;
-        var unknown = 0;
-        foreach (var (id, priorOn) in toggled)
+        // Bounded-parallel restore (issue #424), mirroring the flash
+        // finally-restore (issue #394): the sequential loop paid one bridge
+        // RTT per toggled light while unwinding a failed/aborted batch.
+        // Unknown priors are counted without any PUT (exactly as before);
+        // known priors restore under the same semaphore bound, failures
+        // land in indexed slots, and the (restored, failures, unknown)
+        // counts stay exact — every known prior is attempted exactly once,
+        // and one failed restore never blocks the remaining restores.
+        var unknown = toggled.Count(entry => entry.PriorOn is null);
+        var known = toggled.Where(entry => entry.PriorOn is not null).ToList();
+        var failures = new bool[known.Count];
+        using var semaphore = new SemaphoreSlim(MaxConcurrentPriorReads);
+        var restores = known.Select(async (entry, index) =>
         {
-            if (priorOn is null)
-            {
-                unknown++;
-                continue;
-            }
             try
             {
-                var restoreBody = priorOn.Value ? "{\"on\":true}" : "{\"on\":false}";
-                await PutStateAsync(bridgeIp, appKey, id, restoreBody, CancellationToken.None).ConfigureAwait(false);
-                restored++;
+                await semaphore.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                try
+                {
+                    var restoreBody = entry.PriorOn!.Value ? "{\"on\":true}" : "{\"on\":false}";
+                    await PutStateAsync(bridgeIp, appKey, entry.Id, restoreBody, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    semaphore.Release();
+                }
             }
             catch (Exception)
             {
-                failures++;
+                failures[index] = true;
             }
-        }
-        return (restored, failures, unknown);
+        }).ToArray();
+        await Task.WhenAll(restores).ConfigureAwait(false);
+
+        var failureCount = failures.Count(failed => failed);
+        return (known.Count - failureCount, failureCount, unknown);
     }
 
     /// <summary>Honest mid-batch stop report (issue #191): switched/restored/not-attempted counts, never a success claim.</summary>
@@ -918,13 +952,16 @@ public sealed class HueLightsClient(
     private async Task<List<LightInfo>> GetLightsCoreAsync(string bridgeIp, string appKey, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights");
+        // One per-request deadline for send + body (issue #424); see
+        // CreateRequestDeadlineCts.
+        using var deadlineCts = CreateRequestDeadlineCts(ct);
         // ResponseHeadersRead is load-bearing for the bounded body read
         // (issue #351, mirroring WebhookLightsClient): the default
         // ResponseContentRead buffers the ENTIRE body inside SendAsync
         // before ReadBoundedBodyAsync ever runs.
-        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadlineCts.Token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
-        var json = await ReadBoundedBodyAsync(response, ct).ConfigureAwait(false);
+        var json = await ReadBoundedBodyAsync(response, deadlineCts.Token).ConfigureAwait(false);
 
         var lights = new List<LightInfo>();
         using var doc = JsonDocument.Parse(json);
@@ -956,10 +993,12 @@ public sealed class HueLightsClient(
     {
         ThrowIfDotSegmentLightId(id);
         using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{bridgeIp}/api/{Uri.EscapeDataString(appKey)}/lights/{Uri.EscapeDataString(id)}");
+        // One per-request deadline for send + body (issue #424).
+        using var deadlineCts = CreateRequestDeadlineCts(ct);
         // ResponseHeadersRead: see GetLightsCoreAsync (issue #351).
-        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadlineCts.Token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
-        var json = await ReadBoundedBodyAsync(response, ct).ConfigureAwait(false);
+        var json = await ReadBoundedBodyAsync(response, deadlineCts.Token).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(json);
         ThrowIfHueError(doc.RootElement);
         if (doc.RootElement.ValueKind != JsonValueKind.Object)
@@ -975,8 +1014,12 @@ public sealed class HueLightsClient(
         {
             Content = new StringContent(body, Encoding.UTF8, "application/json"),
         };
+        // One per-request deadline for send + body (issue #424): restore
+        // PUTs pass CancellationToken.None from the caller, so this linked
+        // deadline is the only thing bounding their trickle either.
+        using var deadlineCts = CreateRequestDeadlineCts(ct);
         // ResponseHeadersRead: see GetLightsCoreAsync (issue #351).
-        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadlineCts.Token)
             .ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         // HTTP 200 is not success on the Hue bridge: a wrong app key or a
@@ -988,7 +1031,7 @@ public sealed class HueLightsClient(
         // below on purpose: an oversized body throws from the read itself
         // and must fail the call, never be swallowed here as a benign
         // non-JSON 200.
-        var json = await ReadBoundedBodyAsync(response, ct).ConfigureAwait(false);
+        var json = await ReadBoundedBodyAsync(response, deadlineCts.Token).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(json)) return;
         try
         {
@@ -1012,25 +1055,27 @@ public sealed class HueLightsClient(
     /// <c>ReadAsStreamAsync()</c> is load-bearing: the CancellationToken
     /// overload buffers the entire content into memory to honour the token,
     /// which would defeat the cap before the loop starts — <paramref name="ct"/>
-    /// (linked with <see cref="ResponseBodyReadTimeout"/> so a headers-first
-    /// response cannot trickle forever) is instead passed to our own
+    /// (the per-request deadline token, so a headers-first response cannot
+    /// trickle past the one shared window) is instead passed to our own
     /// clamped reads. One byte past the cap is read so a body of exactly
     /// the cap still passes while anything longer throws; the throw is a
     /// plain <see cref="InvalidOperationException"/> with a fixed message,
     /// which every caller collapses through the existing sanitized failure
-    /// reporting (issue #216).
+    /// reporting (issue #216). <paramref name="ct"/> is the per-request
+    /// deadline token from <see cref="CreateRequestDeadlineCts"/> (issue
+    /// #424): the deadline window started at request initiation and is
+    /// deliberately NOT restarted here — restarting it stacked a second
+    /// 5s on top of the send window (&asymp;9.9s/request).
     /// </summary>
     private static async Task<string> ReadBoundedBodyAsync(HttpResponseMessage response, CancellationToken ct)
     {
         var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
-        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        readCts.CancelAfter(ResponseBodyReadTimeout);
         var buffer = new byte[4096];
         using var body = new MemoryStream();
         while (body.Length <= MaxResponseBodyBytes)
         {
             var toRead = (int)Math.Min(buffer.Length, (long)MaxResponseBodyBytes + 1 - body.Length);
-            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), readCts.Token).ConfigureAwait(false);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
             if (read == 0) break;
             body.Write(buffer, 0, read);
         }
