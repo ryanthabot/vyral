@@ -708,15 +708,18 @@ public class YouTubeChatService : IYouTubeService, IDisposable
     /// Resolves the next poll interval from a <c>liveChat/messages</c> response (#460).
     /// Returns <paramref name="currentIntervalMs"/> unchanged when
     /// <c>pollingIntervalMillis</c> is absent or not a plain Int32 (string, float,
-    /// bool, out-of-range) — <see cref="JsonElement.TryGetInt32"/> never throws,
-    /// unlike the previous <c>GetInt32()</c> which dropped the whole batch.
+    /// bool, null, out-of-range). The ValueKind guard matters:
+    /// <see cref="JsonElement.TryGetInt32"/> itself throws for non-Number kinds,
+    /// so it is only called once the element is known to be a JSON number —
+    /// unlike the previous bare <c>GetInt32()</c> which dropped the whole batch.
     /// Valid values are clamped to [<see cref="MinPollingIntervalMs"/>,
     /// <see cref="MaxPollingIntervalMs"/>] so 0 cannot hot-loop and a negative
     /// cannot make <c>Task.Delay</c> throw in the poll loop.
     /// </summary>
     internal static int ResolvePollingIntervalMs(JsonElement root, int currentIntervalMs)
     {
-        if (!root.TryGetProperty("pollingIntervalMillis", out var intervalProp))
+        if (!root.TryGetProperty("pollingIntervalMillis", out var intervalProp) ||
+            intervalProp.ValueKind != JsonValueKind.Number)
         {
             return currentIntervalMs;
         }
