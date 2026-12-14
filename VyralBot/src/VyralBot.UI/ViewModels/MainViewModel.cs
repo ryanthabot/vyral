@@ -1175,21 +1175,6 @@ public partial class MainViewModel : ViewModelBase
     }
 
     [RelayCommand]
-    private void NavigateToTriggers()
-    {
-        _logger.LogInformation("User clicked: Navigate to Triggers");
-
-        // Check if setup is in progress and prompt user
-        if (!CheckSetupInProgress(out _))
-        {
-            return; // User cancelled navigation
-        }
-
-        // TODO: Navigate to triggers
-        Title = "Vyral - Triggers";
-    }
-
-    [RelayCommand]
     private async Task NavigateToChatAsync()
     {
         _logger.LogInformation("User clicked: Navigate to Chat");
@@ -1330,21 +1315,6 @@ public partial class MainViewModel : ViewModelBase
             _logger.LogError(ex, "Error navigating to automation");
             System.Diagnostics.Debug.WriteLine($"Error navigating to automation: {ex}");
         }
-    }
-
-    [RelayCommand]
-    private void NavigateToActions()
-    {
-        _logger.LogInformation("User clicked: Navigate to Actions");
-
-        // Check if setup is in progress and prompt user
-        if (!CheckSetupInProgress(out _))
-        {
-            return; // User cancelled navigation
-        }
-
-        // TODO: Navigate to actions
-        Title = "Vyral - Actions";
     }
 
     [RelayCommand]
