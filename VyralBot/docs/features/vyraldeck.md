@@ -31,20 +31,30 @@ through PIN pairing.
 - Push channels: `config` (layout changed on either side), `state` (a platform
   went live/offline via `IStreamLiveRegistry`, plus a deduped 20s pump for the
   context keys), `press_result`, `pong`, `error`.
-- **Broadcast/close bounds (issues #392, #402):** `BroadcastAsync` encodes the
-  payload to bytes once, then fans out concurrently with a per-client 2s
-  timeout covering both the send-lock (`_sendLock`) wait and the socket
-  send. A timeout or fault is logged (Warning) per client and the client is
+- **Broadcast/close bounds (issues #392, #402, #436):** `BroadcastAsync` encodes the
+  payload to bytes once, then fans out concurrently. Sends serialize per
+  client on its send lock (`_sendLock`); the lock wait and the actual socket
+  send are bounded separately at 2s each (`DeckClientConnection.SendRawAsync`):
+  a lock-wait timeout/cancellation only drops that broadcast's frame, while
+  the socket send gets a fresh 2s budget measured from lock acquisition —
+  concurrent broadcasts queueing behind a healthy slow send can no longer
+  consume the queued frame's budget and evict the healthy client (#436,
+  mirroring the `/audio-ws` #401 gate). An actual-send timeout or fault is
+  logged (Warning) per client and the client is
   evicted (removed from the set, socket aborted/disposed best-effort) so
   later broadcasts don't repay its timeout — the same shape as the
-  `/audio-ws` broadcast (#365/#380). `StopAsync` closes clients concurrently
+  `/audio-ws` broadcast (#365/#380). A failed actual send also condemns the
+  connection before releasing the lock, so broadcasts queued behind it
+  recheck and drop their frame instead of sending to the dead socket.
+  `StopAsync` closes clients concurrently
   and each close is bounded the same way (abort/dispose on timeout), so a
   stalled phone can no longer hang state pushes or shutdown. The remaining
   adjacent paths carry the same bounds (#402): direct per-connection sends
   (welcome, `press_result`, `pong`, `error`, `config_saved`)
   route through `SendDirectAsync` — the socket layer links the caller's
-  token with the per-send 2s timeout for every send, and a timeout/fault
-  logs per client and evicts (a caller-cancelled send still propagates as a
+  token with the per-phase 2s timeouts for every send, and an actual-send
+  timeout/fault
+  logs per client and evicts (a caller-cancelled actual send still propagates as a
   normal disconnect); unpair (`DisconnectDeviceAsync`) fans its closes out
   concurrently instead of awaiting them one by one; and `StopAsync` bounds
   the Kestrel host disposal itself at 5s (`DisposeAppBoundedAsync`, mirroring
@@ -151,5 +161,9 @@ reuses the socket and drops it on any failure so the next press reconnects.
   `Issue402DeckServerBoundedPathsTests.cs` (bounded host disposal with
   pending tracking, concurrent unpair closes, bounded direct sends);
   `Issue414DeckServerThrowingLoggerTests.cs` (throwing-logger guards on the
-  bounded disposal/direct-send/broadcast paths).
+  bounded disposal/direct-send/broadcast paths);
+  `Issue436DeckServerSendLockWaitTests.cs` (concurrent broadcasts: a queued
+  broadcast no longer evicts a slow-but-healthy client on lock-wait budget,
+  and a stalled client's actual-send timeout still evicts while the queued
+  broadcast drops its frame without a second send).
 - Mobile: `mobile/vyral_deck/test/widget_test.dart` (`flutter test`).

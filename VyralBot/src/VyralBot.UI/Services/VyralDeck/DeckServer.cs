@@ -899,12 +899,14 @@ public sealed class DeckServer : IDisposable
     /// config_saved replies — everything outside the broadcast fan-out),
     /// issue #402: the socket-layer send is bounded by
     /// <c>ClientSocketTimeout</c> regardless of the caller's token (see
-    /// <c>DeckClientConnection.SendRawAsync</c>); a timeout or fault here
-    /// logs per client and evicts the client (mirroring
+    /// <c>DeckClientConnection.SendRawAsync</c>); an actual-send timeout
+    /// or fault here logs per client and evicts the client (mirroring
     /// <see cref="BroadcastAsync"/> #392) instead of stalling the session's
     /// receive loop forever behind a phone that stopped reading. A
-    /// caller-cancelled send (session token / shutdown) still propagates
-    /// so the session loop takes its normal disconnect path.
+    /// caller-cancelled actual send (session token / shutdown) still
+    /// propagates so the session loop takes its normal disconnect path,
+    /// while a send-lock-wait timeout only drops the frame (#436) — the
+    /// holder's own bounded send is what judges the client.
     /// </summary>
     private async Task SendDirectAsync(DeckClientConnection client, object payload, CancellationToken ct)
     {
@@ -954,18 +956,28 @@ public sealed class DeckServer : IDisposable
 
         // Bounded per-client fan-out (issue #392, mirroring the
         // /audio-ws fix shape from #365/#380): each client's send gets
-        // its own timeout covering both the _sendLock wait and the
-        // socket send, and its own fault handling, so one stalled phone
+        // its own timeout and fault handling, so one stalled phone
         // neither blocks later clients in this broadcast nor hangs
-        // PushStateAsync (which awaits this) indefinitely. The token is
-        // captured from a source created for this send only — never
-        // shared across clients.
+        // PushStateAsync (which awaits this) indefinitely.
+        //
+        // The timeout budget is measured inside SendRawAsync from the
+        // moment the send lock is ACQUIRED, not from this broadcast's
+        // start (issue #436, mirroring the /audio-ws #401 gate fix):
+        // concurrent broadcasts queue on the client's send lock, and
+        // the previous shape — one CTS per client created here, covering
+        // lock wait + send — let a queued broadcast's budget expire
+        // mid-send and evicted a healthy client whose every send was
+        // inside the bound. The broadcast therefore passes
+        // CancellationToken.None; SendRawAsync bounds the lock wait
+        // separately (timeout there drops only this frame) and bounds
+        // the actual socket send with a fresh ClientSocketTimeout, so
+        // an OperationCanceledException reaching this catch is always
+        // an ACTUAL send timeout and eviction stays correct.
         var tasks = _clients.Keys.Select(async client =>
         {
-            using var sendCts = new CancellationTokenSource(ClientSocketTimeout);
             try
             {
-                await client.SendRawAsync(segment, sendCts.Token).ConfigureAwait(false);
+                await client.SendRawAsync(segment, CancellationToken.None).ConfigureAwait(false);
             }
             catch (OperationCanceledException ex)
             {
@@ -1001,9 +1013,10 @@ public sealed class DeckServer : IDisposable
         await Task.WhenAll(tasks).ConfigureAwait(false);
     }
 
-    // Evicts a client whose broadcast send timed out (on the send-lock
-    // wait or the socket send) or faulted (issue #392, following the
-    // /audio-ws eviction from #380): without this the dead socket stayed
+    // Evicts a client whose ACTUAL socket send timed out or faulted
+    // (issue #392, following the /audio-ws eviction from #380; a
+    // send-lock-wait timeout is not an eviction reason — it only drops
+    // that broadcast's frame, issue #436): without this the dead socket stayed
     // in the client set and every later broadcast paid the full timeout
     // for it again. Whoever wins the ConcurrentDictionary removal owns
     // the teardown, so concurrent broadcasts racing to evict the same
@@ -1217,6 +1230,13 @@ public sealed class DeckServer : IDisposable
         private readonly WebSocket _socket;
         private readonly SemaphoreSlim _sendLock = new(1, 1);
 
+        // Set (under _sendLock, before releasing it) when an ACTUAL
+        // socket send times out or faults (issue #436): senders queued
+        // on the lock then recheck after acquiring and drop their frame
+        // instead of sending to the condemned socket — regardless of
+        // whether the holder's caller has run its eviction yet.
+        private volatile bool _sendFailed;
+
         public DeckClientConnection(WebSocket socket, string token, string deviceName)
         {
             _socket = socket;
@@ -1236,34 +1256,83 @@ public sealed class DeckServer : IDisposable
 
         /// <summary>
         /// Sends already-encoded bytes (the broadcast path encodes once
-        /// per fan-out, issue #392). The caller's token is linked with the
-        /// per-send <c>ClientSocketTimeout</c> (issue #402) so EVERY send
-        /// path — broadcast, direct replies, welcome — is bounded at the
-        /// socket layer even when the caller passes an unbounded token
-        /// (e.g. a session RequestAborted that never fires for a phone
-        /// that stopped reading): the linked token bounds both the
-        /// send-lock wait and the socket send, so a lock held by a hung
-        /// send or a hung socket send times out here instead of queueing
-        /// unbounded.
+        /// per fan-out, issue #392) in two separately bounded phases
+        /// (issue #436, mirroring the /audio-ws #401 per-client gate):
+        ///
+        /// 1. Send-lock wait — bounded by the caller's token linked with
+        ///    <c>ClientSocketTimeout</c> (issue #402), but a timeout or
+        ///    cancellation HERE only drops this frame and returns: the
+        ///    client is healthy-or-not based on the lock HOLDER's send,
+        ///    never on another broadcast's queue time, so this method
+        ///    neither throws nor condemns the connection for waiting.
+        /// 2. Actual socket send — linked with a FRESH
+        ///    <c>ClientSocketTimeout</c> created only after the lock is
+        ///    acquired, so queue time never consumes the send budget.
+        ///    A timeout or fault here condemns the connection
+        ///    (<c>_sendFailed</c>, set before the lock is released) and
+        ///    propagates, so the caller evicts (#392/#402) — and senders
+        ///    queued behind this one recheck and drop their frame
+        ///    instead of paying a second stall on the dead socket.
+        ///
+        /// Every send path — broadcast, direct replies, welcome — goes
+        /// through these bounds even when the caller passes an unbounded
+        /// token (e.g. a session RequestAborted that never fires for a
+        /// phone that stopped reading).
         /// </summary>
         public async Task SendRawAsync(ArraySegment<byte> payload, CancellationToken ct)
         {
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            linkedCts.CancelAfter(ClientSocketTimeout);
-            var token = linkedCts.Token;
-            await _sendLock.WaitAsync(token).ConfigureAwait(false);
+            // Phase 1: bounded lock wait. A timeout/cancellation while
+            // queued drops only this frame (no throw, no condemnation):
+            // concurrent broadcasts routinely queue here behind a
+            // healthy slow send, and evicting on queue time permanently
+            // killed healthy clients (issue #436).
+            using (var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                waitCts.CancelAfter(ClientSocketTimeout);
+                try
+                {
+                    await _sendLock.WaitAsync(waitCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+
             try
             {
-                if (_socket.State != WebSocketState.Open)
+                // Post-acquire recheck (mirrors the /audio-ws #401
+                // membership/state recheck): if the holder's actual
+                // send condemned this connection, or the socket died
+                // while we queued, drop the frame instead of sending.
+                if (_sendFailed || _socket.State != WebSocketState.Open)
                 {
                     return;
                 }
 
-                await _socket.SendAsync(
-                    payload,
-                    WebSocketMessageType.Text,
-                    true,
-                    token).ConfigureAwait(false);
+                // Phase 2: the actual send, with a fresh budget measured
+                // from lock acquisition — never from the caller's start,
+                // so lock-wait time cannot make a healthy send time out.
+                using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                sendCts.CancelAfter(ClientSocketTimeout);
+                try
+                {
+                    await _socket.SendAsync(
+                        payload,
+                        WebSocketMessageType.Text,
+                        true,
+                        sendCts.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Condemn BEFORE the finally releases the lock, so
+                    // the next queued sender drops its frame at the
+                    // recheck above instead of sending to this socket
+                    // (and stalling again) before the holder's caller
+                    // gets to evict it.
+                    _sendFailed = true;
+                    throw;
+                }
             }
             finally
             {

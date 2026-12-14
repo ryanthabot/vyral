@@ -70,8 +70,12 @@ Client → server:
 ## Server send timeouts
 
 Every server send (broadcasts and direct replies alike) is bounded at 2s
-covering the send-lock wait and the socket send. If a client stops reading,
-the server may drop/evict that connection after the timeout instead of
+per phase: the send-lock wait and the actual socket send each get their
+own 2s budget, and the send budget is measured from when the lock is
+acquired. A frame that cannot get the lock within 2s is simply dropped
+(the connection stays up); only a client whose actual socket send times
+out or faults is evicted. So if a client stops reading, the server may
+drop/evict that connection after the timeout instead of
 blocking on it — the client should simply reconnect (the paired token is
 unchanged; no re-pairing is needed). The server also closes sessions on
 stop and on unpair; unpair closes are best-effort and concurrent, so a
