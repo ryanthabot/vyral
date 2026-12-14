@@ -1,4 +1,8 @@
 using System;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading.Tasks;
 using VyralBot.Core.Services.Security;
 using VyralBot.Integrations.Lights;
 using Xunit;
@@ -81,6 +85,31 @@ public class ReasonPhraseScrubbing432Tests
     public void Scrub_GluedValue_NeverOverSkips(string reason)
     {
         var result = ReasonPhraseScrubber.Scrub(reason);
+        Assert.DoesNotContain("SECRET_REASON_432", result, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("trailing", result);
+    }
+
+    [Theory]
+    // #430-required seam pin (duplicate-covered here): the webhook
+    // plain-text body fallback surfaces the body through
+    // ScrubDescription, so the #432 shapes must not leak there either.
+    [InlineData("upstream failed Authorization: token SECRET_REASON_432 trailing")]
+    [InlineData("upstream failed foo:access_token;bar SECRET_REASON_432 trailing")]
+    public async Task Webhook_PlainTextBody_432Shapes_AreScrubbed(string body)
+    {
+        const string webhookUrl = "https://example.com:8443/lights";
+        var handler = new RecordingHandler((_, _) => new HttpResponseMessage(
+            HttpStatusCode.InternalServerError)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "text/plain"),
+        });
+        var client = new WebhookLightsClient(
+            () => Task.FromResult((webhookUrl, (string?)null)), handler);
+
+        var result = await client.FlashAsync("#FF00AA", times: 1, intervalMs: 50);
+
+        Assert.StartsWith("❌", result);
+        Assert.Contains("500", result, StringComparison.Ordinal);
         Assert.DoesNotContain("SECRET_REASON_432", result, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("trailing", result);
     }
