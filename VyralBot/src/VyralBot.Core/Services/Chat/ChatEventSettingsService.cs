@@ -14,7 +14,13 @@ public class ChatEventSettingsService : IChatEventSettingsService
     private readonly IDataService _dataService;
     private readonly ILogger<ChatEventSettingsService> _logger;
     private readonly IEventBus _eventBus;
-    private readonly Dictionary<string, ChatEventSetting> _settingsCache;
+    // Issue #421: not readonly — invalidation swaps in a fresh dictionary
+    // (O(1) reference assignment) instead of clearing the old one inline,
+    // so the profile-switch thread never pays O(cache capacity). Every
+    // access to this field happens under _cacheLock, so the swap is atomic
+    // w.r.t. all readers/writers; the abandoned dictionary is left to the GC
+    // (entries are plain POCOs with nothing to dispose).
+    private Dictionary<string, ChatEventSetting> _settingsCache;
     private readonly SemaphoreSlim _cacheLock;
     private bool _isCacheLoaded;
     // Issue #395: bumped by every invalidation. A cache load stamped with
@@ -26,12 +32,15 @@ public class ChatEventSettingsService : IChatEventSettingsService
     // _cacheLock; -1 means "nothing loaded".
     private long _cacheGeneration;
     private long _loadedGeneration = -1;
-    // Issue #413: 1 while a cache LOAD (EnsureCacheLoadedAsync's fill,
-    // which holds _cacheLock across the data read) is in flight. Only a
-    // held load justifies queueing the deferred dictionary clear at switch
-    // time; a brief non-load holder (reader/save/delete section) does not —
-    // the generation bump alone is authoritative there (reads refuse to
-    // serve a stale-generation dictionary and reload, overwriting it).
+    // Issue #413/#421: count of cache LOADs (EnsureCacheLoadedAsync fills)
+    // in flight — incremented BEFORE the loader waits on _cacheLock and
+    // decremented after it releases, so a load that has acquired the lock
+    // but not yet started its fill, and a load still queued starting behind
+    // another holder, both read as > 0 at switch time. Only a counted load
+    // justifies queueing the deferred dictionary clear; a brief non-load
+    // holder (reader/save/delete section) does not — the generation bump
+    // alone is authoritative there (reads refuse to serve a
+    // stale-generation dictionary and reload, overwriting it).
     private int _cacheLoadInProgress;
 
     public ChatEventSettingsService(IDataService dataService, ILogger<ChatEventSettingsService> logger, IEventBus eventBus,
@@ -60,6 +69,10 @@ public class ChatEventSettingsService : IChatEventSettingsService
         // pre-switch fill and retries against the new profile), tries the
         // lock without waiting, and defers the dictionary clear to a
         // background task only when a load currently holds the lock.
+        // Issue #421: that immediate path is now also bounded — an O(1)
+        // dictionary swap logged after releasing the lock — and loads are
+        // counted before they wait on the lock, so a merely starting load
+        // queues the deferred clear too.
         switchCacheRegistry?.Register(InvalidateCache);
 
         _eventBus.SubscribeAsync<ProfileSwitchedEvent>(async e =>
@@ -86,11 +99,21 @@ public class ChatEventSettingsService : IChatEventSettingsService
             if (_isCacheLoaded && Volatile.Read(ref _loadedGeneration) == generation)
                 return;
 
-            await _cacheLock.WaitAsync();
-            // Issue #413: mark the load-hold before any await inside the
-            // lock so a concurrent switch can tell a held load apart from
-            // a brief reader/save section.
-            Volatile.Write(ref _cacheLoadInProgress, 1);
+            // Issue #421: count the load BEFORE waiting on the lock, so a
+            // concurrent switch can tell a starting/queued (or just
+            // acquiring) load apart from a brief reader/save section. On
+            // failure to acquire, un-count and rethrow.
+            Interlocked.Increment(ref _cacheLoadInProgress);
+            try
+            {
+                await _cacheLock.WaitAsync();
+            }
+            catch
+            {
+                Interlocked.Decrement(ref _cacheLoadInProgress);
+                throw;
+            }
+
             try
             {
                 generation = Volatile.Read(ref _cacheGeneration);
@@ -107,17 +130,21 @@ public class ChatEventSettingsService : IChatEventSettingsService
                 if (Volatile.Read(ref _cacheGeneration) != generation)
                     continue;
 
-                _settingsCache.Clear();
-
+                // Issue #421: fill a fresh dictionary and swap it in (still
+                // under the lock) instead of clearing the previous
+                // dictionary inline — same O(1) abandon-the-old-one shape
+                // as the switch-path clear.
+                var freshCache = new Dictionary<string, ChatEventSetting>();
                 foreach (var setting in allSettings)
                 {
                     var key = GetCacheKey(setting.Platform, setting.EventType);
-                    _settingsCache[key] = setting;
+                    freshCache[key] = setting;
                 }
+                _settingsCache = freshCache;
 
                 _loadedGeneration = generation;
                 _isCacheLoaded = true;
-                _logger.LogInformation("Loaded {Count} chat event settings into cache", _settingsCache.Count);
+                _logger.LogInformation("Loaded {Count} chat event settings into cache", freshCache.Count);
                 return;
             }
             catch (Exception ex)
@@ -127,8 +154,8 @@ public class ChatEventSettingsService : IChatEventSettingsService
             }
             finally
             {
-                Volatile.Write(ref _cacheLoadInProgress, 0);
                 _cacheLock.Release();
+                Interlocked.Decrement(ref _cacheLoadInProgress);
             }
         }
     }
@@ -279,10 +306,14 @@ public class ChatEventSettingsService : IChatEventSettingsService
     /// in-flight cache load must not stall <c>SwitchProfileAsync</c>).
     /// The generation bump is immediate and authoritative: in-flight
     /// fills discard themselves and reads reload. When the lock is free
-    /// the dictionary clears right here; otherwise the clear is deferred
-    /// to a background task that takes the lock when the holder releases
-    /// it — but only when a cache load actually held the lock (issue
-    /// #413, tracked via _cacheLoadInProgress). When a brief non-load
+    /// the dictionary is swapped out right here (issue #421: an O(1)
+    /// reference assignment in <see cref="ClearCacheLocked"/>, logged only
+    /// after the lock is released, so neither cache size nor a contended
+    /// log sink can stall the switch thread); otherwise the clear is
+    /// deferred to a background task that takes the lock when the holder
+    /// releases it — but only when a cache load is in flight (issue #413,
+    /// tracked via _cacheLoadInProgress, which since #421 also counts a
+    /// load that is merely starting/queued). When a brief non-load
     /// section holds it, no clear is queued: the generation bump alone
     /// makes every read reload (overwriting the stale dictionary), and a
     /// queued clear could otherwise land after that reload and wipe the
@@ -294,7 +325,7 @@ public class ChatEventSettingsService : IChatEventSettingsService
 
         if (!_cacheLock.Wait(TimeSpan.Zero))
         {
-            if (Volatile.Read(ref _cacheLoadInProgress) == 1)
+            if (Volatile.Read(ref _cacheLoadInProgress) > 0)
             {
                 _ = Task.Run(DeferredInvalidateCache);
             }
@@ -304,12 +335,13 @@ public class ChatEventSettingsService : IChatEventSettingsService
         try
         {
             ClearCacheLocked();
-            _logger.LogInformation("Chat event settings cache invalidated");
         }
         finally
         {
             _cacheLock.Release();
         }
+
+        _logger.LogInformation("Chat event settings cache invalidated");
     }
 
     private void DeferredInvalidateCache()
@@ -344,10 +376,18 @@ public class ChatEventSettingsService : IChatEventSettingsService
         }
     }
 
-    /// <summary>Caller must hold <see cref="_cacheLock"/>.</summary>
+    /// <summary>
+    /// Caller must hold <see cref="_cacheLock"/>. Issue #421: swap in a
+    /// fresh dictionary rather than clearing the old one in place — an
+    /// O(1) reference assignment no matter how large the cache has grown,
+    /// leaving the abandoned dictionary to the GC. On the switch thread
+    /// this keeps the immediate clear bounded; generation semantics are
+    /// unchanged (the stale generation is what stops the old rows being
+    /// served, and <see cref="_loadedGeneration"/> = -1 marks not-loaded).
+    /// </summary>
     private void ClearCacheLocked()
     {
-        _settingsCache.Clear();
+        _settingsCache = new Dictionary<string, ChatEventSetting>();
         _isCacheLoaded = false;
         _loadedGeneration = -1;
     }
