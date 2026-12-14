@@ -18,6 +18,7 @@ using System.IO;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 
 namespace VyralBot.UI.ViewModels;
 
@@ -95,6 +96,19 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
 
     [ObservableProperty]
     private string? _statusMessage;
+
+    // #504: bumped whenever a new status message is shown. A delayed clear
+    // only clears while the generation it captured is still current, so an
+    // earlier save's pending clear cannot erase a later save's message.
+    private int _statusGeneration;
+
+    partial void OnStatusMessageChanged(string? value)
+    {
+        if (value is not null)
+        {
+            Interlocked.Increment(ref _statusGeneration);
+        }
+    }
 
     [ObservableProperty]
     private bool _showDeleteConfirmation;
@@ -2162,8 +2176,17 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
 
     private async Task ClearStatusAfterDelayAsync()
     {
+        // #504: stamp this clear with a fresh generation. Incrementing here
+        // (not only in OnStatusMessageChanged) matters when a later save sets
+        // the SAME message text: the property setter is then a no-op and no
+        // change hook fires, but this save must still supersede any earlier
+        // save's pending clear.
+        var generation = Interlocked.Increment(ref _statusGeneration);
         await Task.Delay(2000);
-        StatusMessage = null;
+        if (Volatile.Read(ref _statusGeneration) == generation)
+        {
+            StatusMessage = null;
+        }
     }
 
     /// <summary>
