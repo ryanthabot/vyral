@@ -304,6 +304,53 @@ public class RestreamWave3RegressionTests
     }
 
     [Fact]
+    public void Mask_CommandLineWithBareQuoteKey_NeverContainsRawOrEscapedKey()
+    {
+        // Issue #446 follow-on: a bare-quote key is emitted by BuildCommandLine
+        // only in escaped form (abc"def appears as abc\"def), so Mask must
+        // strip the Escape(...) forms too or the secret reaches the log.
+        const string key = "abc\"def12345";
+        var destinations = new[]
+        {
+            Destination("rtmp://live.twitch.tv/app", key, id: "a"),
+        };
+
+        var commandLine = RestreamArgumentBuilder.BuildCommandLine(Source(), destinations);
+        // Precondition: the raw command line really carries the escaped form.
+        Assert.Contains(RestreamArgumentBuilder.Escape("rtmp://live.twitch.tv/app/" + key), commandLine, StringComparison.Ordinal);
+
+        var masked = RestreamArgumentBuilder.Mask("ffmpeg " + commandLine, destinations);
+
+        Assert.DoesNotContain(key, masked, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(RestreamArgumentBuilder.Escape(key), masked, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(RestreamArgumentBuilder.Escape("rtmp://live.twitch.tv/app/" + key), masked, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("abc\\\"def12345", masked, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("rtmp://live.twitch.tv/app/***", masked, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Mask_KeylessEmbeddedUrlWithBareQuote_HidesRawAndEscapedKey()
+    {
+        // Same leak through the key-less branch: the secret lives inside the
+        // server URL, which appears in the command line only escaped.
+        const string server = "rtmp://ingest.example.tv/app/abc\"def12345";
+        var destinations = new[]
+        {
+            Destination(server, "", id: "a"),
+        };
+
+        var commandLine = RestreamArgumentBuilder.BuildCommandLine(Source(), destinations);
+        Assert.Contains(RestreamArgumentBuilder.Escape(server), commandLine, StringComparison.Ordinal);
+
+        var masked = RestreamArgumentBuilder.Mask("ffmpeg " + commandLine, destinations);
+
+        Assert.DoesNotContain("abc\"def12345", masked, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(RestreamArgumentBuilder.Escape(server), masked, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("abc\\\"def12345", masked, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("rtmp://ingest.example.tv/***", masked, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void Mask_ErrorLineWithFullPublishUrl_MasksKeyButKeepsHost()
     {
         // The classic FFmpeg failure: the error names the full publish URL.

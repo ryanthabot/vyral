@@ -225,7 +225,10 @@ public static class RestreamArgumentBuilder
     /// <summary>
     /// Replaces every stream key (and any full URL embedding one) with a masked
     /// form. Applied to everything the engine logs or surfaces — FFmpeg error
-    /// lines contain full RTMP URLs including the key.
+    /// lines contain full RTMP URLs including the key. The command-line form
+    /// is <see cref="Escape(string)"/>-quoted, so the escaped forms are masked
+    /// too; matching only the raw key/URL would leave a quoted key (e.g.
+    /// <c>abc"def</c>, emitted as <c>abc\"def</c>) readable in the log.
     /// </summary>
     public static string Mask(string text, IReadOnlyList<RestreamDestination> destinations)
     {
@@ -242,9 +245,11 @@ public static class RestreamArgumentBuilder
                     && Uri.TryCreate(trimmedServer, UriKind.Absolute, out var embedded)
                     && !string.IsNullOrEmpty(embedded.Authority))
                 {
+                    var maskedServer = $"{embedded.Scheme}://{embedded.Authority}/***";
+                    text = text.Replace(Escape(trimmedServer), maskedServer, StringComparison.OrdinalIgnoreCase);
                     text = text.Replace(
                         trimmedServer,
-                        $"{embedded.Scheme}://{embedded.Authority}/***",
+                        maskedServer,
                         StringComparison.OrdinalIgnoreCase);
                 }
 
@@ -252,9 +257,12 @@ public static class RestreamArgumentBuilder
             }
 
             var full = DestinationUrl(destination);
-            text = text.Replace(full, destination.ServerUrl.Trim().TrimEnd('/') + "/***", StringComparison.OrdinalIgnoreCase);
+            var maskedFull = destination.ServerUrl.Trim().TrimEnd('/') + "/***";
+            text = text.Replace(Escape(full), maskedFull, StringComparison.OrdinalIgnoreCase);
+            text = text.Replace(full, maskedFull, StringComparison.OrdinalIgnoreCase);
             if (key.Length > 4)
             {
+                text = text.Replace(Escape(key), "***", StringComparison.OrdinalIgnoreCase);
                 text = text.Replace(key, "***", StringComparison.OrdinalIgnoreCase);
             }
         }
