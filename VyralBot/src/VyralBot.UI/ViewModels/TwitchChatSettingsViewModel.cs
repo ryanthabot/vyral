@@ -2,6 +2,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using System.Threading;
 using System.Threading.Tasks;
 using VyralBot.Core.Services.Chat;
 using VyralBot.Core.Services.EventBus;
@@ -28,6 +29,19 @@ public partial class TwitchChatSettingsViewModel : ViewModelBase
 
     [ObservableProperty]
     private string _status = "";
+
+    // #510: bumped whenever a new status message is shown. A delayed clear
+    // only clears while the generation it captured is still current, so an
+    // earlier save's pending clear cannot erase a later save's message early.
+    private int _statusGeneration;
+
+    partial void OnStatusChanged(string value)
+    {
+        if (!string.IsNullOrEmpty(value))
+        {
+            Interlocked.Increment(ref _statusGeneration);
+        }
+    }
 
     // Follow Event Settings
     [ObservableProperty]
@@ -489,13 +503,27 @@ public partial class TwitchChatSettingsViewModel : ViewModelBase
 
             _logger.LogInformation("Twitch chat event settings saved successfully");
             Status = "Settings saved!";
-            await Task.Delay(2000);
-            Status = "";
+            await ClearStatusAfterDelayAsync();
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to save Twitch chat event settings");
             Status = "Failed to save settings";
+        }
+    }
+
+    private async Task ClearStatusAfterDelayAsync()
+    {
+        // #510: stamp this clear with a fresh generation. Incrementing here
+        // (not only in OnStatusChanged) matters when a later save sets the
+        // SAME message text: the property setter is then a no-op and no
+        // change hook fires, but this save must still supersede any earlier
+        // save's pending clear.
+        var generation = Interlocked.Increment(ref _statusGeneration);
+        await Task.Delay(2000);
+        if (Volatile.Read(ref _statusGeneration) == generation)
+        {
+            Status = "";
         }
     }
 }
