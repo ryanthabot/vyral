@@ -248,6 +248,19 @@ retries the credit — so the reward is never lost behind a row claiming it
 was already applied. Pinned by
 `tests/VyralBot.UI.Tests/Issue466DiscardedCreditFailureTests.cs`.
 
+**Follow-ups (issue #499).** The gamble payout-fails/refund-succeeds branch
+is pinned (stake restored exactly once, chat reports the payout failure
+instead of a win, `Warning` rather than `Critical` — `Critical` stays reserved
+for payout *and* refund both failing). For `SocialGoalService`, the inverse
+fault is now covered too: if the currency credit lands but persisting
+`RewardApplied=true` throws, the credit is marked in memory *before* the save
+(and the completion row is re-read under a serialization gate, so concurrent
+evaluations cannot both credit); the failed save is CRITICAL-logged and the
+next evaluation retries only the save and the single completion announcement —
+never the credit. The mark is dropped once the save succeeds; its known limit
+is a process restart between credit and successful save. Pinned by
+`tests/VyralBot.UI.Tests/Issue499PayoutRefundAndSocialGoalSaveRetryTests.cs`.
+
 ## Watchtime behavior
 
 - Accrual is per `(username, platform)` row; Discord **never** accrues
