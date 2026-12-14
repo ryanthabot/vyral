@@ -1,0 +1,9 @@
+=== Full suite (post-fix rerun) ===
+Passed!  - Failed:     0, Passed:  3844, Skipped:     3, Total:  3847, Duration: 7 m 19 s - VyralBot.UI.Tests.dll (net10.0)
+
+=== Throwing-logger probes (post-fix): Passed: 4, Failed: 0 (TimeoutReap + CleanReap + 2x #406) ===
+
+=== Pre-fix reproduction ===
+Failed: 2, Passed: 2 -- CleanReap_ThrowingLogger_DoesNotFaultReap_SettledEntryPruned [FAIL]; TimeoutReap_ThrowingLogger_DoesNotFaultReap_EntryRetained [FAIL]; System.InvalidOperationException : throwing logger fault on reap log (tests #406/#418) escaping ReapPendingHostDisposalAsync
+
+=== Issue266 AppDocs pin tests (post-fix): Passed: 37, Failed: 0 ===
