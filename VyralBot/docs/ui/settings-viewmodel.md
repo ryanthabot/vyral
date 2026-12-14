@@ -37,6 +37,18 @@ Manages profile settings, PIN security, and exposes sub-ViewModels for web serve
   empty-successor event (issue #457 service contract), covered end-to-end
   by `Issue470DeleteCurrentProfileViewModelPathTests`.
 
+## Profile export (issue #472)
+- `ExportProfileCommand` picks the destination with the shared
+  `ProfileBackupExport.ChooseExportPath` save dialog (defaults to
+  `MyDocuments\<name>_backup.zip`; cancelling is a silent no-op), shows the
+  shared DPAPI credentials warning (`ProfileBackupExport.ConfirmExportIncludesCredentials`,
+  "Export anyway?" — declining writes nothing), then calls
+  `IProfileService.ExportProfileAsync` and reports the final path in
+  `StatusMessage`. The same helper backs Data Management's Export Profile
+  Backup so the two paths cannot drift; internal
+  `ExportPathChooserOverride`/`ExportCredentialsWarningOverride` seams exist
+  for tests (covered by `Issue472SettingsExportDialogTests`).
+
 ## Lifecycle
 - Implements `IDisposable`: `Dispose` stops the Viewer Hub pending-codes
   30s poller (`ViewerHubViewModel.Cleanup`) — the poller otherwise outlives

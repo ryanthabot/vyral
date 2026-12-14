@@ -330,6 +330,15 @@ public partial class DataManagementViewModel : ViewModelBase
         }
     }
 
+    /// <summary>
+    /// Test seams (issue #472): replace the modal save-file dialog / DPAPI
+    /// credentials warning when set. Null (production) keeps
+    /// <see cref="ProfileBackupExport"/>.
+    /// </summary>
+    internal Func<string, string?>? ExportPathChooserOverride { get; set; }
+
+    internal Func<bool>? ExportCredentialsWarningOverride { get; set; }
+
     [RelayCommand]
     private async Task ExportBackupAsync()
     {
@@ -337,39 +346,26 @@ public partial class DataManagementViewModel : ViewModelBase
         {
             var profile = await _profileService.GetCurrentProfileAsync();
 
-            var dialog = new Microsoft.Win32.SaveFileDialog
-            {
-                Title = "Export profile backup",
-                Filter = "Profile backup (*.zip)|*.zip",
-                FileName = $"{profile.Name}_backup.zip",
-                InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
-            };
-
-            if (dialog.ShowDialog() != true)
+            // Issue #472: shared with the Settings profile export so the save
+            // dialog + DPAPI credentials warning cannot drift between paths.
+            // Cancelling either prompt is a silent no-op.
+            var exportPath = ExportPathChooserOverride is not null
+                ? ExportPathChooserOverride(profile.Name)
+                : ProfileBackupExport.ChooseExportPath(profile.Name);
+            if (exportPath is null)
             {
                 return;
             }
 
-            // The backup includes the profile's credentials folder. Platform tokens
-            // are encrypted with Windows DPAPI bound to THIS PC + user, so they
-            // cannot be restored on another machine (or another Windows account) —
-            // platforms must be reconnected there. Warn before writing the ZIP so
-            // users don't discover this only after data loss.
-            var warningConfirmed = System.Windows.MessageBox.Show(
-                "The backup includes saved platform logins, encrypted so they only work on this PC and this Windows user.\n\n" +
-                "On another PC (or Windows account) you will need to reconnect Twitch, Kick, YouTube and Discord after importing.\n\n" +
-                "Export anyway?",
-                "Credentials in backup",
-                System.Windows.MessageBoxButton.YesNo,
-                System.Windows.MessageBoxImage.Warning);
-
-            if (warningConfirmed != System.Windows.MessageBoxResult.Yes)
+            var warningConfirmed = ExportCredentialsWarningOverride?.Invoke()
+                ?? ProfileBackupExport.ConfirmExportIncludesCredentials();
+            if (!warningConfirmed)
             {
                 return;
             }
 
             IsBusy = true;
-            var resultPath = await _profileService.ExportProfileAsync(profile.Name, dialog.FileName);
+            var resultPath = await _profileService.ExportProfileAsync(profile.Name, exportPath);
             StatusMessage = $"Profile exported to {resultPath}. Note: saved logins in this backup only work on this PC — reconnect platforms after importing elsewhere.";
             _logger.LogInformation("Profile {Profile} exported from Data Management to {Path}", profile.Name, resultPath);
         }
