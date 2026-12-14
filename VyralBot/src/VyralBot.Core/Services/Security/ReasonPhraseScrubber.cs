@@ -1845,18 +1845,12 @@ public static class ReasonPhraseScrubber
             return token; // scheme URLs are already scrubbed by ScrubUrlTokens
 
         // Encoded '@' ("%40" up to quadruple, issue #369) is the
-        // userinfo delimiter exactly like the literal '@'.
-        int at = token.IndexOf('@');
-        int atLength = at >= 0 ? 1 : 0;
-        foreach (var (form, length) in new[] { ("%40", 3), ("%2540", 5), ("%252540", 7), ("%25252540", 9) })
-        {
-            int candidate = token.IndexOf(form, StringComparison.OrdinalIgnoreCase);
-            if (candidate >= 0 && (at < 0 || candidate < at))
-            {
-                at = candidate;
-                atLength = length;
-            }
-        }
+        // userinfo delimiter exactly like the literal '@'. The LAST
+        // '@' form wins (issue #431), mirroring LastEncodedAt in the
+        // URL form (RedactUrlToken): an encoded '@' inside the password
+        // ("user:%40CRED@host") must not win over the real delimiter,
+        // or the remainder of the password leaks into the suffix.
+        var (at, atLength) = LastEncodedAt(token, 0, token.Length);
 
         if (at < 0)
             return token;

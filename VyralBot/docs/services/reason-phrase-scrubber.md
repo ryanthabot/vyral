@@ -20,7 +20,9 @@ multi-encoded `?`/`#`/`@` delimiters and `\uXXXX` escapes added by
 issue #369; quadruple-encoded backslash (`%5C`) letter budget
 corrected by issue #383; continuation re-arm narrowed to run/wrapped
 shapes by issue #372 and extended to bare sensitive key names and
-non-final bare-tail segments by issue #432).
+non-final bare-tail segments by issue #432; bare-userinfo delimiter
+picks the last '@' so an encoded '@' inside the password cannot leak
+it, issue #431).
 
 ## Overview
 
@@ -356,6 +358,19 @@ trailing-delimiter pin (`Authorization: token; expired` keeps
 acceptance carve-out for consumed tokens that are themselves a
 sensitive key name.
 
+Issue #431: bare-userinfo stripping (`StripBareUserInfo`) picks the
+LAST '@' form (literal or `%40`…`%25252540`) as the delimiter,
+mirroring `LastEncodedAt` in the URL form, instead of the earliest.
+Previously an encoded '@' inside the password won over the real
+delimiter — `user:%40CRED@host` (password `%40CRED`) scrubbed to
+`CRED@host`, leaking the full password — and the same applied to the
+`%2540`/`%252540`/`%25252540` rungs and to encoded delimiters after
+an encoded-'@' password prefix. The colon guard is unchanged, so
+benign encoded-'@' words with no userinfo colon (`Bad%40Request`,
+`user%40host`) still pass through byte-identical. The
+`ScrubDescription` path delegates to `Scrub`, so it is pinned by the
+same cases.
+
 ## Callers
 
 | Caller | Echo |
@@ -536,6 +551,12 @@ while literal raw text mentioning the property is not.
   quintuple-encoded backslash forms pinned unchanged (the corrected
   budget: at most four percent passes plus the unicode pass within
   five operations total, mirroring the #307 bound).
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing431Tests.cs` — #431
+  regression tests: an encoded '@' (`%40`…`%25252540`) inside the bare
+  password before the real delimiter no longer leaks the password in
+  `Scrub` or `ScrubDescription` (host suffix and trailing benign words
+  kept), sole encoded/literal delimiters as controls, and benign
+  encoded-'@' words with no userinfo colon pinned unchanged.
 - `tests/VyralBot.UI.Tests/StreamEffectFollowUp249Tests.cs` — #249 lights
   tests driven through the webhook handler seam and the adapter's throwing
   client fake (credential-bearing transport/status/body/reason-phrase
