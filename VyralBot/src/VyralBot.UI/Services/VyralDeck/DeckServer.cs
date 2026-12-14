@@ -404,9 +404,16 @@ public sealed class DeckServer : IDisposable
 
     private async Task<bool> DisposeAppBoundedAsync(WebApplication app, int port, long stopDeadline)
     {
-        var disposalTask = app.DisposeAsync().AsTask();
+        Task? disposalTask = null;
         try
         {
+            // Creation inside the try (issue #461, mirroring WebServer
+            // #433/#453): a synchronous throw from DisposeAsync is then
+            // caught below as a settled faulted disposal instead of
+            // escaping the method — escaping faulted StopAsync before
+            // its cleanup (CTS/app clearing, the honest stopped/pending
+            // line) and left the fault unlogged and untracked.
+            disposalTask = app.DisposeAsync().AsTask();
             await disposalTask.WaitAsync(RemainingStopBudget(stopDeadline)).ConfigureAwait(false);
             return true;
         }
@@ -416,7 +423,13 @@ public sealed class DeckServer : IDisposable
             // retained per timeout semantics even if the logger throws, and
             // the warning itself is guarded so a logging fault can never
             // fault StopAsync cleanup (same class as WebServer #377/#398).
-            TrackPendingDisposal(disposalTask, port);
+            // A null task means creation itself threw the timeout before
+            // any disposal existed to track (issue #461).
+            if (disposalTask != null)
+            {
+                TrackPendingDisposal(disposalTask, port);
+            }
+
             try
             {
                 _logger.LogWarning(
