@@ -472,7 +472,38 @@ public class ProfileService : IProfileService
             ? destinationPath
             : Path.Combine(destinationPath, $"{profileName}_{DateTime.Now:yyyyMMdd_HHmmss}.zip");
 
-        ZipFile.CreateFromDirectory(profilePath, zipPath);
+        // ZipFile.CreateFromDirectory throws IOException when the destination
+        // file already exists, so a re-export to the same chosen path (the
+        // SaveFileDialog default, or overwriting an earlier backup) used to
+        // fail even though the user confirmed the dialog's overwrite prompt.
+        // Create the archive at a temp path in the same directory, then
+        // replace the destination — a failed creation leaves any previous
+        // backup untouched instead of destroying it.
+        var fullZipPath = Path.GetFullPath(zipPath);
+        var destinationDirectory = Path.GetDirectoryName(fullZipPath)!;
+        Directory.CreateDirectory(destinationDirectory);
+        var tempPath = Path.Combine(destinationDirectory,
+            $".{Path.GetFileName(fullZipPath)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            ZipFile.CreateFromDirectory(profilePath, tempPath);
+            File.Move(tempPath, fullZipPath, overwrite: true);
+        }
+        finally
+        {
+            // Best-effort cleanup: after a successful Move the temp path no
+            // longer exists; after a failed create it may be a partial file.
+            // Never let cleanup mask the export outcome.
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
 
         _logger.LogInformation("Exported profile {ProfileName} to {ZipPath}", profileName, zipPath);
 

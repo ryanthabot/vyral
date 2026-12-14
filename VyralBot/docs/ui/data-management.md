@@ -17,7 +17,9 @@ cleanup/backup/maintenance actions for the current profile.
 - **Clear Chat History / Event History / Workflow Runs** — delete the current
   profile's history rows (confirm dialog first), then refresh the inventory.
 - **Compact Database** — SQLite `VACUUM` via `IDataService.CompactDatabaseAsync()`.
-- **Export Profile Backup** — `SaveFileDialog` (zip) → `IProfileService.ExportProfileAsync`.
+- **Export Profile Backup** — shared `ProfileBackupExport` helper (`SaveFileDialog`
+  defaulting to `MyDocuments\<name>_backup.zip`, same helper as Settings → Profile
+  Management export since issue #472) → `IProfileService.ExportProfileAsync`.
   Warns first that DPAPI-wrapped logins in the backup only work on the exporting PC.
 - **Import Profile Backup** — `OpenFileDialog` (zip) → `IProfileService.ImportProfileAsync`
   (wave-9: this was previously service-level only with no UI caller). The service
