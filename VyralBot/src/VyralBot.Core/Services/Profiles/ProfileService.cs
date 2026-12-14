@@ -31,10 +31,10 @@ public class ProfileService : IProfileService
         _eventBus = eventBus;
         _switchCacheRegistry = switchCacheRegistry;
 
-        // Deterministic portable root: "appdata" next to the exe when writable,
-        // else %LOCALAPPDATA%\VyralBot. The old fixed-walk heuristic produced a
-        // different (sometimes uncreatable — e.g. C:\Users\appdata) location
-        // for every install depth and crashed first launch on other machines.
+        // Deterministic data root: %LOCALAPPDATA%\VyralBot (AppDataRoot.GetRoot) —
+        // stable regardless of where the exe sits. The old fixed-walk heuristic
+        // produced a different (sometimes uncreatable — e.g. C:\Users\appdata)
+        // location for every install depth and crashed first launch elsewhere.
         var portableDataPath = AppDataRoot.GetRoot();
         AppDataRoot.MigrateLegacyData(_logger, portableDataPath);
 

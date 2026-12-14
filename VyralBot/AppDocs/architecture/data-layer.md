@@ -43,9 +43,9 @@ There is no connection string swap, no per-call parameter — the swap happens i
 
 ### Schema creation and migration
 
-`DapperDataService.EnsureDatabaseCreatedAsync()` (`DapperDataService.cs:3390+`) creates **50 tables** with `CREATE TABLE IF NOT EXISTS` — Platforms, DiscordBots, Configs, Triggers, Actions, EventLogs, WebServerSettings, WebhookSubscriptions, ChatMessages, ChatEventSettings, AutoReplyRules, EventStatistics, the Currency family (settings, user currency, transactions, rewards, redemptions, linked accounts, streaks, loyalty tiers, game settings, perks, boosts, auctions, auction bids, bank accounts), Giveaways + entries, Polls + votes, UserWatchtime, Variables, Commands, CommandCooldowns, Quotes, Workflows + WorkflowExecutions, moderation tables and more — plus 88 indexes. It runs at startup on the profile-aware service.
+`DapperDataService.EnsureDatabaseCreatedAsync()` (`DapperDataService.cs:3556+`) creates **50 tables** with `CREATE TABLE IF NOT EXISTS` — Platforms, DiscordBots, Configs, Triggers, Actions, EventLogs, WebServerSettings, WebhookSubscriptions, ChatMessages, ChatEventSettings, AutoReplyRules, EventStatistics, the Currency family (settings, user currency, transactions, rewards, redemptions, linked accounts, streaks, loyalty tiers, game settings, perks, boosts, auctions, auction bids, bank accounts), Giveaways + entries, Polls + votes, UserWatchtime, Variables, Commands, CommandCooldowns, Quotes, Workflows + WorkflowExecutions, moderation tables and more — plus 88 indexes. It runs at startup on the profile-aware service.
 
-There is no migration framework. Column additions are handled inline: `pragma_table_info` checks followed by `ALTER TABLE ADD COLUMN` (for example the per-platform chat-enabled flags, `DapperDataService.cs:3434+`). Adding a column means editing this method; there is no version table.
+There is no migration framework. Column additions are handled inline: `pragma_table_info` checks followed by `ALTER TABLE ADD COLUMN` (for example the per-platform chat-enabled flags, `DapperDataService.cs:3600+`). Adding a column means editing this method; there is no version table.
 
 ### What lives where
 
@@ -62,7 +62,7 @@ There is no migration framework. Column additions are handled inline: `pragma_ta
 | ngrok auth token | `<profile>/ngrok_credentials.json` | Plaintext JSON, *outside* the DB, written only by the ngrok wizard |
 | Twitch OAuth client id/secret | `<profile>/twitch_credentials.json` | Plaintext JSON |
 
-The on-disk layout is fully portable — no registry, no `%APPDATA%`; deleting `appdata/` is a complete reset. `ProfileService` resolves the app root by walking six directories up from the exe (`src/VyralBot.UI/bin/Debug/net10.0-windows` → repo root) and falls back to the exe directory for published builds.
+The data root is `%LOCALAPPDATA%\VyralBot`: `AppDataRoot.GetRoot()` (`AppDataRoot.cs:16-18`) resolves it deterministically, independent of where the exe sits, and `ProfileService`'s constructor (`ProfileService.cs:27-48`) adopts data from the legacy `appdata/` layouts (next to the exe, or the old fixed-walk locations) once via `AppDataRoot.MigrateLegacyData` when the root is still empty. Deleting `%LOCALAPPDATA%\VyralBot` is a complete reset; there is no registry use.
 
 ### `Configs` keys actually used
 
@@ -95,7 +95,7 @@ For the full table-by-table reference see [Database Reference](../reference/data
 | File | Role |
 |---|---|
 | [IDataService.cs](../../src/VyralBot.Data/IDataService.cs) | The facade interface |
-| [DapperDataService.cs](../../src/VyralBot.Data/DapperDataService.cs) | The repository and schema (table creation starts at line ~2099) |
+| [DapperDataService.cs](../../src/VyralBot.Data/DapperDataService.cs) | The repository and schema (`EnsureDatabaseCreatedAsync` starts at DapperDataService.cs:3556) |
 | [ProfileAwareDataService.cs](../../src/VyralBot.UI/Services/ProfileAwareDataService.cs) | The decorator — short and worth reading in full |
 | [ProfileService.cs](../../src/VyralBot.Core/Services/Profiles/ProfileService.cs) | appdata layout, current-profile file, profile CRUD/switch |
 | [WebServerEntities.cs](../../src/VyralBot.Data/Entities/WebServerEntities.cs) | Example entities (`WebServerSettings`, `WebhookSubscription`) |
@@ -104,21 +104,27 @@ For the full table-by-table reference see [Database Reference](../reference/data
 The heart of the whole layer — every call re-resolves the profile:
 
 ```csharp
-// ProfileAwareDataService.cs
+// ProfileAwareDataService.cs:36-80 (trimmed — lock body condensed)
 private DapperDataService GetCurrentService()
 {
-    var profileName = _profileService.GetCurrentProfileName() ?? "temp";
-
-    // If profile changed, recreate the service with new database path
-    if (_currentService == null || _currentProfileName != profileName)
+    while (true)
     {
-        _currentProfileName = profileName;
-        var profileDataPath = _profileService.GetProfileDataPath(profileName);
-        Directory.CreateDirectory(profileDataPath);
-        var dbPath = Path.Combine(profileDataPath, "vyralbot.db");
-        _currentService = new DapperDataService($"Data Source={dbPath}", _logger);
+        var profileName = _profileService.GetCurrentProfileName() ?? "temp";
+
+        // Fast path: lock-free, and only an exact (name, service) pair match.
+        var snapshot = _snapshot;
+        if (snapshot != null && snapshot.ProfileName == profileName)
+            return snapshot.Service;
+
+        lock (_sync)
+        {
+            // Re-resolve the name under the lock, construct the new service
+            // completely BEFORE publishing anything, then publish the pair
+            // as one volatile snapshot only if that profile is still current.
+            // …
+        }
+        // Profile changed during construction: loop and resolve the new one.
     }
-    return _currentService;
 }
 
 // Every one of the 200+ facade methods is a one-liner:
@@ -129,14 +135,16 @@ public Task<Platform?> GetPlatformByNameAsync(string name)
 Releasing file locks so a profile can be deleted:
 
 ```csharp
-// ProfileAwareDataService.cs — ClearConnection
+// ProfileAwareDataService.cs:85-105 (trimmed)
 public void ClearConnection()
 {
-    _currentService = null;
-    _currentProfileName = null;
-    SqliteConnection.ClearAllPools();   // otherwise pooled connections hold the .db file
-    GC.Collect();
-    GC.WaitForPendingFinalizers();
+    lock (_sync)   // same lock as the repoint, so no stale pair can be republished
+    {
+        _snapshot = null;
+        SqliteConnection.ClearAllPools();   // otherwise pooled connections hold the .db file
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+    }
 }
 ```
 
@@ -148,4 +156,4 @@ public void ClearConnection()
 - **Token encryption is inconsistent**: Twitch user tokens are DPAPI-encrypted inside the `Platforms` row; Kick and YouTube tokens are stored plaintext (deliberate, per code comments, and documented); client secrets live in plaintext JSON files. See [Platforms Overview](../platforms/overview.md).
 - **`EventStatistics` is written by the 13 event handlers** — [Event History](../chat-features/event-history.md) and [Statistics](../stream-tools/statistics.md) have real data; the six ShowInChat-gated handlers skip recording when Show-in-chat is off (KI-26 in the [known issues ledger](../reference/known-issues.md)).
 - **The `IsEncrypted` and `Category` columns of `Configs` are dead** — present in schema, used by no caller.
-- **Dapper and SQL strings live in one very large file** (`DapperDataService.cs`, ~3000 lines); there are no repositories per aggregate despite the facade's breadth.
+- **Dapper and SQL strings live in one very large file** (`DapperDataService.cs`, ~5600 lines); there are no repositories per aggregate despite the facade's breadth.

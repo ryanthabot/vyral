@@ -41,7 +41,7 @@ Auto-replies are limited to one per user + event + platform per 30 seconds. If t
 
 **Settings storage** — [ChatEventSetting.cs](../../src/VyralBot.Data/Entities/ChatEventSetting.cs): one row per `(Platform, EventType)` with `ShowInChat`, `AutoReplyEnabled`, `AutoReplyMessage`, plus sound columns. **[ChatEventSettingsService.cs](../../src/VyralBot.Core/Services/Chat/ChatEventSettingsService.cs)** wraps them in a read-through cache (dictionary keyed `"{Platform}:{EventType}"`, lazy-loaded once under a `SemaphoreSlim`; saves write through; `InvalidateCache()` forces a reload). Helpers: `IsEventEnabledAsync` (ShowInChat), `IsAutoReplyEnabledAsync`, `GetAutoReplyMessageAsync`, `GetSoundSettingsAsync`.
 
-**Execution** — the per-event handlers in `ChatViewModel` (e.g. `OnKickFollowAsync` at `ChatViewModel.cs:5841`). For every event, gated by the setting:
+**Execution** — the per-event handlers in `ChatViewModel` (e.g. `OnKickFollowAsync` at `ChatViewModel.cs:6302`). For every event, gated by the setting:
 
 1. Optional system message in the chat feed (`ShowInChat`).
 2. `SoundService.PlayEventSoundAsync` (see [Sounds](../stream-tools/sounds.md)).
@@ -49,7 +49,7 @@ Auto-replies are limited to one per user + event + platform per 30 seconds. If t
 4. `CurrencyService.AwardEventBonusAsync` (see [Currency](../stream-tools/currency.md)).
 5. If `AutoReplyEnabled` and a message exists: rate-limit check via `AutoReplyService.ShouldSendReply`, then `ProcessTemplate` with the event's variable dictionary, then send through the platform chat service.
 
-**Template processing** — the reply is built in two passes. `AutoReplyService.ProcessTemplate` ([AutoReplyService.cs:37](../../src/VyralBot.Core/Services/Chat/AutoReplyService.cs)) is a plain case-insensitive `string.Replace` of `{key}` for each handler-supplied key; the pipeline that wraps it (`ChatViewModel.BuildAutoReplyTextAsync`, ChatViewModel.cs:4334-4348) then runs the result through the [VariableReplacementService](../../src/VyralBot.Core/Services/Variables/VariableReplacementService.cs), so database/social variables resolve in auto-replies as well (wired 1.1.0 — KI-28 resolved). Unknown keys that neither pass knows are left verbatim.
+**Template processing** — the reply is built in two passes. `AutoReplyService.ProcessTemplate` ([AutoReplyService.cs:37](../../src/VyralBot.Core/Services/Chat/AutoReplyService.cs)) is a plain case-insensitive `string.Replace` of `{key}` for each handler-supplied key; the pipeline that wraps it (`ChatViewModel.BuildAutoReplyTextAsync`, ChatViewModel.cs:4664-4699) then runs the result through the [VariableReplacementService](../../src/VyralBot.Core/Services/Variables/VariableReplacementService.cs), so database/social variables resolve in auto-replies as well (wired 1.1.0 — KI-28 resolved). Unknown keys that neither pass knows are left verbatim.
 
 **Rate limiting** — [AutoReplyRateLimiter.cs](../../src/VyralBot.Core/Services/Chat/AutoReplyRateLimiter.cs): a `ConcurrentDictionary` keyed `"{platform}:{eventType}:{username}"`, 30 s minimum delay (constructed at `AutoReplyService.cs:26`). `CleanupExpired()` prunes entries older than 10 minutes, but the periodic `CleanupExpiredEntries` call it was written for is never scheduled — stale keys accumulate for the session (they still expire functionally because timestamps are compared).
 
@@ -73,7 +73,7 @@ Auto-replies are limited to one per user + event + platform per 30 seconds. If t
 
 ### The conditional path
 
-`AutoReplyService.GetAutoReplyAsync` (`AutoReplyService.cs:63`) is the conditional engine: load `AutoReplyRule` rows for the platform/event ordered by `Priority ASC, Id ASC` (`Platform = @Platform OR Platform = 'All'`) → deserialize each rule's `ConditionJson` → evaluate through `IRuleEvaluator` → on first match increment `TriggerCount` and return the processed `ReplyTemplate`. Its production caller is `ChatViewModel.BuildAutoReplyTextAsync` (ChatViewModel.cs:4315): every Kick and Twitch event handler builds its reply through it, so a matching rule's template **replaces** the event's default message (the rule reply then passes through full variable replacement). Since 1.1.0 there is **no default-message gate** — the rules lookup runs even when the default message is empty (a matching rule fires standalone), and Discord member joins/boosts evaluate rules too (`Follow`/`Subscribe` vocabulary) — the full story is on the [Conditional Rules](conditional-rules.md) page.
+`AutoReplyService.GetAutoReplyAsync` (`AutoReplyService.cs:63`) is the conditional engine: load `AutoReplyRule` rows for the platform/event ordered by `Priority ASC, Id ASC` (`Platform = @Platform OR Platform = 'All'`) → deserialize each rule's `ConditionJson` → evaluate through `IRuleEvaluator` → on first match increment `TriggerCount` and return the processed `ReplyTemplate`. Its production caller is `ChatViewModel.BuildAutoReplyTextAsync` (ChatViewModel.cs:4664): every Kick and Twitch event handler builds its reply through it, so a matching rule's template **replaces** the event's default message (the rule reply then passes through full variable replacement). Since 1.1.0 there is **no default-message gate** — the rules lookup runs even when the default message is empty (a matching rule fires standalone), and Discord member joins/boosts evaluate rules too (`Follow`/`Subscribe` vocabulary) — the full story is on the [Conditional Rules](conditional-rules.md) page.
 
 ## Files & Code
 
@@ -85,12 +85,12 @@ Auto-replies are limited to one per user + event + platform per 30 seconds. If t
 | [ChatEventSettingsService.cs](../../src/VyralBot.Core/Services/Chat/ChatEventSettingsService.cs) | Cached read/write of per-event settings |
 | [IChatEventSettingsService.cs](../../src/VyralBot.Core/Services/Chat/IChatEventSettingsService.cs) | Settings service interface |
 | [ChatEventSetting.cs](../../src/VyralBot.Data/Entities/ChatEventSetting.cs) | Entity: per (Platform, EventType) row |
-| [ChatViewModel.cs](../../src/VyralBot.UI/ViewModels/ChatViewModel.cs) | The live executors — 11 per-event handlers with auto-reply steps, lines 1700-2480 |
+| [ChatViewModel.cs](../../src/VyralBot.UI/ViewModels/ChatViewModel.cs) | The live executors — the per-event handlers with auto-reply steps (Kick handlers from ChatViewModel.cs:6302, Twitch handlers from ChatViewModel.cs:6848) |
 | [TwitchChatSettingsViewModel.cs](../../src/VyralBot.UI/ViewModels/TwitchChatSettingsViewModel.cs) | Chat Hub Twitch tab: per-event toggles + templates |
 | [KickChatSettingsViewModel.cs](../../src/VyralBot.UI/ViewModels/KickChatSettingsViewModel.cs) | Chat Hub Kick tab: same for Kick events |
 | [TwitchChatSettingsView.xaml](../../src/VyralBot.UI/Views/TwitchChatSettingsView.xaml) / [TwitchChatSettingsView.xaml.cs](../../src/VyralBot.UI/Views/TwitchChatSettingsView.xaml.cs) | Twitch per-event cards UI |
 | [KickChatSettingsView.xaml](../../src/VyralBot.UI/Views/KickChatSettingsView.xaml) / [KickChatSettingsView.xaml.cs](../../src/VyralBot.UI/Views/KickChatSettingsView.xaml.cs) | Kick per-event cards UI |
-| [DapperDataService.cs](../../src/VyralBot.Data/DapperDataService.cs) | `ChatEventSettings` table + seeding of the 13 default rows (lines 2973-3013) |
+| [DapperDataService.cs](../../src/VyralBot.Data/DapperDataService.cs) | `ChatEventSettings` table + seeding of the default rows (DapperDataService.cs:4794-4834) |
 
 The template processor — a simple replace, not the variable engine:
 

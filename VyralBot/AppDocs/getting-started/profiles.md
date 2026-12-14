@@ -30,7 +30,7 @@ The profile is created, becomes the current profile, and the app loads it. On fi
 
 ### Every launch after that — choosing a profile
 
-What you see at startup depends on how many profiles exist (`App.xaml.cs:332-373`):
+What you see at startup depends on how many profiles exist (`App.xaml.cs:628`, decision block at :1028-1064):
 
 | Situation | What happens |
 |---|---|
@@ -92,7 +92,7 @@ Manual backup works too: everything lives in `appdata/`, so copying the folder *
 
 [ProfileService.cs](../../src/VyralBot.Core/Services/Profiles/ProfileService.cs) implements [IProfileService.cs](../../src/VyralBot.Core/Services/Profiles/IProfileService.cs):
 
-- **Path resolution** (`ProfileService.cs:29-46`): walks **6 directories up** from the exe to find the repo/app root, then uses `<root>/appdata/`. Falls back to the exe's own directory in published builds — this is what makes the app portable. There is no registry or `%APPDATA%` use.
+- **Path resolution** (`ProfileService.cs:27-48`): the constructor delegates the data root to `AppDataRoot.GetRoot()` (`AppDataRoot.cs:16-18`), which always returns `%LOCALAPPDATA%\VyralBot` — deterministic and independent of where the exe sits, so moving or re-downloading `Vyral.exe` never loses profiles. The old fixed-walk heuristic (six directories up from the exe) was replaced because it produced a different — sometimes uncreatable — location for every install depth; data written by legacy `appdata/` layouts (next to the exe, or the old walk-up locations) is adopted once, automatically, via `AppDataRoot.MigrateLegacyData` when the current root has no profiles yet. There is no registry use.
 - `GetCurrentProfileName()` — reads `appdata/current_profile.txt`; returns `null` on first run.
 - `GetCurrentProfileAsync()` — loads `profile.json`, creates one if the file is missing, and stamps `LastUsedAt` on every load (which is what drives the selector ordering).
 - `CreateProfileAsync()` — validates the name against `^[a-zA-Z0-9_-]+$`, hashes the PIN, and auto-writes `current_profile.txt` if this is the first profile (or no current file exists).
@@ -102,18 +102,18 @@ Manual backup works too: everything lives in `appdata/`, so copying the folder *
 
 ### Startup decision tree
 
-`App.OnStartup` (`App.xaml.cs:332-373`) shows `MainWindow` **first** (so there is always a window), then decides: no profiles / missing current profile → selector overlay; invalid current name → selector; multiple profiles → selector unless `Settings["AutoLogin"]` is `"True"`; single profile → auto-load. Auto-login and single-profile paths call `MainViewModel.OnProfileLoadedAsync()` fire-and-forget. Full startup sequence: [Startup & Lifecycle](../architecture/startup-lifecycle.md).
+`App.OnStartup` (`App.xaml.cs:628`, decision block at :1028-1064) shows `MainWindow` **first** (so there is always a window), then decides: no profiles / missing current profile → selector overlay; invalid current name → selector; multiple profiles → selector unless `Settings["AutoLogin"]` is `"True"`; single profile → auto-load. Auto-login and single-profile paths call `MainViewModel.OnProfileLoadedAsync()` fire-and-forget. Full startup sequence: [Startup & Lifecycle](../architecture/startup-lifecycle.md).
 
 ### Hot switching
 
-The live selector is **not a window** — it is an inline overlay in [MainWindow.xaml](../../src/VyralBot.UI/MainWindow.xaml) at `MainWindow.xaml:910-1161`, driven by `MainViewModel` state (`ShowProfileSelector`, `ShowPinEntry`, `ShowCreateProfile`, `Profiles`, `ProfilePin`). The PasswordBox handlers in [MainWindow.xaml.cs](../../src/VyralBot.UI/MainWindow.xaml.cs) push the typed PIN into the ViewModel (`MainWindow.xaml.cs:66-80`).
+The live selector is **not a window** — it is an inline overlay in [MainWindow.xaml](../../src/VyralBot.UI/MainWindow.xaml) at `MainWindow.xaml:1498-1748`, driven by `MainViewModel` state (`ShowProfileSelector`, `ShowPinEntry`, `ShowCreateProfile`, `Profiles`, `ProfilePin`). The PasswordBox handlers in [MainWindow.xaml.cs](../../src/VyralBot.UI/MainWindow.xaml.cs) push the typed PIN into the ViewModel (`MainWindow.xaml.cs:181-195`).
 
-`MainViewModel` subscribes to `ProfileSwitchedEvent` (`MainViewModel.cs:154-210`):
+`MainViewModel` subscribes to `ProfileSwitchedEvent` (`MainViewModel.cs:212-268`):
 
 - **Same profile re-selected** → just `OnProfileLoadedAsync()` (no teardown).
 - **Different profile** → update title → `DisconnectAllPlatformsAsync()` → `ChatViewModel.Cleanup()` and null it → null the cached Platforms/Settings VMs and dispose their scopes → `OnProfileLoadedAsync()` → navigate Home if any other page is showing.
 
-`OnProfileLoadedAsync` (`MainViewModel.cs:219-292`) then: updates the window title, initializes the webhook coordinator (auto-starts Kestrel + ngrok if configured), initializes default sounds, creates Kick/WebServer/Chat ViewModels, runs `ProfileSettingsLoader.LoadAllSettingsAsync(...)` **before** any auto-connect (so EventBus subscriptions exist before messages can arrive), then `CheckPlatformConnectionsAsync()` auto-connects every platform saved as `Status == "Connected"`, then re-enables Kick webhooks if subscriptions exist.
+`OnProfileLoadedAsync` (`MainViewModel.cs:357-489`) then: updates the window title, initializes the webhook coordinator (auto-starts Kestrel + ngrok if configured), initializes default sounds, creates Kick/WebServer/Chat ViewModels, runs `ProfileSettingsLoader.LoadAllSettingsAsync(...)` **before** any auto-connect (so EventBus subscriptions exist before messages can arrive), then `CheckPlatformConnectionsAsync()` auto-connects every platform saved as `Status == "Connected"`, then re-enables Kick webhooks if subscriptions exist.
 
 ### Per-profile databases
 
@@ -133,7 +133,7 @@ The mechanism that makes *everything* profile-scoped is [ProfileAwareDataService
 | [ProfileSettingsLoader.cs](../../src/VyralBot.UI/Services/ProfileSettingsLoader.cs) | Ordered settings load after profile switch |
 | [App.xaml.cs](../../src/VyralBot.UI/App.xaml.cs) | Startup profile decision tree; single-instance mutex |
 | [MainViewModel.cs](../../src/VyralBot.UI/ViewModels/MainViewModel.cs) | Selector overlay state, PIN validation, switch handling, `OnProfileLoadedAsync` |
-| [MainWindow.xaml](../../src/VyralBot.UI/MainWindow.xaml) | Selector/creation overlay UI (`MainWindow.xaml:910-1161`) |
+| [MainWindow.xaml](../../src/VyralBot.UI/MainWindow.xaml) | Selector/creation overlay UI (`MainWindow.xaml:1498-1748`) |
 | [MainWindow.xaml.cs](../../src/VyralBot.UI/MainWindow.xaml.cs) | PasswordBox → ViewModel plumbing for PINs |
 | [SettingsViewModel.cs](../../src/VyralBot.UI/ViewModels/SettingsViewModel.cs) | Settings-page profile management (create/switch/delete/export/change PIN, Auto-Login) |
 | [SettingsView.xaml](../../src/VyralBot.UI/Views/SettingsView.xaml) | Settings → Profile UI and dialogs |
@@ -174,32 +174,34 @@ public async Task SwitchProfileAsync(string name, string? pinCode = null)
 }
 ```
 
-How every database call becomes profile-aware (`ProfileAwareDataService.cs:26-46`):
+How every database call becomes profile-aware (`ProfileAwareDataService.cs:36-80`, trimmed — lock body condensed):
 
 ```csharp
 private DapperDataService GetCurrentService()
 {
-    var profileName = _profileService.GetCurrentProfileName() ?? "temp";
-
-    // If profile changed, recreate the service with new database path
-    if (_currentService == null || _currentProfileName != profileName)
+    while (true)
     {
-        _currentProfileName = profileName;
+        var profileName = _profileService.GetCurrentProfileName() ?? "temp";
 
-        var profileDataPath = _profileService.GetProfileDataPath(profileName);
-        Directory.CreateDirectory(profileDataPath);
+        // Fast path: lock-free, and only an exact (name, service) pair match.
+        var snapshot = _snapshot;
+        if (snapshot != null && snapshot.ProfileName == profileName)
+            return snapshot.Service;
 
-        var dbPath = Path.Combine(profileDataPath, "vyralbot.db");
-        var connectionString = $"Data Source={dbPath}";
-
-        _currentService = new DapperDataService(connectionString, _logger);
+        lock (_sync)
+        {
+            // Re-resolve the name under the lock, construct the new service
+            // completely BEFORE publishing anything, then publish the
+            // (name, service) pair as one volatile snapshot only if that
+            // profile is still current (#434).
+            // …
+        }
+        // Profile changed during construction: loop and resolve the new one.
     }
-
-    return _currentService;
 }
 ```
 
-The startup decision tree (`App.xaml.cs:337-373`):
+The startup decision tree (`App.xaml.cs:1028-1064`, inside `OnStartup` at `App.xaml.cs:628`):
 
 ```csharp
 // First run - no profiles exist, force create new profile
@@ -219,13 +221,13 @@ else if (profiles.Count() > 1)
         && bool.TryParse(autoLoginValue, out var enabled) && enabled;
 
     if (hasAutoLogin)
-        _ = mainViewModel.OnProfileLoadedAsync();   // skip selector
+        await InitializeProfileDataAsync(mainViewModel);   // skip selector (awaits OnProfileLoadedAsync)
     else
         await mainViewModel.ShowProfileSelectorAsync();
 }
 else
 {
-    _ = mainViewModel.OnProfileLoadedAsync();       // single profile: auto-load
+    await InitializeProfileDataAsync(mainViewModel);       // single profile: auto-load
 }
 ```
 
@@ -263,6 +265,6 @@ Honest caveats — details in the [known issues ledger](../reference/known-issue
 - **PIN hashes are salted PBKDF2 now** (fixed 2026-08-15) — 100k iterations of PBKDF2-SHA256 with a per-profile salt and constant-time comparisons. The PIN remains a convenience lock rather than full-disk security (the profile data itself is unencrypted on disk), but it is no longer trivially brute-forceable from `profile.json`.
 - **No PIN format validation in the live UI** — the create/entry boxes only enforce `MaxLength=6`; nothing enforces digits or a 4-char minimum. The Settings change-PIN dialog does validate 4-6 digits.
 - **Import is single-machine** — the Data Management import restores data fine, but DPAPI-encrypted secrets (platform logins) only survive on the machine that exported them; reconnect platforms after importing elsewhere.
-- **Dead code**: `ProfileSelectorWindow`/`ProfileSelectorViewModel` are a complete standalone selector (including delete-profile, which the live overlay lacks) that is never instantiated — only a DI registration remains (`App.xaml.cs:491`).
-- **Single instance enforced** (`VyralBot_SingleInstance_Mutex`, `App.xaml.cs:59`) — two profiles cannot run side by side.
+- **Dead code**: `ProfileSelectorWindow`/`ProfileSelectorViewModel` are a complete standalone selector (including delete-profile, which the live overlay lacks) that is never instantiated — only a DI registration remains (`App.xaml.cs:573`).
+- **Single instance enforced** (`VyralBot_SingleInstance_Mutex`, `App.xaml.cs:86`) — two profiles cannot run side by side.
 - Profile deletion is blocked for the current profile in Settings; deletion works by GC-pause + recursive folder delete and can fail if any file is still locked.
