@@ -151,7 +151,9 @@ reuses the socket and drops it on any failure so the next press reconnects.
   `tools_screen.dart` (ad-hoc `action` messages without saved buttons).
 - **Services:** `discovery.dart` (UDP 5198 broadcast), `pairing.dart`
   (`POST /vyraldeck/pair`), `deck_connection.dart` (WebSocket session,
-  token-authenticated, ping/pong keepalive).
+  token-authenticated, ping/pong keepalive; connect bounded at 10s and
+  socket close at 3s so a sleepy/dead PC cannot wedge the dial or block
+  reconnects — #448).
 - **Core:** `models.dart` + `action_catalog.dart` mirror the desktop models;
   the catalog is refreshed from `welcome.catalog`.
 - **Widgets:** `button_editor_sheet.dart` — the same editor as desktop, driven
@@ -171,4 +173,6 @@ reuses the socket and drops it on any failure so the next press reconnects.
   broadcast no longer evicts a slow-but-healthy client on lock-wait budget,
   and a stalled client's actual-send timeout still evicts while the queued
   broadcast drops its frame without a second send).
-- Mobile: `mobile/vyral_deck/test/widget_test.dart` (`flutter test`).
+- Mobile: `mobile/vyral_deck/test/widget_test.dart`;
+  `mobile/vyral_deck/test/deck_connection_test.dart` (live-state parsing +
+  #448 connect/close timeout and failure-mapping tests).
