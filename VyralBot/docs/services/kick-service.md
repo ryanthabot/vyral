@@ -26,11 +26,11 @@ KickLib-based chat service implementing `IKickService`. Manages WebSocket chat c
 - **Private fields:**
   - `IKickClient _kickClient`, `IKickApi _kickApi`
   - `Platform? _platform`, `int _chatroomId`, `int _channelId`
-  - `string? _currentChannel`, `string? _botUsername`, `bool _disposed`
+  - `string? _currentChannel`, `string? _botUsername`, `bool _disposed`, `volatile bool _disconnectRequested` (set by `DisconnectAsync`/`Dispose`, cleared by `ConnectAsync` — while set, transport callbacks are dropped and no `Connected=true` is published, #527)
 - **Public methods:**
   - `ConnectAsync(string username, string accessToken, string channelName, int broadcasterUserId)` — creates KickClient/KickApi, subscribes events, joins chatroom
   - `ConnectAsync(string username, string accessToken, string? refreshToken, string channelName, int broadcasterUserId)` — overload with refresh token
-  - `DisconnectAsync()` — leaves chatroom, disconnects client
+  - `DisconnectAsync()` — disconnects the Pusher transport **unconditionally** (#527): never gate on `_kickClient.IsConnected`, which is `State==Connected` only and is therefore false during a Pusher auto-reconnect wait (`WaitingToReconnect`/`Connecting`) while the reconnect loop is still armed — gating there let the socket resurrect and chat keep processing after a user disconnect. Pusher's own `DisconnectAsync` no-ops only with no connection/`State==Disconnected` and otherwise tears the connection down so the pending reconnect stays dead. `Dispose()` disconnects the same way.
   - `SendMessageAsync(string message)` — sends via KickApi
   - `TimeoutUserAsync/BanUserAsync/DeleteMessageAsync` (Wave 9) — best-effort moderation via `KickApi.Moderation` / `KickApi.Chat` (never throw, return false + log on failure); shared `EnsureFreshAccessTokenAsync` refreshes expiring tokens first, reasons truncate to 100 chars
   - `Dispose()` — unsubscribes events, disconnects

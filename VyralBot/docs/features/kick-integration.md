@@ -20,7 +20,7 @@ KickLib-based Kick chat integration. Uses the KickLib NuGet package for WebSocke
 - **Public methods:**
   - `ConnectAsync(string username, string accessToken, string channelName, int broadcasterUserId)` — creates KickClient/KickApi, sets up event subscriptions, joins chatroom
   - `ConnectAsync(string username, string accessToken, string? refreshToken, string channelName, int broadcasterUserId)` — overload with refresh token support
-  - `DisconnectAsync()` — leaves chatroom, disconnects
+  - `DisconnectAsync()` — disconnects the Pusher transport unconditionally (never gated on `IsConnected`, which is false during Pusher auto-reconnect waits — #527; see `services/kick-service.md`)
   - `SendMessageAsync(string message)` — sends via KickApi
   - `Dispose()` — unsubscribes events, disconnects
 

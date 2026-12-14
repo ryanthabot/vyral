@@ -105,6 +105,15 @@ public class KickLibChatService : IKickService, IDisposable
     private int _publishedConnectionState = -1;
     private bool _intentionalDisconnect;
 
+    // Set by an explicit DisconnectAsync/Dispose, cleared by Connect (#527).
+    // While set, transport callbacks are dropped instead of publishing or
+    // storing: if Pusher's auto-reconnect resurrects the socket after the
+    // user disconnected Kick during a drop (WaitingToReconnect), chat must
+    // not keep processing. The transport disconnect itself is the primary
+    // stop (see DisconnectAsync); this flag is the guarantee even if a
+    // reconnect raced it.
+    private volatile bool _disconnectRequested;
+
     public bool IsConnected => _kickClient.IsConnected;
     public string? Channel => _currentChannel;
     public string? BotUsername => _botUsername;
@@ -180,6 +189,10 @@ public class KickLibChatService : IKickService, IDisposable
     {
         try
         {
+            // A fresh connect re-arms callback processing (#527): clear any
+            // suppression left by a previous explicit disconnect.
+            _disconnectRequested = false;
+
             _logger.LogInformation("🚀 Connecting to Kick using KickLib - Username: {Username}, Channel: {Channel}",
                 username, channelName);
 
@@ -231,13 +244,29 @@ public class KickLibChatService : IKickService, IDisposable
             _logger.LogInformation("🔌 Connecting to Pusher WebSocket...");
             await _kickClient.ConnectAsync();
 
+            // #527: a disconnect that landed while connecting wins — tear the
+            // just-established transport connection back down instead of
+            // leaving a silently-open socket whose callbacks we now drop.
+            if (_disconnectRequested)
+            {
+                await _kickClient.DisconnectAsync();
+                return;
+            }
+
             _logger.LogInformation("✅ Pusher WebSocket connected! IsConnected: {IsConnected}", _kickClient.IsConnected);
             _logger.LogInformation("✅ Successfully connected to Kick chat (KickLib) - Chatroom: {ChatroomId}", _chatroomId);
             _logger.LogInformation("⏳ Waiting for messages on chatroom {ChatroomId}...", _chatroomId);
 
             // Publish platform connection event (deduped against OnConnected,
-            // which may already have published it during ConnectAsync — #529).
-            SetConnectionState(connected: true);
+            // which may already have published it during ConnectAsync — #529)
+            // — unless the user disconnected while this connect was in
+            // flight (#527): a Connected=true must never follow an explicit
+            // disconnect (the cleanup above handles a disconnect that landed
+            // during ConnectAsync; this covers one landing after it).
+            if (!_disconnectRequested)
+            {
+                SetConnectionState(connected: true);
+            }
         }
         catch (Exception ex)
         {
@@ -258,12 +287,24 @@ public class KickLibChatService : IKickService, IDisposable
                 _intentionalDisconnect = true;
             }
 
-            if (_kickClient.IsConnected)
-            {
-                _logger.LogInformation("🔌 Disconnecting from Kick chat...");
-                await _kickClient.DisconnectAsync();
-                _logger.LogInformation("✅ Disconnected from Kick chat");
-            }
+            // #527: never gate the transport disconnect on IsConnected.
+            // KickLib's IsConnected is Pusher State==Connected only, so it is
+            // false while Pusher sits in WaitingToReconnect/Connecting after
+            // a drop — exactly when its auto-reconnect loop is still armed.
+            // Gating on it skipped the disconnect, the socket resurrected,
+            // and chat kept processing after the user disconnected Kick.
+            // The transport call is safe unconditionally: PusherClient 2.2.1
+            // no-ops only when there is no connection or State==Disconnected;
+            // from WaitingToReconnect/Connecting it tears the connection down
+            // (real KickLib 1.8.0/KickClient passes straight through), which
+            // unsubscribes auto-reconnect, disposes the socket and sets
+            // State=Disconnected — a state the pending reconnect task
+            // rechecks before reopening, so it stays dead. The flag drops
+            // any callback that still races through (#527).
+            _disconnectRequested = true;
+            _logger.LogInformation("🔌 Disconnecting from Kick chat...");
+            await _kickClient.DisconnectAsync();
+            _logger.LogInformation("✅ Disconnected from Kick chat");
 
             // Publish platform disconnection event, last and deduped against
             // the OnDisconnected the client disconnect may have fired (#529).
@@ -692,6 +733,13 @@ public class KickLibChatService : IKickService, IDisposable
 
     private void OnChatMessage(object? sender, ChatMessageEventArgs e)
     {
+        // #527: dropped after an explicit disconnect, even if a racing
+        // Pusher auto-reconnect resurrects the socket underneath us.
+        if (_disconnectRequested)
+        {
+            return;
+        }
+
         var msg = e.Data;
 
         var chatEvent = new KickChatMessageEvent
@@ -744,6 +792,13 @@ public class KickLibChatService : IKickService, IDisposable
 
     private void OnSubscription(object? sender, SubscriptionEventArgs e)
     {
+        // #527: drop (before claiming the cross-transport dedup slot, so a
+        // webhook delivery of the same event is not suppressed by us).
+        if (_disconnectRequested)
+        {
+            return;
+        }
+
         var sub = e.Data;
 
         // Cross-transport dedup (see KickEventRouting): when a channel.subscription.*
@@ -790,6 +845,12 @@ public class KickLibChatService : IKickService, IDisposable
 
     private void OnGiftedSubscription(object? sender, GiftedSubscriptionsEventArgs e)
     {
+        // #527: drop (before claiming the cross-transport dedup slot).
+        if (_disconnectRequested)
+        {
+            return;
+        }
+
         var gift = e.Data;
 
         // Cross-transport dedup: WebhooksController.ProcessSubscriptionGiftAsync publishes
@@ -854,6 +915,11 @@ public class KickLibChatService : IKickService, IDisposable
 
     private void OnStreamStatusChanged(object? sender, StreamStateChangedArgs e)
     {
+        if (_disconnectRequested)
+        {
+            return;
+        }
+
         var status = e.IsLive ? "🔴 ONLINE" : "⚫ OFFLINE";
         _logger.LogInformation("📡 Stream status changed: {Status}", status);
 
@@ -886,6 +952,11 @@ public class KickLibChatService : IKickService, IDisposable
 
     private void OnStreamHost(object? sender, StreamHostEventArgs e)
     {
+        if (_disconnectRequested)
+        {
+            return;
+        }
+
         var host = e.Data;
         _logger.LogInformation("🎯 Stream hosted by: {Username}", host.HostUsername);
 
@@ -916,6 +987,11 @@ public class KickLibChatService : IKickService, IDisposable
 
     private void OnFollowersUpdated(object? sender, FollowersUpdatedEventArgs e)
     {
+        if (_disconnectRequested)
+        {
+            return;
+        }
+
         // Update variable in database via the serial latest-wins consumer
         // (#64): enqueue only — never a Task.Run per event racing the row.
         EnqueueFollowerCountWrite(e.Data.FollowersCount);
@@ -944,6 +1020,11 @@ public class KickLibChatService : IKickService, IDisposable
 
     private void OnRewardRedeemed(object? sender, RewardRedeemedEventArgs e)
     {
+        if (_disconnectRequested)
+        {
+            return;
+        }
+
         var reward = e.Data;
 
         // Publish dedicated RewardRedeemed event
@@ -963,6 +1044,11 @@ public class KickLibChatService : IKickService, IDisposable
 
     private void OnKicksGifted(object? sender, KicksGiftedEventArgs e)
     {
+        if (_disconnectRequested)
+        {
+            return;
+        }
+
         var gift = e.Data;
 
         // Publish dedicated KicksGifted event
@@ -1109,11 +1195,20 @@ public class KickLibChatService : IKickService, IDisposable
             _kickClient.OnConnected -= OnConnected;
             _kickClient.OnDisconnected -= OnDisconnected;
 
-            // Disconnect if still connected
-            if (_kickClient.IsConnected)
+            // Disconnect unconditionally (#527, as in DisconnectAsync):
+            // IsConnected is false during a Pusher auto-reconnect wait even
+            // though the loop is armed, so gating here let a disposed
+            // service's socket resurrect. The transport no-ops when there is
+            // nothing to tear down. Both disconnect flags are set (as in
+            // DisconnectAsync) so a callback already in flight cannot publish
+            // Connected=true (#529) or process chat (#527) after disposal.
+            _disconnectRequested = true;
+            lock (_connectionStateLock)
             {
-                _kickClient.DisconnectAsync().GetAwaiter().GetResult();
+                _intentionalDisconnect = true;
             }
+
+            _kickClient.DisconnectAsync().GetAwaiter().GetResult();
 
             // Stop the chat-store consumer (#54): complete the queue and
             // cancel the loop WITHOUT waiting for it (no shutdown hang); the
