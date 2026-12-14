@@ -1422,6 +1422,15 @@ public class DiscordService : IDiscordService, IDisposable
         }
     }
 
+    /// <summary>
+    /// #531: Discord's bulk-delete endpoint only accepts messages younger
+    /// than 14 days; a single older message in the batch makes Discord
+    /// reject the whole request and nothing is deleted. A message is
+    /// bulk-deletable iff it is strictly younger than the 14-day cutoff.
+    /// </summary>
+    internal static bool IsBulkDeletableMessage(DateTimeOffset createdAtUtc, DateTimeOffset nowUtc)
+        => createdAtUtc > nowUtc - TimeSpan.FromDays(14);
+
     /// <inheritdoc />
     public async Task<string> PurgeMessagesAsync(string channelId, int count)
     {
@@ -1463,17 +1472,88 @@ public class DiscordService : IDiscordService, IDisposable
                 return $"ℹ️ No messages found to delete in #{channel.Name}.";
             }
 
-            if (messages.Count == 1)
+            // #531: partition by Discord's 14-day bulk-delete limit BEFORE
+            // deleting. Bulk-deleting a batch containing any message
+            // >=14 days old makes Discord reject the whole request and
+            // delete nothing, so in a slow channel a mixed-age purge used
+            // to fail entirely. Eligible (<14-day) messages go through
+            // bulk-delete; too-old messages are deleted one by one via
+            // the single-delete endpoint (which has no age limit), and
+            // any that still fail are reported as skipped instead of
+            // being silently counted as deleted.
+            var nowUtc = DateTimeOffset.UtcNow;
+            var eligible = new List<IMessage>();
+            var tooOld = new List<IMessage>();
+            foreach (var message in messages)
             {
-                // Discord's bulk-delete endpoint requires at least 2 messages.
-                await channel.DeleteMessageAsync(messages[0]).ConfigureAwait(false);
-            }
-            else
-            {
-                await channel.DeleteMessagesAsync(messages).ConfigureAwait(false);
+                if (IsBulkDeletableMessage(message.CreatedAt, nowUtc))
+                {
+                    eligible.Add(message);
+                }
+                else
+                {
+                    tooOld.Add(message);
+                }
             }
 
-            return $"✅ Deleted {messages.Count} message(s) in #{channel.Name}.";
+            var deleted = 0;
+            var skipped = 0;
+
+            async Task DeleteOneAsync(IMessage message)
+            {
+                try
+                {
+                    await channel.DeleteMessageAsync(message).ConfigureAwait(false);
+                    deleted++;
+                }
+                catch (Exception deleteEx)
+                {
+                    skipped++;
+                    _logger.LogWarning(deleteEx,
+                        "⚠️ Purge: failed to delete message {MessageId} in channel {ChannelId}; counting it as skipped",
+                        message.Id, channel.Id);
+                }
+            }
+
+            if (eligible.Count == 1)
+            {
+                // Discord's bulk-delete endpoint requires at least 2 messages.
+                await DeleteOneAsync(eligible[0]).ConfigureAwait(false);
+            }
+            else if (eligible.Count >= 2)
+            {
+                try
+                {
+                    await channel.DeleteMessagesAsync(eligible).ConfigureAwait(false);
+                    deleted += eligible.Count;
+                }
+                catch (Exception bulkEx)
+                {
+                    // Never let one rejected bulk batch sink the whole
+                    // purge: fall back to per-message deletes (which work
+                    // at any age) and count honestly.
+                    _logger.LogWarning(bulkEx,
+                        "⚠️ Purge: bulk delete failed in channel {ChannelId}; falling back to single deletes",
+                        channel.Id);
+                    foreach (var message in eligible)
+                    {
+                        await DeleteOneAsync(message).ConfigureAwait(false);
+                    }
+                }
+            }
+
+            foreach (var message in tooOld)
+            {
+                await DeleteOneAsync(message).ConfigureAwait(false);
+            }
+
+            if (skipped > 0)
+            {
+                return $"⚠️ Deleted {deleted} of {messages.Count} message(s) in #{channel.Name}; " +
+                       $"skipped {skipped} message(s) that could not be deleted.";
+            }
+
+            return $"✅ Deleted {deleted} message(s) in #{channel.Name}.";
         }
         catch (HttpException ex)
         {

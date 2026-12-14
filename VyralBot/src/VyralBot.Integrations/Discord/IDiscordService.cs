@@ -184,9 +184,12 @@ public interface IDiscordService
     Task<string> SetSlowmodeAsync(string channelId, int seconds);
 
     /// <summary>
-    /// Bulk-delete the newest messages of a text channel. Returns a
-    /// human-readable result; never throws. Note that Discord only allows
-    /// bulk deletion of messages younger than 14 days.
+    /// Delete the newest messages of a text channel. Returns a
+    /// human-readable result; never throws. Discord only allows bulk
+    /// deletion of messages younger than 14 days (#531), so younger
+    /// messages are bulk-deleted, older ones are deleted individually,
+    /// and the result reports deleted vs skipped counts honestly instead
+    /// of claiming every fetched message was deleted.
     /// </summary>
     /// <param name="channelId">Snowflake ID of the text channel.</param>
     /// <param name="count">Number of messages to delete (1-100).</param>
