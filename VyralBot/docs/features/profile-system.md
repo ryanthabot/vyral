@@ -98,8 +98,9 @@ MainViewModel (subscribed) — DisconnectAllPlatformsAsync:
     (reloads settings, reconnects the new profile's platforms)
 Profile-scoped cache invalidation (primarily the synchronous registry
 above; the ProfileSwitchedEvent subscriptions remain belt-and-braces):
-  ChatEventSettingsService (non-blocking generation-guarded clear,
-  issue #395), CurrencyService (settings + unified-target caches,
+  ChatEventSettingsService (non-blocking generation-guarded clear:
+  O(1) swap clear + deferred clear for in-flight/starting loads,
+  issues #395/#413/#421), CurrencyService (settings + unified-target caches,
   generation-guarded fills, issue #395), WatchtimeService (activity
   stamps), StreamEffectsConfigService (provider TTL cache),
   SoundService (re-resolves per-profile sounds directory on the
