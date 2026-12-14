@@ -219,11 +219,13 @@ public class WebServerService : IDisposable
     // Log wording distinguishes the outcomes (issue #390): clean
     // completion logs 'Reaped pending…', a faulted retry logs
     // 'faulted on reap' and never the clean line, and a
-    // still-timing-out retry logs 'still did not complete'. The
-    // faulted-reap log is guarded against a throwing logger (issue
-    // #406, same pattern as the track-time continuation/#377): a
-    // logging fault must not fault the reap/lifecycle call or skip
-    // the settled-prune/still-tracked reporting.
+    // still-timing-out retry logs 'still did not complete'. All
+    // three reap logs are guarded against a throwing logger (issues
+    // #406/#418, same pattern as the track-time continuation/#377):
+    // a logging fault must not fault the reap/lifecycle call, skip
+    // the settled-prune/still-tracked reporting, or change the
+    // outcome — entries are cleared/retained and the return value
+    // is decided exactly as if the log had succeeded.
     private async Task<bool> ReapPendingHostDisposalAsync()
     {
         List<(int Port, Task Pending)> snapshot;
@@ -245,8 +247,19 @@ public class WebServerService : IDisposable
         }
         catch (TimeoutException)
         {
-            _logger.LogWarning(
-                "Pending web server host disposal(s) still did not complete within timeout on retry — remain tracked for the next lifecycle call");
+            try
+            {
+                _logger.LogWarning(
+                    "Pending web server host disposal(s) still did not complete within timeout on retry — remain tracked for the next lifecycle call");
+            }
+            catch
+            {
+                // Guarded like the faulted-reap log below (issues
+                // #406/#418, same pattern as issue #377 def 3): a
+                // throwing logger must not fault this reap/lifecycle
+                // call — the still-pending entries stay tracked and
+                // the reap reports pending regardless.
+            }
             return false;
         }
         catch (Exception ex)
@@ -310,7 +323,18 @@ public class WebServerService : IDisposable
             return !stillTracked;
         }
 
-        _logger.LogInformation("Reaped pending web server host disposal(s)");
+        try
+        {
+            _logger.LogInformation("Reaped pending web server host disposal(s)");
+        }
+        catch
+        {
+            // Guarded like the faulted-reap log above (issues
+            // #406/#418, same pattern as issue #377 def 3): a
+            // throwing logger must not fault this reap/lifecycle
+            // call — the settled entries were already pruned above
+            // and the reap reports cleared regardless.
+        }
         return true;
     }
 

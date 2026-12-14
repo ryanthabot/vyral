@@ -40,6 +40,12 @@ namespace VyralBot.UI.Tests;
 ///    disposal faults while the reap awaits it. Post-fix that stop
 ///    completes without throwing, the pending entry is cleared, and
 ///    a following StartAsync on a free port succeeds.
+/// 3./4. Issue #418 (PR #415 review follow-up): the two adjacent reap
+///    lines — the timeout line ("still did not complete", entry
+///    retained, reap reports pending) and the clean line ("Reaped
+///    pending…", settled entry pruned, reap reports cleared) — get
+///    the same try/catch guard, proven by direct-reap probes aiming
+///    the throwing logger at each line in turn.
 ///
 /// Runs in <see cref="SoundServiceBroadcasterCollectionDefinition"/>
 /// (DisableParallelization): starting the real server owns the
@@ -50,18 +56,25 @@ namespace VyralBot.UI.Tests;
 public class Issue406FaultedReapThrowingLoggerTests
 {
     /// <summary>
-    /// Logger that throws only on the faulted-reap line (the formatted
-    /// message containing "faulted on reap") — the single unguarded log
-    /// call under test. Every other call is recorded normally, so the
+    /// Logger that throws only on one reap line (the formatted message
+    /// containing <see cref="ThrowOnMessageSubstring"/>, "faulted on reap"
+    /// by default for the original #406 probes) — the single log call
+    /// under test. Every other call is recorded normally, so the
     /// track-time continuation's own (already guarded) fault line and
-    /// the ordinary lifecycle logs are unaffected.
+    /// the ordinary lifecycle logs are unaffected. The #418 probes aim
+    /// it at the timeout line ("still did not complete") and the clean
+    /// line ("Reaped pending").
     /// </summary>
     private sealed class ThrowingOnFaultedReapLogger : ILogger<WebServerService>
     {
         private readonly object _gate = new();
         private readonly List<string> _messages = new();
 
+        public string ThrowOnMessageSubstring { get; set; } = "faulted on reap";
+
         public ManualResetEventSlim FaultedReapLogAttempted { get; } = new(false);
+        public ManualResetEventSlim TimeoutReapLogAttempted { get; } = new(false);
+        public ManualResetEventSlim CleanReapLogAttempted { get; } = new(false);
 
         public IReadOnlyList<string> Messages
         {
@@ -77,10 +90,15 @@ public class Issue406FaultedReapThrowingLoggerTests
             var message = formatter(state, exception);
             lock (_gate) _messages.Add(message);
             if (message.Contains("faulted on reap", StringComparison.Ordinal))
-            {
                 FaultedReapLogAttempted.Set();
+            if (message.Contains("still did not complete", StringComparison.Ordinal))
+                TimeoutReapLogAttempted.Set();
+            if (message.Contains("Reaped pending", StringComparison.Ordinal))
+                CleanReapLogAttempted.Set();
+            if (message.Contains(ThrowOnMessageSubstring, StringComparison.Ordinal))
+            {
                 throw new InvalidOperationException(
-                    "throwing logger fault on faulted-reap log (test #406)");
+                    "throwing logger fault on reap log (tests #406/#418)");
             }
         }
     }
@@ -272,6 +290,123 @@ public class Issue406FaultedReapThrowingLoggerTests
         {
             hanging?.Release();
             try { await Task.Run(() => server.Dispose()).WaitAsync(TimeSpan.FromSeconds(15)); }
+            catch { }
+            eventBus.Dispose();
+            provider.Dispose();
+            AudioWebSocketBroadcaster.BroadcastAsync = previousBroadcaster;
+            AudioWebSocketBroadcaster.ResetClientCount();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Probe 3 (issue #418, deterministic direct reap): throwing logger
+    // on the timeout line ("still did not complete") must not fault
+    // the reap; the still-pending entry stays tracked (retained per
+    // semantics) and the reap reports pending (false) after its bound.
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task TimeoutReap_ThrowingLogger_DoesNotFaultReap_EntryRetained()
+    {
+        var previousBroadcaster = AudioWebSocketBroadcaster.BroadcastAsync;
+        AudioWebSocketBroadcaster.BroadcastAsync = null;
+        AudioWebSocketBroadcaster.ResetClientCount();
+
+        var logger = new ThrowingOnFaultedReapLogger
+        {
+            ThrowOnMessageSubstring = "still did not complete",
+        };
+        var (server, eventBus, provider) = CreateHarness(logger);
+        try
+        {
+            var pendingDisposals =
+                (Dictionary<int, Task>)RequiredField("_pendingDisposals").GetValue(server)!;
+            var port = GetFreePort();
+            var never = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            pendingDisposals[port] = never.Task;
+
+            var reapMethod = typeof(WebServerService).GetMethod(
+                    "ReapPendingHostDisposalAsync",
+                    BindingFlags.NonPublic | BindingFlags.Instance)
+                ?? throw new InvalidOperationException(
+                    "ReapPendingHostDisposalAsync moved — update the #406/#418 tests");
+
+            // Pre-fix the throwing logger's exception escapes the
+            // TimeoutException catch (this await throws) instead of
+            // the reap returning false with the entry retained.
+            var reapTask = (Task<bool>)reapMethod.Invoke(server, null)!;
+            var stillPending = await reapTask.WaitAsync(TimeSpan.FromSeconds(15));
+
+            Assert.True(logger.TimeoutReapLogAttempted.IsSet,
+                "the timeout-reap log line was never attempted — the probe did not stage a timed-out reap");
+            Assert.False(stillPending,
+                "reap of a still-running disposal must report pending (false)");
+            Assert.True(
+                pendingDisposals.TryGetValue(port, out var tracked)
+                && ReferenceEquals(tracked, never.Task),
+                "still-pending entry must stay tracked after a timed-out reap despite the throwing logger");
+
+            pendingDisposals.Remove(port);
+            never.TrySetResult();
+        }
+        finally
+        {
+            try { await Task.Run(() => server.Dispose()).WaitAsync(TimeSpan.FromSeconds(10)); }
+            catch { }
+            eventBus.Dispose();
+            provider.Dispose();
+            AudioWebSocketBroadcaster.BroadcastAsync = previousBroadcaster;
+            AudioWebSocketBroadcaster.ResetClientCount();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Probe 4 (issue #418, deterministic direct reap): throwing logger
+    // on the clean line ("Reaped pending …") must not fault the reap;
+    // the settled entry is pruned (cleared per semantics) and the reap
+    // reports nothing still tracked (true).
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task CleanReap_ThrowingLogger_DoesNotFaultReap_SettledEntryPruned()
+    {
+        var previousBroadcaster = AudioWebSocketBroadcaster.BroadcastAsync;
+        AudioWebSocketBroadcaster.BroadcastAsync = null;
+        AudioWebSocketBroadcaster.ResetClientCount();
+
+        var logger = new ThrowingOnFaultedReapLogger
+        {
+            ThrowOnMessageSubstring = "Reaped pending",
+        };
+        var (server, eventBus, provider) = CreateHarness(logger);
+        try
+        {
+            var pendingDisposals =
+                (Dictionary<int, Task>)RequiredField("_pendingDisposals").GetValue(server)!;
+            var port = GetFreePort();
+            pendingDisposals[port] = Task.CompletedTask;
+
+            var reapMethod = typeof(WebServerService).GetMethod(
+                    "ReapPendingHostDisposalAsync",
+                    BindingFlags.NonPublic | BindingFlags.Instance)
+                ?? throw new InvalidOperationException(
+                    "ReapPendingHostDisposalAsync moved — update the #406/#418 tests");
+
+            // Pre-fix the throwing logger's exception escapes the reap
+            // (this await throws) after the prune, faulting the
+            // lifecycle caller instead of returning true.
+            var reapTask = (Task<bool>)reapMethod.Invoke(server, null)!;
+            var stillPending = await reapTask.WaitAsync(TimeSpan.FromSeconds(15));
+
+            Assert.True(logger.CleanReapLogAttempted.IsSet,
+                "the clean-reap log line was never attempted — the probe did not stage a clean reap");
+            Assert.True(stillPending,
+                "reap of a settled disposal must report nothing still tracked");
+            Assert.Empty(pendingDisposals);
+        }
+        finally
+        {
+            try { await Task.Run(() => server.Dispose()).WaitAsync(TimeSpan.FromSeconds(10)); }
             catch { }
             eventBus.Dispose();
             provider.Dispose();
