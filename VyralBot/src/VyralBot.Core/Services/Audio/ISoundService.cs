@@ -34,14 +34,19 @@ public interface ISoundService
     /// Plays a specific sound file directly (for testing).
     /// </summary>
     /// <returns>
-    /// True when the sound was dispatched to at least one enabled output
-    /// (local streamer playback and/or the browser-source broadcast); false
-    /// when nothing played — invalid name, file missing, both
+    /// True when the sound started on at least one enabled output: the
+    /// local streamer player opened the file and began playing (a
+    /// MediaFailed/exception/timeout before that counts as not played —
+    /// #490 tightened this from mere thread dispatch), and/or the
+    /// browser-source broadcast was dispatched. False when nothing
+    /// started — invalid name, file missing, both
     /// StreamerSoundsEnabled/StreamSoundsEnabled off, stream-only playback
-    /// with no broadcaster available, or a playback failure. Never throws:
-    /// fire-and-forget callers may await and ignore the result, while
-    /// callers that must report honestly (deck buttons, workflow nodes)
-    /// map false onto their own failure surface.
+    /// with no broadcaster available, or a local start failure. Never
+    /// throws: fire-and-forget callers may await and ignore the result,
+    /// while callers that must report honestly (deck buttons, workflow
+    /// nodes, test-sound previews) map false onto their own failure
+    /// surface. A failure partway through an already-started local
+    /// playback does not retract a true already reported.
     /// </returns>
     Task<bool> PlaySoundFileAsync(string soundFile, float volume = 1.0f);
     

@@ -133,7 +133,8 @@ platform event → EventBus → ChatViewModel handler (e.g. OnKickFollowAsync)
       volume = MasterVolume/100 × EventVolume_<platform>_<eventType>   (invariant-parse + clamp)
   → PlaySoundFileAsync(soundFile, volume)
       StreamerSoundsEnabled → PlayLocalSoundAsync → PlayWithMediaPlayer (ALL formats, volume applied,
-                              one short-lived STA thread + MediaPlayer per playback so sounds overlap)
+                              one short-lived STA thread + MediaPlayer per playback so sounds overlap;
+                              the caller awaits only the start outcome — opened + playing, #490)
       StreamSoundsEnabled  → serialize camelCase {"type":"play","sound":...,"volume":0..1}
                              → AudioWebSocketBroadcaster.BroadcastAsync
                              → Kestrel /audio-ws → OBS browser source (see browser-sources.md)
@@ -188,7 +189,7 @@ await Task.Run(() => File.Copy(sourceFilePath, destPath));
 
 ### Default sounds: checked, not shipped
 
-At profile load, `MainViewModel` calls `SoundService.InitializeDefaultSoundsAsync()` (MainViewModel.cs:233), which merely checks for five conventional file names and logs an Information message for each missing one (SoundService.cs:424-449):
+At profile load, `MainViewModel` calls `SoundService.InitializeDefaultSoundsAsync()` (MainViewModel.cs:233), which merely checks for five conventional file names and logs an Information message for each missing one (SoundService.cs:456-481):
 
 ```csharp
 var defaultSounds = new Dictionary<string, string>

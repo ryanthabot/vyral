@@ -327,12 +327,19 @@ public class SoundService : ISoundService
         }
     }
 
+    // Upper bound on waiting for the local MediaPlayer to open a file and
+    // start playing (#490). Local files open in well under a second; the
+    // bound only guards against a player that neither opens nor fails.
+    private static readonly TimeSpan LocalPlaybackStartTimeout = TimeSpan.FromSeconds(5);
+
     public async Task<bool> PlaySoundFileAsync(string soundFile, float volume = 1.0f)
     {
-        // True once the sound has been dispatched to at least one enabled
-        // output. Reported to callers that need an honest result (deck
-        // buttons, workflow nodes); fire-and-forget callers ignore it.
-        // Never throws — failures log and come back as false (#459).
+        // True once the sound has started on at least one enabled output:
+        // the browser-source broadcast was dispatched, or the local player
+        // opened the file and began playing. Reported to callers that need
+        // an honest result (deck buttons, workflow nodes, test previews);
+        // fire-and-forget callers ignore it. Never throws — failures log
+        // and come back as false (#459; local start outcome per #490).
         var played = false;
         try
         {
@@ -357,11 +364,13 @@ public class SoundService : ISoundService
                 return false;
             }
 
-            // Play locally for streamer
+            // Play locally for streamer. Started first (its own STA thread)
+            // so the broadcast below overlaps the local open; the start
+            // outcome is awaited after the broadcast leg (#490).
+            Task<bool>? localStart = null;
             if (settings.StreamerSoundsEnabled)
             {
-                _ = Task.Run(() => PlayLocalSoundAsync(filePath, volume));
-                played = true;
+                localStart = PlayLocalSoundAsync(filePath, volume);
             }
 
             // Send to browser source for stream
@@ -392,6 +401,29 @@ public class SoundService : ISoundService
                 else
                 {
                     _logger.LogWarning("No AudioWebSocketBroadcaster available to broadcast audio event");
+                }
+            }
+
+            // Local leg outcome: true only when the player actually opened
+            // the file and called Play() (MediaOpened without a preceding
+            // MediaFailed/exception). A faulting local player therefore
+            // reports false here instead of the old dispatch-only true
+            // (#490); if the stream leg already played, the overall result
+            // stays true.
+            if (localStart != null)
+            {
+                try
+                {
+                    if (await localStart.WaitAsync(LocalPlaybackStartTimeout))
+                    {
+                        played = true;
+                    }
+                }
+                catch (TimeoutException)
+                {
+                    _logger.LogWarning(
+                        "Local playback of {SoundFile} did not start within {Timeout} - treating the local output as not played",
+                        soundFile, LocalPlaybackStartTimeout);
                 }
             }
 
@@ -811,31 +843,43 @@ public class SoundService : ISoundService
         return 1.0f;
     }
 
-    private Task PlayLocalSoundAsync(string filePath, float volume)
+    /// <summary>
+    /// Starts local playback and completes with its start outcome: true
+    /// once the player has opened the file and begun playing, false on
+    /// MediaFailed, a player exception, or a thread that cannot start.
+    /// The returned task does not wait for the sound to finish.
+    /// </summary>
+    private Task<bool> PlayLocalSoundAsync(string filePath, float volume)
     {
         // All supported formats (including .wav) play through WPF MediaPlayer so the
         // volume setting is honored — System.Media.SoundPlayer has no volume API,
         // which made .wav event sounds ignore master/per-event volume. Each playback
         // runs on its own short-lived STA thread with its own MediaPlayer instance,
         // so simultaneous sounds still overlap.
-        PlayWithMediaPlayer(filePath, volume);
-
-        return Task.CompletedTask;
+        return PlayWithMediaPlayer(filePath, volume);
     }
 
     /// <summary>
     /// Plays all supported formats (.wav/.mp3/.ogg/.m4a) via WPF <see cref="MediaPlayer"/>
     /// on a dedicated STA background thread. MediaPlayer's media clock needs a Dispatcher
     /// pump, so the thread runs a Dispatcher that is shut down on MediaEnded/MediaFailed.
+    /// The returned task completes true on MediaOpened once Play() has been
+    /// called, and false if MediaFailed or an exception happens first
+    /// (#490: the start outcome feeds PlaySoundFileAsync's result instead
+    /// of counting mere thread dispatch). Open() load failures surface as
+    /// MediaFailed during the pump, so Play() is called from MediaOpened
+    /// rather than speculatively right after Open().
     /// </summary>
-    private void PlayWithMediaPlayer(string filePath, float volume)
+    private Task<bool> PlayWithMediaPlayer(string filePath, float volume)
     {
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
             MediaPlayer? player = null;
             try
             {
                 player = new MediaPlayer();
+                var mediaPlayer = player;
 
                 void Shutdown()
                 {
@@ -850,22 +894,37 @@ public class SoundService : ISoundService
                     }
                 }
 
-                player.MediaEnded += (s, e) => Shutdown();
-                player.MediaFailed += (s, e) =>
+                mediaPlayer.MediaEnded += (s, e) => Shutdown();
+                mediaPlayer.MediaFailed += (s, e) =>
                 {
                     _logger.LogError(e.ErrorException, "Local playback failed for {FilePath}", filePath);
+                    started.TrySetResult(false);
                     Shutdown();
                 };
+                mediaPlayer.MediaOpened += (s, e) =>
+                {
+                    try
+                    {
+                        mediaPlayer.Volume = Math.Clamp(volume, 0.0, 1.0);
+                        mediaPlayer.Play();
+                        started.TrySetResult(true);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Error playing local sound: {FilePath}", filePath);
+                        started.TrySetResult(false);
+                        Shutdown();
+                    }
+                };
 
-                player.Open(new Uri(filePath));
-                player.Volume = Math.Clamp(volume, 0.0, 1.0);
-                player.Play();
+                mediaPlayer.Open(new Uri(filePath));
 
                 Dispatcher.Run(); // Pump until MediaEnded/MediaFailed shuts the dispatcher down
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error playing local sound: {FilePath}", filePath);
+                started.TrySetResult(false);
                 try
                 {
                     player?.Close();
@@ -879,7 +938,17 @@ public class SoundService : ISoundService
         });
         thread.SetApartmentState(ApartmentState.STA);
         thread.IsBackground = true;
-        thread.Start();
+        try
+        {
+            thread.Start();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error starting local sound thread: {FilePath}", filePath);
+            return Task.FromResult(false);
+        }
+
+        return started.Task;
     }
 }
 
