@@ -132,9 +132,10 @@ public class StreamEffectDiscordOnlyTests
         var xaml = File.ReadAllText(Path.Combine(RepoRoot(),
             "VyralBot", "src", "VyralBot.UI", "Views", "SettingsView.xaml"));
 
-        var sectionStart = xaml.IndexOf("!flashlights [#hex]", StringComparison.Ordinal);
-        Assert.True(sectionStart >= 0, "Stream FX command reference not found in SettingsView.xaml");
-        var section = xaml.Substring(sectionStart, Math.Min(6000, xaml.Length - sectionStart));
+        var section = SourcePin.ExtractSection(
+            xaml,
+            "!flashlights [#hex]",
+            "</materialDesign:Card>");
 
         Assert.Contains("Discord", section);
         Assert.Contains("Discord mod channel", section);

@@ -321,11 +321,12 @@ public class CurrencyGamePayoutFailure456Tests
             // Made whole for the failed credit: stake refunded (== the failed
             // diff at equal bets), so the winner is back to the seed balance.
             Assert.Equal(SeedBalance, currency.BalanceOf(winner));
-            // The failed share must not be claimed as paid out. Check only the
-            // "Winners: ... split ..." segment: when both participants win, the
-            // other winner is legitimately announced as paid while the failed
-            // winner is named in the separate refund sentence — the previous
-            // whole-message check flaked on that correct message (#497 reruns).
+            // The failed share must not be claimed as paid out. Scope the
+            // check to the paid "Winners: ... split ..." segment (as in the
+            // #474 tests): when both participants win, the other winner's
+            // paid split is announced legitimately and this winner is named
+            // in the separate stake-refund sentence — a whole-message
+            // Contains check flakes on that honest refund mention.
             var splitAt = result.Message.IndexOf(" split", StringComparison.Ordinal);
             var winnersAt = result.Message.IndexOf("Winners:", StringComparison.Ordinal);
             if (winnersAt >= 0 && splitAt > winnersAt)
@@ -333,6 +334,7 @@ public class CurrencyGamePayoutFailure456Tests
                 var paidSegment = result.Message[winnersAt..splitAt];
                 Assert.DoesNotContain($"@{winner}", paidSegment);
             }
+            Assert.Contains("refunded", result.Message);
         }
 
         Assert.True(exercised, "No resolution attempted a winner share credit (test is vacuous).");
@@ -363,8 +365,10 @@ public class CurrencyGamePayoutFailure456Tests
 
             exercised = true;
             var winner = failed.Username;
-            Assert.False(result.Message.Contains("split") && result.Message.Contains($"@{winner}"),
-                $"Heist claimed the failed share was paid: {result.Message}");
+            // Every Add fails, so no winner can be paid: no split may be
+            // claimed at all (the failed winner is named only in the
+            // payout-failure sentence).
+            Assert.DoesNotContain("split", result.Message);
             // A stake-refund Add to the failed winner was attempted anyway.
             Assert.True(currency.AttemptedAdds.Count >= 2,
                 $"Expected share-credit + stake-refund attempts, saw {currency.AttemptedAdds.Count}");

@@ -270,9 +270,9 @@ public class Issue276WebServerBroadcasterClearPathTests
         var source = File.ReadAllText(Path.Combine(
             root, "VyralBot/src/VyralBot.Core/Services/Audio/AudioWebSocketBroadcaster.cs"));
 
-        var methodIndex = source.IndexOf("ClearBroadcast", StringComparison.Ordinal);
-        Assert.True(methodIndex >= 0, "ClearBroadcast not found — update the #276 tests");
-        var method = source.Substring(methodIndex, Math.Min(900, source.Length - methodIndex));
+        var method = SourcePin.ExtractMethodBody(
+            source,
+            "public static bool ClearBroadcast(Func<string, Task>? expectedBroadcast)");
 
         // The pre-fix body checked identity and then assigned null in two
         // steps; a reinstall between them was cleared. The fix must be one

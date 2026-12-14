@@ -379,8 +379,8 @@ public class Issue333WebServerGenerationAndDisposeTests
         Assert.Contains("bool _disposed", source);
         Assert.Contains("_disposed", source);
 
-        var startBody = ExtractMethodBody(source, "public async Task<bool> StartAsync(int port = 5000)");
-        var stopBody = ExtractMethodBody(source, "public async Task StopAsync()");
+        var startBody = SourcePin.ExtractMethodBody(source, "public async Task<bool> StartAsync(int port = 5000)");
+        var stopBody = SourcePin.ExtractMethodBody(source, "public async Task StopAsync()");
         Assert.Contains("_disposed", startBody);
         Assert.Contains("_disposed", stopBody);
 
@@ -527,28 +527,6 @@ public class Issue333WebServerGenerationAndDisposeTests
                 return depth >= 1;
         }
         return false;
-    }
-
-    private static string ExtractMethodBody(string source, string signature)
-    {
-        var start = source.IndexOf(signature, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"method '{signature}' not found in WebServerService.cs");
-        var openBrace = source.IndexOf('{', start);
-        Assert.True(openBrace >= 0, $"method '{signature}' has no body opening brace");
-
-        var depth = 0;
-        for (var i = openBrace; i < source.Length; i++)
-        {
-            if (source[i] == '{') depth++;
-            else if (source[i] == '}')
-            {
-                depth--;
-                if (depth == 0)
-                    return source.Substring(openBrace, i - openBrace + 1);
-            }
-        }
-        Assert.Fail($"method '{signature}' body never closes");
-        return string.Empty;
     }
 
     private static string? FindRepoRoot()
