@@ -92,6 +92,28 @@ public sealed class DeckServer : IDisposable
     private int _port;
     private volatile bool _isRunning;
 
+    // Run-generation stamp (issue #532, mirroring WebServerService #311/#333):
+    // stamped at every StartAsync dispatch under _stateLock, and advanced
+    // again by StopAsync / the failed-start teardown BEFORE they cancel the
+    // run token, so the run-task exit observer (AttachRunTaskExitObserver)
+    // can tell an unexpected host exit from an intentional stop. The
+    // running claim and the observer's flip are both made under
+    // _stateLock against this stamp: a fault landing between StartAsync's
+    // post-grace IsCompleted check and its _isRunning=true claim either
+    // fails the locked recheck (host already completed) or is flipped and
+    // reported by the observer immediately after the claim — it can no
+    // longer be overwritten into a permanent false "running".
+    private int _runGeneration;
+
+    /// <summary>
+    /// Test seam (issue #532): when set, StartAsync dispatches this factory
+    /// instead of Task.Run(() =&gt; app.RunAsync(...)) so a test can fault the
+    /// run task at a controlled instant (e.g. just after the 300ms grace
+    /// check). Null in production. The UI project grants InternalsVisibleTo
+    /// to the test project, so this stays internal.
+    /// </summary>
+    internal Func<CancellationToken, Task>? RunTaskFactoryForTests { get; set; }
+
     private readonly ConcurrentDictionary<DeckClientConnection, byte> _clients = new();
 
     // Abandoned host disposals still in flight after a bounded stop
@@ -256,25 +278,37 @@ public sealed class DeckServer : IDisposable
 
             _cts = new CancellationTokenSource();
             _port = port;
-            _runTask = Task.Run(async () =>
-            {
-                try
+
+            // Captured synchronously before dispatch (issue #532): the run
+            // task and its exit observer act on this generation's locals,
+            // never on the shared fields a later Stop/start may replace.
+            var runGeneration = StampNextRunGeneration();
+            var runApp = _app;
+            var runToken = _cts.Token;
+            var runTask = RunTaskFactoryForTests is { } factory
+                ? factory(runToken)
+                : Task.Run(async () =>
                 {
-                    await _app.RunAsync(_cts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "VyralDeck server crashed");
-                    Log($"Server error: {ex.Message}");
-                }
-                finally
-                {
-                    _isRunning = false;
-                }
-            }, _cts.Token);
+                    try
+                    {
+                        await runApp.RunAsync(runToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "VyralDeck server crashed");
+                        Log($"Server error: {ex.Message}");
+                    }
+                    // No _isRunning flip here (issue #532): the exit
+                    // observer below is the single owner of the flip +
+                    // IsRunningChanged(false) + honest log, so the
+                    // transition is observed exactly once, generation-
+                    // guarded, instead of racing the claim below.
+                }, runToken);
+            _runTask = runTask;
+            AttachRunTaskExitObserver(runTask, runGeneration);
 
             StartDiscoveryResponder();
             StartStatePump();
@@ -284,10 +318,10 @@ public sealed class DeckServer : IDisposable
             // (issue #485, mirroring the WebServerService start-honesty
             // pins): a bind fault inside the window (e.g. the port grabbed
             // after IsTcpPortFree released it) faults RunAsync, whose
-            // catch/finally already logged the crash and cleared
-            // _isRunning — claiming success here would overwrite that and
-            // report a dead server as running. Fall into the catch below,
-            // which logs the failure, tears down, and returns false.
+            // catch already logged the crash — claiming success here would
+            // overwrite that and report a dead server as running. Fall
+            // into the catch below, which logs the failure, tears down,
+            // and returns false.
             await Task.Delay(300).ConfigureAwait(false);
             if (_runTask is { IsCompleted: true })
             {
@@ -295,8 +329,41 @@ public sealed class DeckServer : IDisposable
                     "VyralDeck server exited during startup before it could be reported running (see the logged bind/start failure).");
             }
 
-            _isRunning = true;
+            // Locked claim recheck (issue #532): the IsCompleted check
+            // above and this claim are not atomic against a fault landing
+            // between them — recheck liveness and generation under
+            // _stateLock, the same lock the exit observer flips under, so
+            // a host that completed in the gap fails here (catch teardown,
+            // honest false) instead of being overwritten to running. A
+            // fault landing after this lock is flipped + reported by the
+            // observer promptly (see the post-claim recheck below).
+            lock (_stateLock)
+            {
+                if (_runGeneration != runGeneration || runTask.IsCompleted)
+                {
+                    throw new InvalidOperationException(
+                        "VyralDeck server exited during startup before it could be reported running (see the logged bind/start failure).");
+                }
+
+                _isRunning = true;
+            }
+
             IsRunningChanged?.Invoke(this, true);
+
+            // Post-claim recheck (issue #532): if the run task exited
+            // between the locked claim and the true event above, the
+            // observer may already have flipped _isRunning false and fired
+            // false — re-fire false so the LAST status event is honest,
+            // and skip the "Server running" line. If the observer has not
+            // run yet (_isRunning still true here) it flips + fires +
+            // logs promptly after this return; either way the final
+            // status is the observer's honest one.
+            if (runTask.IsCompleted && IsCurrentRunGeneration(runGeneration) && !_isRunning)
+            {
+                IsRunningChanged?.Invoke(this, false);
+                return true;
+            }
+
             Log($"Server running on {LanAddress}:{port} (LAN only).");
             return true;
         }
@@ -309,6 +376,12 @@ public sealed class DeckServer : IDisposable
 
             Log($"Could not start server: {ex.Message}");
             _isRunning = false;
+
+            // Invalidate this generation's exit observer FIRST (issue
+            // #532): the teardown below cancels the run token, and that
+            // completion must not look like an unexpected exit — this
+            // catch already logs the honest failure and owns teardown.
+            StampNextRunGeneration();
 
             // Best-effort failed-start teardown (issue #485): a start that
             // got as far as dispatching the run task may already have
@@ -360,6 +433,12 @@ public sealed class DeckServer : IDisposable
             return;
         }
 
+        // Invalidate the run-task exit observer FIRST (issue #532): the
+        // completion this stop causes by cancelling below is intentional
+        // and must not false-alarm as an unexpected exit — StopAsync owns
+        // the honest stopped/pending reporting. Stamped under _stateLock
+        // so the observer's generation check is atomic with the claim.
+        StampNextRunGeneration();
         _isRunning = false;
 
         // One total monotonic budget for the whole stop (issue #424):
@@ -423,6 +502,102 @@ public sealed class DeckServer : IDisposable
         {
             Log($"Server stop requested; host disposal for port {port} is still pending — the listener may not yet be released.");
         }
+    }
+
+    // Generation stamp/capture under _stateLock (issue #532, mirroring
+    // WebServerService #333): the increment and the observer/claim checks
+    // are atomic with respect to each other — no bare read-modify-write
+    // racing a teardown's stamped generation read.
+    private int StampNextRunGeneration()
+    {
+        lock (_stateLock)
+        {
+            return ++_runGeneration;
+        }
+    }
+
+    private bool IsCurrentRunGeneration(int generation)
+    {
+        lock (_stateLock)
+        {
+            return _runGeneration == generation;
+        }
+    }
+
+    // ── run-task exit observation (issue #532) ───────────────────────────
+    // Attached to the run task at dispatch, before the bind grace: when
+    // the host exits on its own — including a bind fault surfacing JUST
+    // AFTER StartAsync's post-grace completed-check (heavy load delaying
+    // the fault) — this continuation self-reports promptly, without
+    // waiting for the next lifecycle call: it flips _isRunning false
+    // (generation-guarded, under _stateLock — the same lock as the
+    // claim), fires IsRunningChanged(false), stops the state pump and
+    // discovery responder this generation started (StopAsync is a no-op
+    // once _isRunning is false, so nothing else would ever stop them),
+    // and logs the honest fault state. Intentional stops cannot
+    // false-alarm: StopAsync and the failed-start teardown advance the
+    // generation BEFORE cancelling, so their completions are stale here.
+    private void AttachRunTaskExitObserver(Task runTask, int generation)
+    {
+        _ = runTask.ContinueWith(
+            completed => OnRunTaskExited(generation, completed),
+            TaskScheduler.Default);
+    }
+
+    private void OnRunTaskExited(int generation, Task completed)
+    {
+        // Observe any fault first, whatever the generation (reading
+        // Exception keeps it from surfacing as unobserved).
+        Exception? fault = completed.IsFaulted ? completed.Exception : null;
+
+        bool wasRunning;
+        lock (_stateLock)
+        {
+            if (_runGeneration != generation)
+            {
+                // Intentional stop / failed-start teardown / superseded
+                // generation: that owner already reported honestly.
+                return;
+            }
+
+            wasRunning = _isRunning;
+            _isRunning = false;
+        }
+
+        if (!wasRunning)
+        {
+            // Exited during the startup grace before the claim (or
+            // concurrently with it): StartAsync's completed-checks and
+            // failed-start teardown own the honest false + logs, and no
+            // running event was ever fired for this generation.
+            return;
+        }
+
+        // A restart racing this cleanup stamps a new generation before
+        // claiming (300ms grace first), so this recheck keeps the old
+        // generation's false/log from landing on a successor's claim.
+        if (!IsCurrentRunGeneration(generation))
+        {
+            return;
+        }
+
+        StopStatePump();
+        StopDiscoveryResponder();
+
+        // Guarded (issue #414): a throwing logger must not skip the
+        // honest status event below.
+        try
+        {
+            _logger.LogError(fault, "VyralDeck server exited unexpectedly; marking not running");
+        }
+        catch
+        {
+        }
+
+        // Event before the log line: the page's LogLine handler overwrites
+        // the status text, so the honest fault line lands last.
+        IsRunningChanged?.Invoke(this, false);
+        Log("Server exited unexpectedly — no longer running.");
     }
 
     // Bounded host disposal (issue #402, mirroring WebServerService
