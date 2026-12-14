@@ -33,6 +33,12 @@ public class Issue499PayoutRefundAndSocialGoalSaveRetryTests
 
         /// <summary>Number of upcoming SaveViewerGoalCompletionAsync calls that throw.</summary>
         public int FailNextCompletionSaves { get; set; }
+        /// <summary>
+        /// Number of upcoming RewardApplied=true saves that throw (issue #518
+        /// write-ahead order: the pending-marker save must succeed first, so
+        /// the save-retry fault is targeted at the applied save).
+        /// </summary>
+        public int FailNextAppliedSaves { get; set; }
         public int CompletionSaveAttempts { get; private set; }
 
         private static string Key(Guid goalId, string viewerId) => $"{goalId}|{viewerId}";
@@ -42,6 +48,7 @@ public class Issue499PayoutRefundAndSocialGoalSaveRetryTests
             Id = c.Id, GoalId = c.GoalId, ViewerId = c.ViewerId,
             Username = c.Username, Platform = c.Platform,
             CompletedAt = c.CompletedAt, RewardApplied = c.RewardApplied,
+            RewardCreditPending = c.RewardCreditPending,
         };
 
         public ViewerGoalCompletion? StoredCompletion(Guid goalId, string viewerId)
@@ -69,6 +76,11 @@ public class Issue499PayoutRefundAndSocialGoalSaveRetryTests
                 FailNextCompletionSaves--;
                 throw new InvalidOperationException("simulated completion save failure");
             }
+            if (completion.RewardApplied && FailNextAppliedSaves > 0)
+            {
+                FailNextAppliedSaves--;
+                throw new InvalidOperationException("simulated completion save failure");
+            }
             _completions[Key(completion.GoalId, completion.ViewerId)] = Clone(completion);
             return Task.CompletedTask;
         }
@@ -90,6 +102,7 @@ public class Issue499PayoutRefundAndSocialGoalSaveRetryTests
         public bool DelayAdds { get; set; }
         public List<(string Username, string Platform, int Amount, string TransactionType)> AddAttempts { get; } = new();
         public List<(string Username, string Platform, int Amount, string TransactionType)> SuccessfulAdds { get; } = new();
+        public List<CurrencyTransaction> Transactions { get; } = new();
 
         private static string Key(string u, string p) => $"{u}|{p}";
         private int GetSync(string u, string p) => Balances.TryGetValue(Key(u, p), out var b) ? b : 0;
@@ -108,6 +121,11 @@ public class Issue499PayoutRefundAndSocialGoalSaveRetryTests
             if (FailAddAmounts.Contains(amount)) return false; // transient fault: no credit, no throw
             SuccessfulAdds.Add((username, platform, amount, transactionType));
             Balances[Key(username, platform)] = GetSync(username, platform) + amount;
+            Transactions.Add(new CurrencyTransaction
+            {
+                Username = username, Platform = platform, Amount = amount,
+                TransactionType = transactionType, Reason = reason, Timestamp = DateTime.UtcNow,
+            });
             return true;
         }
 
@@ -123,7 +141,13 @@ public class Issue499PayoutRefundAndSocialGoalSaveRetryTests
         public Task<IEnumerable<UserCurrency>> GetAllBalancesAsync(string username) => throw new NotImplementedException();
         public Task<bool> TransferCurrencyAsync(string fromUsername, string fromPlatform, string toUsername, string toPlatform, int amount) => throw new NotImplementedException();
         public Task<IEnumerable<UserCurrency>> GetLeaderboardAsync(int limit = 10, string? platform = null) => throw new NotImplementedException();
-        public Task<IEnumerable<CurrencyTransaction>> GetTransactionHistoryAsync(string username, string? platform = null, int limit = 50) => throw new NotImplementedException();
+        public Task<IEnumerable<CurrencyTransaction>> GetTransactionHistoryAsync(string username, string? platform = null, int limit = 50)
+            => Task.FromResult<IEnumerable<CurrencyTransaction>>(Transactions
+                .Where(t => string.Equals(t.Username, username, StringComparison.OrdinalIgnoreCase)
+                    && (platform == null || string.Equals(t.Platform, platform, StringComparison.OrdinalIgnoreCase)))
+                .OrderByDescending(t => t.Timestamp)
+                .Take(limit)
+                .ToList());
         public Task AwardChatActivityAsync(string username, string platform, string? channelId = null) => throw new NotImplementedException();
         public Task AwardWatchTimeAsync(string username, string platform) => throw new NotImplementedException();
         public Task AwardEventBonusAsync(string username, string platform, string eventType, int multiplier = 1) => throw new NotImplementedException();
@@ -287,7 +311,9 @@ public class Issue499PayoutRefundAndSocialGoalSaveRetryTests
     public async Task SocialGoal_WhenCreditSucceedsButSaveThrows_RetryDoesNotCreditAgainAndAnnouncesOnce()
     {
         var f = CreateGoalFixture();
-        f.Data.FailNextCompletionSaves = 1;
+        // Issue #518 order: the pending-marker save happens before the credit,
+        // so the interrupted save is the RewardApplied=true one.
+        f.Data.FailNextAppliedSaves = 1;
 
         await EvaluateToleratingSaveFaultAsync(f);
 
@@ -301,6 +327,8 @@ public class Issue499PayoutRefundAndSocialGoalSaveRetryTests
         var stored = f.Data.StoredCompletion(f.Goal.Id, "viewer-1");
         Assert.True(stored == null || !stored.RewardApplied,
             "the failed save must not have persisted RewardApplied=true");
+        // The durable pending marker (not just the in-memory mark) is held.
+        Assert.True(stored is { RewardCreditPending: true });
 
         // Fault clears: retry must complete the reward WITHOUT crediting again,
         // and the announcement must match the single credit.
@@ -342,7 +370,7 @@ public class Issue499PayoutRefundAndSocialGoalSaveRetryTests
     public async Task SocialGoal_WhenSaveThrowsTwice_RetriesStillCreditOnlyOnce()
     {
         var f = CreateGoalFixture();
-        f.Data.FailNextCompletionSaves = 2;
+        f.Data.FailNextAppliedSaves = 2;
 
         await EvaluateToleratingSaveFaultAsync(f);
         await EvaluateToleratingSaveFaultAsync(f);

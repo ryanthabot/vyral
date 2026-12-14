@@ -22,4 +22,15 @@ public class ViewerGoalCompletion
 
     /// <summary>Whether the goal reward has already been granted to this viewer.</summary>
     public bool RewardApplied { get; set; }
+
+    /// <summary>
+    /// Durable write-ahead intent marker (issue #518): persisted BEFORE the
+    /// currency credit is attempted, and cleared only when
+    /// <see cref="RewardApplied"/> is persisted. A row left with
+    /// RewardCreditPending=true and RewardApplied=false means a previous
+    /// process died somewhere between intent and applied-save; the next
+    /// evaluation recovers it exactly once (ledger-checked — see
+    /// SocialGoalService) instead of crediting blindly.
+    /// </summary>
+    public bool RewardCreditPending { get; set; }
 }
