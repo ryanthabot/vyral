@@ -94,6 +94,17 @@ public class KickLibChatService : IKickService, IDisposable
     private string? _botUsername;
     private bool _disposed;
 
+    // Published connection-state tracking (#529, mirroring
+    // DiscordService.SetConnectionState): -1 = never published (so the
+    // first manual disconnect still publishes Connected=false, as it
+    // always has), 0 = disconnected published, 1 = connected published.
+    // _intentionalDisconnect makes a deliberate DisconnectAsync terminal
+    // until the next manual connect, so a racing Pusher reconnect cannot
+    // flap the UI back to Connected.
+    private readonly object _connectionStateLock = new();
+    private int _publishedConnectionState = -1;
+    private bool _intentionalDisconnect;
+
     public bool IsConnected => _kickClient.IsConnected;
     public string? Channel => _currentChannel;
     public string? BotUsername => _botUsername;
@@ -175,6 +186,14 @@ public class KickLibChatService : IKickService, IDisposable
             _botUsername = username;
             _currentChannel = channelName;
 
+            // A manual connect re-arms the Pusher callbacks (#529): clear any
+            // intentional-disconnect suppression BEFORE connecting so the
+            // OnConnected fired during ConnectAsync publishes normally.
+            lock (_connectionStateLock)
+            {
+                _intentionalDisconnect = false;
+            }
+
             // Get platform from database to access credentials and channel IDs
             _platform = await _dataService.GetPlatformByNameAsync("Kick");
             if (_platform == null)
@@ -216,15 +235,9 @@ public class KickLibChatService : IKickService, IDisposable
             _logger.LogInformation("✅ Successfully connected to Kick chat (KickLib) - Chatroom: {ChatroomId}", _chatroomId);
             _logger.LogInformation("⏳ Waiting for messages on chatroom {ChatroomId}...", _chatroomId);
 
-            // Publish platform connection event
-            await _eventBus.PublishAsync(new PlatformConnectionChangedEvent
-            {
-                Source = "KickLibChatService",
-                Platform = "Kick",
-                Connected = true,
-                Channel = _currentChannel,
-                BotUsername = _botUsername
-            });
+            // Publish platform connection event (deduped against OnConnected,
+            // which may already have published it during ConnectAsync — #529).
+            SetConnectionState(connected: true);
         }
         catch (Exception ex)
         {
@@ -237,6 +250,14 @@ public class KickLibChatService : IKickService, IDisposable
     {
         try
         {
+            // Intentional disconnect is terminal until the next manual
+            // connect (#529): suppress any racing Pusher reconnect callback
+            // so the UI cannot flap back to Connected afterwards.
+            lock (_connectionStateLock)
+            {
+                _intentionalDisconnect = true;
+            }
+
             if (_kickClient.IsConnected)
             {
                 _logger.LogInformation("🔌 Disconnecting from Kick chat...");
@@ -244,15 +265,9 @@ public class KickLibChatService : IKickService, IDisposable
                 _logger.LogInformation("✅ Disconnected from Kick chat");
             }
 
-            // Publish platform disconnection event
-            await _eventBus.PublishAsync(new PlatformConnectionChangedEvent
-            {
-                Source = "KickLibChatService",
-                Platform = "Kick",
-                Connected = false,
-                Channel = _currentChannel,
-                BotUsername = _botUsername
-            });
+            // Publish platform disconnection event, last and deduped against
+            // the OnDisconnected the client disconnect may have fired (#529).
+            SetConnectionState(connected: false);
         }
         catch (Exception ex)
         {
@@ -964,14 +979,78 @@ public class KickLibChatService : IKickService, IDisposable
         _logger.LogInformation("💰 Kicks gifted: {Amount} by {Username}", gift.Gift.Amount, gift.Sender.Username);
     }
 
+    /// <summary>
+    /// Publishes a Kick <see cref="PlatformConnectionChangedEvent"/> on a real
+    /// state transition only (mirrors DiscordService.SetConnectionState,
+    /// #529). All four sites route through here — the manual
+    /// connect/disconnect paths and the Pusher OnConnected/OnDisconnected
+    /// auto-reconnect callbacks — so a drop/recover cycle updates Chat Hub,
+    /// Chat and Home instead of leaving the stale "Connected" UI up, and a
+    /// callback racing a manual path cannot double-publish the same state.
+    /// </summary>
+    private void SetConnectionState(bool connected)
+    {
+        lock (_connectionStateLock)
+        {
+            var state = connected ? 1 : 0;
+            if (_publishedConnectionState == state)
+            {
+                return;
+            }
+
+            _publishedConnectionState = state;
+        }
+
+        PublishConnectionChanged(connected);
+    }
+
+    private void PublishConnectionChanged(bool connected)
+    {
+        var connectionEvent = new PlatformConnectionChangedEvent
+        {
+            Source = "KickLibChatService",
+            Platform = "Kick",
+            Connected = connected,
+            Channel = _currentChannel,
+            BotUsername = _botUsername
+        };
+
+        // Invoked directly (no Task.Run): PublishAsync is a non-blocking
+        // channel write that completes synchronously in the normal path, so
+        // the enqueue happens here, on the callback thread, before the
+        // helper's first await (#33).
+        _ = SafePublishAsync(connectionEvent, nameof(PlatformConnectionChangedEvent));
+    }
+
     private void OnConnected(object? sender, ClientConnectedArgs e)
     {
         _logger.LogInformation("✅ KickLib client connected to Pusher (Socket ID: {SocketId})", e.SocketId);
+
+        // Pusher auto-reconnect recovered (#529): tell subscribers — unless
+        // the streamer intentionally disconnected, in which case a racing
+        // reconnect must not flap the UI back to Connected.
+        bool intentional;
+        lock (_connectionStateLock)
+        {
+            intentional = _intentionalDisconnect;
+        }
+
+        if (intentional)
+        {
+            _logger.LogInformation("🔌 Ignoring Pusher reconnect after intentional Kick disconnect");
+            return;
+        }
+
+        SetConnectionState(connected: true);
     }
 
     private void OnDisconnected(object? sender, EventArgs e)
     {
         _logger.LogWarning("⚠️ KickLib client disconnected from Pusher");
+
+        // Pusher dropped (auto-reconnect pending): surface it immediately
+        // (#529) instead of leaving Chat Hub/Chat/Home on a stale Connected.
+        SetConnectionState(connected: false);
     }
 
     #endregion
