@@ -71,30 +71,15 @@ public class StreamEffectChannelGatingTests
             "VyralBot", "src", "VyralBot.UI", "ViewModels", "ChatViewModel.cs"));
     }
 
-    /// <summary>Source of IsStreamEffectChannelAsync only (to the next member).</summary>
+    /// <summary>Body of IsStreamEffectChannelAsync only.</summary>
     private static string StreamEffectGateSource()
-    {
-        var src = ChatViewModelSource();
-        var start = src.IndexOf("Task<bool> IsStreamEffectChannelAsync", StringComparison.Ordinal);
-        Assert.True(start >= 0, "IsStreamEffectChannelAsync not found in ChatViewModel.cs");
-        // Back up to the declaration line start.
-        start = src.LastIndexOf('\n', start) + 1;
-        var end = src.IndexOf("\n\tprivate async Task<string?> ResolveModChannelIdAsync", start, StringComparison.Ordinal);
-        Assert.True(end > start, "End of IsStreamEffectChannelAsync not found");
-        return src.Substring(start, end - start);
-    }
+        => SourcePin.ExtractMethodBody(ChatViewModelSource(),
+            "Task<bool> IsStreamEffectChannelAsync");
 
-    /// <summary>Source of the private ResolveModChannelIdAsync helper only.</summary>
+    /// <summary>Body of the private ResolveModChannelIdAsync helper only.</summary>
     private static string ResolveModChannelSource()
-    {
-        var src = ChatViewModelSource();
-        var start = src.IndexOf("Task<string?> ResolveModChannelIdAsync", StringComparison.Ordinal);
-        Assert.True(start >= 0, "ChatViewModel.ResolveModChannelIdAsync not found");
-        start = src.LastIndexOf('\n', start) + 1;
-        var end = src.IndexOf("\n\tprivate void RememberDiscordBotOrigin", start, StringComparison.Ordinal);
-        Assert.True(end > start, "End of ResolveModChannelIdAsync not found");
-        return src.Substring(start, end - start);
-    }
+        => SourcePin.ExtractMethodBody(ChatViewModelSource(),
+            "Task<string?> ResolveModChannelIdAsync");
 
     // ------------------------------------------------------------------
     // Wiring: streamfx must not use the legacy allow-all rule, and a null

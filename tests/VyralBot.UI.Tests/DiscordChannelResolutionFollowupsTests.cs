@@ -103,7 +103,7 @@ public class DiscordChannelResolutionFollowupsTests
 
         var appSource = File.ReadAllText(Path.Combine(root,
             "VyralBot", "src", "VyralBot.UI", "App.xaml.cs"));
-        var wiring = Extract(appSource, "modEngine.ModChannelIdProvider =", "modEngine.ModerationInvoker");
+        var wiring = SourcePin.ExtractSection(appSource, "modEngine.ModChannelIdProvider =", "modEngine.ModerationInvoker");
 
         // The mod-channel wiring (provider + subscriber pre-filter) must
         // resolve against each message's origin bot, never the Primary bot.
@@ -198,7 +198,7 @@ public class DiscordChannelResolutionFollowupsTests
         return null;
     }
 
-    /// <summary>Source of IsStreamEffectChannelAsync only (to the next member).</summary>
+    /// <summary>Body of IsStreamEffectChannelAsync only.</summary>
     private static string StreamEffectGateSource()
     {
         var root = FindRepoRoot()
@@ -206,20 +206,6 @@ public class DiscordChannelResolutionFollowupsTests
                 "Could not locate repo root containing ChatViewModel.cs from " + AppContext.BaseDirectory);
         var src = File.ReadAllText(Path.Combine(root,
             "VyralBot", "src", "VyralBot.UI", "ViewModels", "ChatViewModel.cs"));
-        var start = src.IndexOf("Task<bool> IsStreamEffectChannelAsync", StringComparison.Ordinal);
-        Assert.True(start >= 0, "IsStreamEffectChannelAsync not found in ChatViewModel.cs");
-        start = src.LastIndexOf('\n', start) + 1;
-        var end = src.IndexOf("\n\tprivate async Task<string?> ResolveModChannelIdAsync", start, StringComparison.Ordinal);
-        Assert.True(end > start, "End of IsStreamEffectChannelAsync not found");
-        return src.Substring(start, end - start);
-    }
-
-    private static string Extract(string source, string startMarker, string endMarker)
-    {
-        var start = source.IndexOf(startMarker, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"Could not find '{startMarker}' in source.");
-        var end = source.IndexOf(endMarker, start, StringComparison.Ordinal);
-        Assert.True(end > start, $"Could not find '{endMarker}' after '{startMarker}' in source.");
-        return source[start..end];
+        return SourcePin.ExtractMethodBody(src, "Task<bool> IsStreamEffectChannelAsync");
     }
 }

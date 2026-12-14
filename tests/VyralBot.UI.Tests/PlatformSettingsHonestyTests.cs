@@ -39,7 +39,7 @@ public class PlatformSettingsHonestyTests
     public void SettingsView_FacebookCard_IsDisabledComingSoon_NotFakeConfigure()
     {
         var xaml = ReadRepoFile(SettingsViewRelativePath);
-        var section = Slice(xaml, "<!-- Facebook Gaming Platform Card", "<!-- Rumble Platform Card");
+        var section = SourcePin.ExtractSection(xaml, "<!-- Facebook Gaming Platform Card", "<!-- Rumble Platform Card");
 
         Assert.Contains("IsEnabled=\"False\"", section);
         Assert.Contains("Coming Soon", section, StringComparison.OrdinalIgnoreCase);
@@ -51,7 +51,7 @@ public class PlatformSettingsHonestyTests
     public void SettingsView_RumbleCard_IsDisabledComingSoon_NotFakeConfigure()
     {
         var xaml = ReadRepoFile(SettingsViewRelativePath);
-        var section = Slice(xaml, "<!-- Rumble Platform Card", "</UniformGrid>");
+        var section = SourcePin.ExtractSection(xaml, "<!-- Rumble Platform Card", "</UniformGrid>");
 
         Assert.Contains("IsEnabled=\"False\"", section);
         Assert.Contains("Coming Soon", section, StringComparison.OrdinalIgnoreCase);
@@ -63,7 +63,7 @@ public class PlatformSettingsHonestyTests
     public void SettingsView_DiscordCard_IsEnabledAndRoutes_NotUnavailable()
     {
         var xaml = ReadRepoFile(SettingsViewRelativePath);
-        var section = Slice(xaml, "<!-- Discord Platform Card", "<!-- OBS Platform Card");
+        var section = SourcePin.ExtractSection(xaml, "<!-- Discord Platform Card", "<!-- OBS Platform Card");
 
         Assert.DoesNotContain("IsEnabled=\"False\"", section);
         Assert.DoesNotContain("not available yet", section, StringComparison.OrdinalIgnoreCase);
@@ -74,7 +74,7 @@ public class PlatformSettingsHonestyTests
     public void SettingsView_ObsCard_IsEnabledAndRoutes_NotUnavailable()
     {
         var xaml = ReadRepoFile(SettingsViewRelativePath);
-        var section = Slice(xaml, "<!-- OBS Platform Card", "<!-- Facebook Gaming Platform Card");
+        var section = SourcePin.ExtractSection(xaml, "<!-- OBS Platform Card", "<!-- Facebook Gaming Platform Card");
 
         Assert.DoesNotContain("IsEnabled=\"False\"", section);
         Assert.DoesNotContain("not available yet", section, StringComparison.OrdinalIgnoreCase);
@@ -127,7 +127,7 @@ public class PlatformSettingsHonestyTests
     public void PlatformsView_ObsCard_IsNotComingSoon()
     {
         var xaml = ReadRepoFile(PlatformsViewRelativePath);
-        var section = Slice(xaml, "<!-- OBS Card", "<!-- Facebook Gaming Card");
+        var section = SourcePin.ExtractSection(xaml, "<!-- OBS Card", "<!-- Facebook Gaming Card");
 
         Assert.DoesNotContain("Coming Soon", section);
         Assert.DoesNotContain("Not Available", section);
@@ -147,6 +147,9 @@ public class PlatformSettingsHonestyTests
         }
 
         var end = xaml.IndexOf("<!-- Discord Connection Section", start, StringComparison.Ordinal);
+        // Not SourcePin.ExtractSection: this pin deliberately tolerates the
+        // section running to EOF (absent following marker) instead of
+        // asserting both delimiters exist.
         var section = end > start ? xaml[start..end] : xaml[start..];
 
         Assert.DoesNotContain("All systems operational", section);
@@ -164,15 +167,6 @@ public class PlatformSettingsHonestyTests
         // Honest configured-vs-connected distinction (e.g. "Configured — not
         // connected" / "Signed in — not connected") rather than DB status echo.
         Assert.Matches(new Regex("Configured|Signed in|not connected", RegexOptions.IgnoreCase), source);
-    }
-
-    private static string Slice(string text, string startMarker, string endMarker)
-    {
-        var start = text.IndexOf(startMarker, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"Marker not found: {startMarker}");
-        var end = text.IndexOf(endMarker, start, StringComparison.Ordinal);
-        Assert.True(end > start, $"End marker not found after {startMarker}: {endMarker}");
-        return text[start..end];
     }
 
     private static string ReadRepoFile(string relativePath)

@@ -179,32 +179,23 @@ public class TwitchIrcSendFailure458Tests
             "Could not locate VyralBot/src/VyralBot.Integrations/Twitch/LightweightTwitchIrc.cs from " + AppContext.BaseDirectory);
     }
 
-    private static string ExtractBody(string source, string signature, string nextSignature)
-    {
-        var start = source.IndexOf(signature, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"Signature not found: {signature} — update the #458 tests.");
-        var end = source.IndexOf(nextSignature, start, StringComparison.Ordinal);
-        Assert.True(end > start, $"No following member after: {signature} — update the #458 tests.");
-        return source[start..end];
-    }
-
     [Fact]
     public void SendPaths_ChatSendThrows_ProtocolSendsStayBestEffort_SourcePin()
     {
         var source = ReadIrcSource();
 
         // Raw send: throws when not open, never catches-and-returns.
-        var raw = ExtractBody(source, "private async Task SendRawAsync", "private async Task SendRawBestEffortAsync");
+        var raw = SourcePin.ExtractMethodBody(source, "private async Task SendRawAsync");
         Assert.Contains("throw new InvalidOperationException(\"Not connected to Twitch IRC.\")", raw);
         Assert.DoesNotContain("catch", raw);
 
         // Best-effort wrapper: the ONLY swallow left, and it logs.
-        var bestEffort = ExtractBody(source, "private async Task SendRawBestEffortAsync", "public async Task SendMessageAsync");
+        var bestEffort = SourcePin.ExtractMethodBody(source, "private async Task SendRawBestEffortAsync");
         Assert.Contains("catch (Exception ex)", bestEffort);
         Assert.Contains("LogWarning", bestEffort);
 
         // Chat send: throws when disconnected and wraps send faults.
-        var send = ExtractBody(source, "public async Task SendMessageAsync", "private async Task KeepAliveAsync");
+        var send = SourcePin.ExtractMethodBody(source, "public async Task SendMessageAsync");
         Assert.Contains("throw new InvalidOperationException(\"Not connected to Twitch IRC.\")", send);
         Assert.Contains("throw new InvalidOperationException(\"Failed to send message to Twitch chat.\", ex)", send);
 
@@ -220,7 +211,7 @@ public class TwitchIrcSendFailure458Tests
     public void TwitchServiceSend_PropagatesIrcFailureWithoutCatching_SourcePin()
     {
         var source = ReadTwitchServiceSource();
-        var body = ExtractBody(source, "public async Task SendMessageAsync(string message)", "#region Stream Management");
+        var body = SourcePin.ExtractMethodBody(source, "public async Task SendMessageAsync(string message)");
 
         Assert.Contains("await _client!.SendMessageAsync(message);", body);
         Assert.DoesNotContain("catch", body);

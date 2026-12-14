@@ -95,7 +95,14 @@ public class NgrokServicePipeDrainTests
     public void VersionProbe_GoesThroughProcessManager_AndKillsOnTimeout()
     {
         var source = NgrokServiceSource();
-        var probe = ExtractIsNgrokInstalledBlock(source);
+        // The probe may be sync (bool) or async (Task<bool>) depending on
+        // the delegation shape; pick whichever signature is present, then
+        // take its brace-balanced body via SourcePin.
+        var probeSignature = new[] { "bool IsNgrokInstalled", "Task<bool> IsNgrokInstalled" }
+            .FirstOrDefault(needle => source.Contains(needle, StringComparison.Ordinal));
+        Assert.True(probeSignature != null,
+            "IsNgrokInstalled probe method not found — update the #14 tests");
+        var probe = SourcePin.ExtractMethodBody(source, probeSignature!);
 
         // Issue #152 consolidation: the probe implementation lives in the
         // single shared NgrokVersionProbe helper; this service's probe
@@ -444,42 +451,6 @@ public class NgrokServicePipeDrainTests
         Assert.False(started);
         Assert.Single(manager.Captured);
         Assert.Empty(manager.StartedPids);
-    }
-
-    /// <summary>
-    /// Extracts the IsNgrokInstalled / IsNgrokInstalledAsync method body via
-    /// brace matching, so assertions target the probe specifically rather
-    /// than the whole file (StartTunnelAsync legitimately uses
-    /// StartProcessAsync already).
-    /// </summary>
-    private static string ExtractIsNgrokInstalledBlock(string source)
-    {
-        var definition = -1;
-        foreach (var needle in new[] { "bool IsNgrokInstalled", "Task<bool> IsNgrokInstalled" })
-        {
-            definition = source.IndexOf(needle, StringComparison.Ordinal);
-            if (definition >= 0)
-            {
-                break;
-            }
-        }
-
-        Assert.True(definition >= 0,
-            "IsNgrokInstalled probe method not found — update the #14 tests");
-
-        var openBrace = source.IndexOf('{', definition);
-        Assert.True(openBrace >= 0, "Probe method has no body opening brace");
-        var depth = 0;
-        for (var i = openBrace; i < source.Length; i++)
-        {
-            if (source[i] == '{') depth++;
-            else if (source[i] == '}' && --depth == 0)
-            {
-                return source[definition..(i + 1)];
-            }
-        }
-
-        throw new InvalidOperationException("Unbalanced braces in probe method");
     }
 
     private static string? FindRepoRoot()

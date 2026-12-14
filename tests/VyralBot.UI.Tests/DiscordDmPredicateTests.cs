@@ -170,32 +170,17 @@ public class DiscordDmPredicateTests
         => File.ReadAllText(Path.Combine(RepoRoot(),
             "VyralBot", "src", "VyralBot.UI", "ViewModels", "ChatViewModel.cs"));
 
-    private static string Slice(string src, string startMarker, string endMarker, string name)
-    {
-        var start = src.IndexOf(startMarker, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"{name} not found in ChatViewModel.cs");
-        var end = src.IndexOf(endMarker, start + startMarker.Length, StringComparison.Ordinal);
-        Assert.True(end > start, $"End of {name} not found in ChatViewModel.cs");
-        return src.Substring(start, end - start);
-    }
-
     private static string UnifiedHandlerSource()
-        => Slice(ChatViewModelSource(),
-            "private async Task OnChatMessageReceivedAsync",
-            "private async Task On",
-            "OnChatMessageReceivedAsync");
+        => SourcePin.ExtractMethodBody(ChatViewModelSource(),
+            "private async Task OnChatMessageReceivedAsync");
 
     private static string DiscordHandlerSource()
-        => Slice(ChatViewModelSource(),
-            "private async Task OnDiscordChatMessageReceivedAsync",
-            "private async Task OnKickFollowAsync",
-            "OnDiscordChatMessageReceivedAsync");
+        => SourcePin.ExtractMethodBody(ChatViewModelSource(),
+            "private async Task OnDiscordChatMessageReceivedAsync");
 
     private static string StreamEffectGateSource()
-        => Slice(ChatViewModelSource(),
-            "private async Task<bool> TryHandleStreamEffectCommandAsync",
-            "private async Task<bool> IsStreamEffectChannelAsync",
-            "TryHandleStreamEffectCommandAsync");
+        => SourcePin.ExtractMethodBody(ChatViewModelSource(),
+            "private async Task<bool> TryHandleStreamEffectCommandAsync");
 
     private static int CountOccurrences(string haystack, string needle)
     {

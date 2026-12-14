@@ -184,13 +184,8 @@ public class Issue433WebServerDisposeAppBoundedThrowingLoggerTests
     public void DisposeAppBoundedUntil_TracksBeforeLoggingAndCreatesDisposalInsideTry_SourcePin()
     {
         var source = ReadWebServerServiceSource();
-        var methodStart = source.IndexOf(
-            "private async Task<bool> DisposeAppBoundedUntilAsync", StringComparison.Ordinal);
-        Assert.True(methodStart >= 0, "DisposeAppBoundedUntilAsync not found — update the #433 tests");
-        var methodEnd = source.IndexOf(
-            "private void TrackPendingDisposal", methodStart, StringComparison.Ordinal);
-        Assert.True(methodEnd > methodStart, "TrackPendingDisposal not found after DisposeAppBoundedUntilAsync");
-        var body = source.Substring(methodStart, methodEnd - methodStart);
+        var body = SourcePin.ExtractMethodBody(source,
+            "private async Task<bool> DisposeAppBoundedUntilAsync");
 
         var tryAt = body.IndexOf("try", StringComparison.Ordinal);
         var createAt = body.IndexOf("app.DisposeAsync().AsTask()", StringComparison.Ordinal);

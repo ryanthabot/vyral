@@ -490,7 +490,7 @@ public class DiscordChatStoreBoundedChannelTests
         }
         else
         {
-            var safeStoreBlock = ExtractSafeStoreBlock(discordSource);
+            var safeStoreBlock = SourcePin.ExtractMethodBody(discordSource, "void SafeStoreAsync");
             if (safeStoreBlock.Contains("Task.Run("))
             {
                 violations.Add("DiscordService: SafeStoreAsync still launches a per-message Task.Run");
@@ -507,27 +507,6 @@ public class DiscordChatStoreBoundedChannelTests
         Assert.True(violations.Count == 0,
             "Discord chat persistence does not follow the bounded-consumer pattern (#90):\n"
             + string.Join("\n", violations));
-    }
-
-    /// <summary>Extracts the SafeStoreAsync method body via brace matching.</summary>
-    private static string ExtractSafeStoreBlock(string source)
-    {
-        var at = source.IndexOf("void SafeStoreAsync", StringComparison.Ordinal);
-        Assert.True(at >= 0,
-            "SafeStoreAsync not found in DiscordService — update the #90 tests");
-        var openBrace = source.IndexOf('{', at);
-        Assert.True(openBrace >= 0, "SafeStoreAsync has no body opening brace");
-        var depth = 0;
-        for (var i = openBrace; i < source.Length; i++)
-        {
-            if (source[i] == '{') depth++;
-            else if (source[i] == '}' && --depth == 0)
-            {
-                return source[openBrace..(i + 1)];
-            }
-        }
-
-        throw new InvalidOperationException("Unbalanced braces in SafeStoreAsync");
     }
 
     // ------------------------------------------------------------------
