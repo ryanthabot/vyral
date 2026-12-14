@@ -205,9 +205,19 @@ public partial class AudioSettingsViewModel : ViewModelBase, IDisposable
             // AudioSettings blob on every play, so the Streamer/Stream output toggles
             // gate the test exactly like real events, at the current master volume.
             var testSound = soundFiles.First();
-            await _soundService.PlaySoundFileAsync(testSound, MasterVolume / 100f);
+            var played = await _soundService.PlaySoundFileAsync(testSound, MasterVolume / 100f);
 
-            _logger.LogInformation("✅ Test sound played: {SoundFile}", testSound);
+            // Honest gating (#490): only claim success when the sound
+            // actually started on an enabled output. SoundService logs the
+            // specific reason (toggles off / no broadcaster / local fault).
+            if (played)
+            {
+                _logger.LogInformation("✅ Test sound played: {SoundFile}", testSound);
+            }
+            else
+            {
+                _logger.LogWarning("❌ Test sound did not play: {SoundFile} - check the Streamer/Stream sound toggles and the local audio output (see the sound log for the reason)", testSound);
+            }
         }
         catch (Exception ex)
         {

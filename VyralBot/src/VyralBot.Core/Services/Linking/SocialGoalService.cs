@@ -76,6 +76,25 @@ public class SocialGoalService : ISocialGoalService
     private bool _goalsEnabled = true;
     private DateTime _goalsEnabledLoadedAtUtc = DateTime.MinValue;
 
+    // Serializes the credit-then-persist sequence (issue #499): the completion
+    // row is re-read under this gate so two concurrent evaluations for the same
+    // viewer cannot both credit before either persists RewardApplied=true.
+    // A single gate (rather than per-viewer gates) keeps this leak-free;
+    // evaluations are event-driven and infrequent, and the completion
+    // announcement is published outside the gate so bus handlers that call
+    // back into EvaluateViewerAsync cannot deadlock on it.
+    private readonly SemaphoreSlim _rewardGate = new(1, 1);
+
+    // "goalId|viewerId" keys whose currency reward has landed in this process
+    // but whose RewardApplied=true save has not yet succeeded (issue #499).
+    // Marked BEFORE the save and removed only after the save succeeds (the
+    // persisted row is then the durable guard): if the save throws, the next
+    // evaluation retries only the save/announcement and never re-credits.
+    // Guarded by _rewardGate. Limitation: a process restart between credit
+    // and a successful save loses the mark — the credit and the completion
+    // row live in separate writes with no shared transaction to atomize.
+    private readonly HashSet<string> _creditedAwaitingPersist = new(StringComparer.OrdinalIgnoreCase);
+
     // Subscription id for the ViewerStatusUpdatedEvent handler. SubscribeAsync
     // returns Task<Guid> and constructors cannot await, so the Guid becomes
     // available once the bus registers the handler; the task is kept so a
@@ -273,89 +292,155 @@ public class SocialGoalService : ISocialGoalService
         var goals = await _dataService.GetSocialGoalsAsync();
         foreach (var goal in goals.Where(g => g.IsEnabled))
         {
-            // Idempotent: completions are unique per GoalId+ViewerId. A row
-            // with RewardApplied=true is done; a row with RewardApplied=false
-            // is a previously failed reward credit (issue #466) and falls
-            // through so the reward is retried below.
-            var completion = await _dataService.GetViewerGoalCompletionAsync(goal.Id, viewerId);
-            if (completion?.RewardApplied == true)
+            var rewardKey = $"{goal.Id}|{viewerId}";
+
+            // Credit + persist are serialized per evaluation and the completion
+            // is re-read under the gate (issue #499), so concurrent evaluations
+            // for the same viewer cannot both credit. The announcement below
+            // runs outside the gate (only the completing path reaches it — every
+            // other path continues from inside the try, releasing via finally).
+            await _rewardGate.WaitAsync();
+            try
             {
-                continue;
-            }
-
-            // RequiredPlatforms restricts which platforms count toward THIS goal
-            // ("All" or empty → every platform counts).
-            var required = ParseRequiredPlatforms(goal.RequiredPlatforms);
-
-            var linkedPlatformCount = required is null
-                ? linkedPlatforms.Count
-                : linkedPlatforms.Count(required.Contains);
-
-            var followedPlatformCount = CountStatusPlatforms(statuses, s => s.IsFollower, required);
-            var subbedPlatformCount = CountStatusPlatforms(statuses, s => s.IsSubscriber, required);
-
-            var bestSubTier = required is null
-                ? bestSubTierUnfiltered
-                : statuses
-                    .Where(s => !string.IsNullOrEmpty(s.ViewerId))
-                    .Where(s => s.Platform != null && required.Contains(s.Platform))
-                    .Select(s => s.SubTier)
-                    .DefaultIfEmpty(0)
-                    .Max();
-
-            // An unapplied completion row means the goal was already met and
-            // recorded when its reward credit failed (issue #466) — retry the
-            // reward even if the aggregates have since dropped (e.g. a
-            // delink). A goal with no row must still satisfy IsMet now.
-            if (completion == null && !GoalEvaluator.IsMet(goal, linkedPlatformCount, followedPlatformCount, subbedPlatformCount, bestSubTier))
-            {
-                continue;
-            }
-
-            // Credit the currency reward BEFORE persisting RewardApplied=true
-            // (issue #466): AddCurrencyAsync reports failure by returning false
-            // (it never throws), so the bool MUST be checked. On failure the
-            // reward stays unapplied — recorded with RewardApplied=false when
-            // no completion row exists yet, so the next evaluation retries the
-            // credit instead of the reward being lost behind a row claiming it
-            // was already applied — and neither the completion log nor the
-            // completion event fires. The RewardValue > 0 guard short-circuits
-            // zero-cost rewards here; AddCurrencyAsync's <= 0 guard stays for
-            // other callers.
-            var rewardAmount = (int)goal.RewardValue;
-            if (goal.RewardType.Equals(CurrencyRewardType, StringComparison.OrdinalIgnoreCase) && rewardAmount > 0)
-            {
-                var rewardApplied = await _currencyService.AddCurrencyAsync(
-                    username, platform, rewardAmount, "Vyral goal: " + goal.Name, BonusTransactionType);
-                if (!rewardApplied)
+                // Idempotent: completions are unique per GoalId+ViewerId. A row
+                // with RewardApplied=true is done; a row with RewardApplied=false
+                // is a previously failed reward credit (issue #466) and falls
+                // through so the reward is retried below.
+                var completion = await _dataService.GetViewerGoalCompletionAsync(goal.Id, viewerId);
+                if (completion?.RewardApplied == true)
                 {
-                    _logger.LogCritical(
-                        "CRITICAL: currency reward of {Amount} for social goal {Goal} was not applied to {Username} ({Platform}, viewer {ViewerId}) — completion recorded with RewardApplied=false and the reward will be retried on the next evaluation",
-                        rewardAmount, goal.Name, username, platform, viewerId);
-                    if (completion == null)
+                    continue;
+                }
+
+                // RequiredPlatforms restricts which platforms count toward THIS goal
+                // ("All" or empty → every platform counts).
+                var required = ParseRequiredPlatforms(goal.RequiredPlatforms);
+
+                var linkedPlatformCount = required is null
+                    ? linkedPlatforms.Count
+                    : linkedPlatforms.Count(required.Contains);
+
+                var followedPlatformCount = CountStatusPlatforms(statuses, s => s.IsFollower, required);
+                var subbedPlatformCount = CountStatusPlatforms(statuses, s => s.IsSubscriber, required);
+
+                var bestSubTier = required is null
+                    ? bestSubTierUnfiltered
+                    : statuses
+                        .Where(s => !string.IsNullOrEmpty(s.ViewerId))
+                        .Where(s => s.Platform != null && required.Contains(s.Platform))
+                        .Select(s => s.SubTier)
+                        .DefaultIfEmpty(0)
+                        .Max();
+
+                // An unapplied completion row means the goal was already met and
+                // recorded when its reward credit failed (issue #466) — retry the
+                // reward even if the aggregates have since dropped (e.g. a
+                // delink). A goal with no row must still satisfy IsMet now.
+                if (completion == null
+                    && !_creditedAwaitingPersist.Contains(rewardKey)
+                    && !GoalEvaluator.IsMet(goal, linkedPlatformCount, followedPlatformCount, subbedPlatformCount, bestSubTier))
+                {
+                    continue;
+                }
+
+                // Credit the currency reward BEFORE persisting RewardApplied=true
+                // (issue #466): AddCurrencyAsync reports failure by returning false
+                // (it never throws), so the bool MUST be checked. On failure the
+                // reward stays unapplied — recorded with RewardApplied=false when
+                // no completion row exists yet, so the next evaluation retries the
+                // credit instead of the reward being lost behind a row claiming it
+                // was already applied — and neither the completion log nor the
+                // completion event fires. The RewardValue > 0 guard short-circuits
+                // zero-cost rewards here; AddCurrencyAsync's <= 0 guard stays for
+                // other callers.
+                //
+                // Issue #499: a retry whose credit already landed but whose
+                // RewardApplied=true save failed skips the credit entirely via
+                // _creditedAwaitingPersist (marked below, before that save) and
+                // goes straight to re-attempting the persist + announcement.
+                var rewardAmount = (int)goal.RewardValue;
+                var isCurrencyReward = goal.RewardType.Equals(CurrencyRewardType, StringComparison.OrdinalIgnoreCase) && rewardAmount > 0;
+                if (isCurrencyReward && !_creditedAwaitingPersist.Contains(rewardKey))
+                {
+                    var rewardApplied = await _currencyService.AddCurrencyAsync(
+                        username, platform, rewardAmount, "Vyral goal: " + goal.Name, BonusTransactionType);
+                    if (!rewardApplied)
                     {
-                        await _dataService.SaveViewerGoalCompletionAsync(new ViewerGoalCompletion
+                        _logger.LogCritical(
+                            "CRITICAL: currency reward of {Amount} for social goal {Goal} was not applied to {Username} ({Platform}, viewer {ViewerId}) — completion recorded with RewardApplied=false and the reward will be retried on the next evaluation",
+                            rewardAmount, goal.Name, username, platform, viewerId);
+                        if (completion == null)
                         {
-                            GoalId = goal.Id,
-                            ViewerId = viewerId,
-                            Username = username,
-                            Platform = platform,
-                            RewardApplied = false
-                        });
+                            try
+                            {
+                                await _dataService.SaveViewerGoalCompletionAsync(new ViewerGoalCompletion
+                                {
+                                    GoalId = goal.Id,
+                                    ViewerId = viewerId,
+                                    Username = username,
+                                    Platform = platform,
+                                    RewardApplied = false
+                                });
+                            }
+                            catch (Exception ex)
+                            {
+                                // No credit landed, so a lost false-row is safe:
+                                // the next evaluation re-evaluates IsMet and retries.
+                                _logger.LogError(ex,
+                                    "Failed to record unapplied reward for social goal {Goal} (viewer {ViewerId}) — the reward will be retried on the next evaluation",
+                                    goal.Name, viewerId);
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    // Mark the credit as landed BEFORE persisting (#499): if the
+                    // save below throws, this mark is what stops the retry from
+                    // crediting again. Removed only once the save succeeds.
+                    _creditedAwaitingPersist.Add(rewardKey);
+                }
+
+                try
+                {
+                    await _dataService.SaveViewerGoalCompletionAsync(new ViewerGoalCompletion
+                    {
+                        GoalId = goal.Id,
+                        ViewerId = viewerId,
+                        Username = username,
+                        Platform = platform,
+                        RewardApplied = true
+                    });
+                }
+                catch (Exception ex)
+                {
+                    if (isCurrencyReward)
+                    {
+                        // Credit landed but the completion did not persist. Keep
+                        // the in-memory mark: the next evaluation retries only
+                        // this save (and then announces once), never the credit.
+                        // No announcement now — it must match the single credit
+                        // and the persisted completion.
+                        _logger.LogCritical(ex,
+                            "CRITICAL: currency reward of {Amount} for social goal {Goal} was credited to {Username} ({Platform}, viewer {ViewerId}) but persisting RewardApplied=true failed — the credit is held in memory so the next evaluation retries only the save and will not credit again",
+                            rewardAmount, goal.Name, username, platform, viewerId);
+                    }
+                    else
+                    {
+                        _logger.LogError(ex,
+                            "Failed to persist completion for social goal {Goal} (viewer {ViewerId}) — will be retried on the next evaluation",
+                            goal.Name, viewerId);
                     }
 
                     continue;
                 }
-            }
 
-            await _dataService.SaveViewerGoalCompletionAsync(new ViewerGoalCompletion
+                _creditedAwaitingPersist.Remove(rewardKey);
+            }
+            finally
             {
-                GoalId = goal.Id,
-                ViewerId = viewerId,
-                Username = username,
-                Platform = platform,
-                RewardApplied = true
-            });
+                _rewardGate.Release();
+            }
 
             // Badge/Multiplier rewards are declarative — no direct action here.
 
