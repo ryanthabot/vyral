@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -41,27 +40,82 @@ public class HueIssue403ParallelSetPowerTests
     // ── 1. SetPower PUTs are parallel and bounded, not sequential ────────
 
     [Fact]
-    public async Task Hue_SetPower_SlowPuts_AreParallelBounded_NotSequential()
+    public async Task Hue_SetPower_GatedPuts_ProveParallelBounded_NotSequential()
     {
-        // 8 lights x 300ms PUTs: strictly sequential would take >= 2400ms
-        // with max 1 PUT in flight. Bounded-parallel (4) finishes in ~2
-        // rounds (~600ms).
+        // Issue #417: the proof is a gated sentinel, not a wall-clock
+        // window. The first bounded wave of switch PUTs is held in flight
+        // (none can complete) until the test observes it: exactly 4 PUTs
+        // issued and in flight before any completes proves parallelism
+        // (>= 2) and the bound (<= 4) deterministically, however long
+        // scheduling took to get there under full-suite load. A strictly
+        // sequential client can never reach 4 in flight, so the wait
+        // times out (diagnostic backstop only — no elapsed asserted).
         var ids = new[] { "1", "2", "3", "4", "5", "6", "7", "8" };
-        var handler = new FakePowerHueHandler(switchDelayMs: 300);
+        var handler = new FakePowerHueHandler(switchDelayMs: 0, gateSwitchPuts: true);
         var client = new HueLightsClient(() => HueConfig(ids), handler);
 
-        var watch = Stopwatch.StartNew();
-        var result = await client.SetPowerAsync(true);
-        watch.Stop();
+        var powerTask = client.SetPowerAsync(true);
+        try
+        {
+            await handler.FourthSwitchPutStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // Sentinel moment: the bounded wave is in flight, nothing has
+            // completed, and no 5th PUT has been issued yet.
+            Assert.Equal(4, handler.SwitchPuts.Count);
+            Assert.Equal(4, handler.CurrentInFlightSwitchPuts);
+            Assert.True(handler.MaxConcurrentSwitchPuts >= 2 && handler.MaxConcurrentSwitchPuts <= 4,
+                $"expected parallel-but-bounded SetPower PUTs, max in-flight was {handler.MaxConcurrentSwitchPuts}");
+        }
+        finally
+        {
+            handler.ReleaseSwitchPuts.TrySetResult();
+        }
+
+        var result = await powerTask.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Equal("💡 Lights on.", result);
         Assert.Equal(8, handler.SwitchPuts.Count);
-        Assert.True(handler.MaxConcurrentSwitchPuts > 1,
-            $"expected parallel SetPower PUTs, max in-flight was {handler.MaxConcurrentSwitchPuts}");
-        Assert.True(handler.MaxConcurrentSwitchPuts <= 4,
-            $"expected bounded SetPower concurrency (<=4), max in-flight was {handler.MaxConcurrentSwitchPuts}");
-        Assert.True(watch.Elapsed < TimeSpan.FromMilliseconds(1500),
-            $"SetPower took {watch.ElapsedMilliseconds}ms; 8 sequential 300ms PUTs would exceed 2400ms");
+        Assert.True(handler.MaxConcurrentSwitchPuts >= 2 && handler.MaxConcurrentSwitchPuts <= 4,
+            $"expected parallel-but-bounded SetPower PUTs, max in-flight was {handler.MaxConcurrentSwitchPuts}");
+        Assert.Empty(handler.RestorePuts);
+    }
+
+    // ── 1b. #417 regression: gated proof survives staggered starts ────────
+
+    [Fact]
+    public async Task Hue_SetPower_GatedPutsUnderStaggeredStarts_ProveParallelBounded()
+    {
+        // Issue #417 regression: PUT handler entries are staggered 400ms
+        // apart — wider than the old proof's 300ms slow-PUT window, under
+        // which the max-in-flight/elapsed asserts failed (max = 1) even
+        // though the client issued concurrently (see the reproduction
+        // probe run for #417). The gated sentinel holds each PUT open
+        // until released, so the staggered entries still accumulate to
+        // 4 in flight before any completes: parallelism is proved by
+        // overlap, never by a delay window expiring first.
+        var handler = new FakePowerHueHandler(
+            switchDelayMs: 0, gateSwitchPuts: true, switchEntryStaggerMs: 400);
+        var client = new HueLightsClient(() => HueConfig(["1", "2", "3", "4"]), handler);
+
+        var powerTask = client.SetPowerAsync(true);
+        try
+        {
+            await handler.FourthSwitchPutStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(4, handler.SwitchPuts.Count);
+            Assert.Equal(4, handler.CurrentInFlightSwitchPuts);
+            Assert.True(handler.MaxConcurrentSwitchPuts >= 2 && handler.MaxConcurrentSwitchPuts <= 4,
+                $"expected parallel-but-bounded SetPower PUTs, max in-flight was {handler.MaxConcurrentSwitchPuts}");
+        }
+        finally
+        {
+            handler.ReleaseSwitchPuts.TrySetResult();
+        }
+
+        var result = await powerTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("💡 Lights on.", result);
+        Assert.Equal(4, handler.SwitchPuts.Count);
         Assert.Empty(handler.RestorePuts);
     }
 
@@ -256,13 +310,18 @@ public class HueIssue403ParallelSetPowerTests
     /// caller cancellation faults in-flight PUTs). Restore PUTs are
     /// recorded and succeed immediately. The switch in-flight maximum is
     /// tracked so tests can pin bounded parallelism.
+    /// <paramref name="switchEntryStaggerMs"/> optionally delays each
+    /// switch PUT's entry (issue #417 regression) so starts arrive
+    /// staggered wider than any slow-PUT delay window — the gated
+    /// sentinel must still prove overlap.
     /// </summary>
     private sealed class FakePowerHueHandler(
         int switchDelayMs,
         IReadOnlyDictionary<string, string>? switchErrorById = null,
         IReadOnlyDictionary<string, int>? switchDelayById = null,
         bool gateSwitchPuts = false,
-        bool priorOn = false) : HttpMessageHandler
+        bool priorOn = false,
+        int switchEntryStaggerMs = 0) : HttpMessageHandler
     {
         private readonly object _gate = new();
         private readonly List<(string Url, string? Body)> _switchPuts = [];
@@ -273,6 +332,7 @@ public class HueIssue403ParallelSetPowerTests
             switchDelayById ?? new Dictionary<string, int>();
         private int _inFlightSwitch;
         private int _maxSwitch;
+        private int _switchArrivals;
 
         public TaskCompletionSource ReleaseSwitchPuts { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -281,6 +341,8 @@ public class HueIssue403ParallelSetPowerTests
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public int MaxConcurrentSwitchPuts => Volatile.Read(ref _maxSwitch);
+
+        public int CurrentInFlightSwitchPuts => Volatile.Read(ref _inFlightSwitch);
 
         public List<(string Url, string? Body)> SwitchPuts
         {
@@ -323,6 +385,12 @@ public class HueIssue403ParallelSetPowerTests
 
             if (isSwitch)
             {
+                if (switchEntryStaggerMs > 0)
+                {
+                    var arrival = Interlocked.Increment(ref _switchArrivals) - 1;
+                    await Task.Delay(arrival * switchEntryStaggerMs, ct).ConfigureAwait(false);
+                }
+
                 var inFlight = Interlocked.Increment(ref _inFlightSwitch);
                 ObserveMax(ref _maxSwitch, inFlight);
                 lock (_gate)

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -46,26 +45,38 @@ public class HueIssue351BoundedReadAndParallelSnapshotTests
     // ── 1a. flash snapshot GETs are parallel, bounded, order-preserved ───
 
     [Fact]
-    public async Task Hue_Flash_SlowSnapshotGets_AreParallelWithBoundedConcurrencyAndOrderPreserved()
+    public async Task Hue_Flash_GatedSnapshotGets_ProveParallelBoundedAndOrderPreserved()
     {
-        // 8 lights x 300ms GETs: sequential would take >=2400ms before the
-        // first toggle; bounded-parallel (4) finishes in ~2 rounds.
+        // Issue #417 (same deflake as the #394/#403 PUT proofs): the
+        // first bounded wave of snapshot GETs is held in flight (none
+        // can complete) until the test observes it — exactly 4 GETs in
+        // flight before any completes proves parallel-but-bounded
+        // deterministically, with no elapsed/window assertion a loaded
+        // runner could miss. A sequential snapshot can never reach 4,
+        // so the wait times out (diagnostic backstop only).
         var ids = new[] { "1", "2", "3", "4", "5", "6", "7", "8" };
-        var handler = new SlowFlashHueHandler(getDelayMs: 300);
+        var handler = new SlowFlashHueHandler(getDelayMs: 0, gateGets: true);
         var client = new HueLightsClient(() => HueConfig(ids), handler);
 
-        var watch = Stopwatch.StartNew();
-        var result = await client.FlashAsync("#FF00AA", times: 1, intervalMs: 50);
-        watch.Stop();
+        var flashTask = client.FlashAsync("#FF00AA", times: 1, intervalMs: 50);
+        try
+        {
+            await handler.FourthGetStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(4, handler.CurrentInFlightGets);
+            Assert.True(handler.MaxConcurrentGets >= 2 && handler.MaxConcurrentGets <= 4,
+                $"expected parallel-but-bounded snapshot GETs, max in-flight was {handler.MaxConcurrentGets}");
+        }
+        finally
+        {
+            handler.ReleaseGets.TrySetResult();
+        }
+
+        var result = await flashTask.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Contains("Flashed 8 light(s) 1x", result, StringComparison.Ordinal);
         Assert.Equal(16, handler.PutCount); // 8 flash PUTs + 8 restores
-        Assert.True(handler.MaxConcurrentGets > 1,
-            $"expected parallel snapshot GETs, max in-flight was {handler.MaxConcurrentGets}");
-        Assert.True(handler.MaxConcurrentGets <= 4,
-            $"expected bounded snapshot concurrency (<=4), max in-flight was {handler.MaxConcurrentGets}");
-        Assert.True(watch.Elapsed < TimeSpan.FromMilliseconds(1600),
-            $"flash took {watch.ElapsedMilliseconds}ms; sequential snapshot GETs alone would exceed 2400ms");
+        Assert.True(handler.MaxConcurrentGets >= 2 && handler.MaxConcurrentGets <= 4,
+            $"expected parallel-but-bounded snapshot GETs, max in-flight was {handler.MaxConcurrentGets}");
 
         // Target order preserved: restore PUTs walk the originals in
         // configured order even though the reads completed out of order.
@@ -230,17 +241,28 @@ public class HueIssue351BoundedReadAndParallelSnapshotTests
     }
 
     /// <summary>
-    /// Delayed-GET Hue fake for the flash snapshot: counts in-flight GETs,
-    /// records every PUT (thread-safe), PUTs answer immediately.
+    /// Delayed/gated-GET Hue fake for the flash snapshot: counts in-flight
+    /// GETs, records every PUT (thread-safe), PUTs answer immediately.
+    /// With <paramref name="gateGets"/> the GETs are held until released
+    /// (the #417 sentinel: a bounded wave accumulates in flight before
+    /// any completes).
     /// </summary>
-    private sealed class SlowFlashHueHandler(int getDelayMs) : HttpMessageHandler
+    private sealed class SlowFlashHueHandler(int getDelayMs, bool gateGets = false) : HttpMessageHandler
     {
         private readonly object _gate = new();
         private readonly List<(string Url, string? Body)> _puts = [];
         private int _inFlightGets;
         private int _maxConcurrentGets;
 
+        public TaskCompletionSource ReleaseGets { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource FourthGetStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public int MaxConcurrentGets => Volatile.Read(ref _maxConcurrentGets);
+
+        public int CurrentInFlightGets => Volatile.Read(ref _inFlightGets);
 
         public int PutCount
         {
@@ -269,7 +291,14 @@ public class HueIssue351BoundedReadAndParallelSnapshotTests
                             break;
                     }
 
-                    await Task.Delay(getDelayMs, ct).ConfigureAwait(false);
+                    if (inFlight == 4)
+                        FourthGetStarted.TrySetResult();
+
+                    if (gateGets)
+                        await ReleaseGets.Task.WaitAsync(ct).ConfigureAwait(false);
+
+                    if (getDelayMs > 0)
+                        await Task.Delay(getDelayMs, ct).ConfigureAwait(false);
                     return new HttpResponseMessage(HttpStatusCode.OK)
                     {
                         Content = new StringContent(

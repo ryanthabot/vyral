@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -160,26 +159,38 @@ public class StreamEffectFollowUp216Tests
     // ── 2a. priors snapshot is parallel, bounded, and latency-bounded ────
 
     [Fact]
-    public async Task Hue_SetPower_SlowPriorGets_AreParallelWithBoundedConcurrency()
+    public async Task Hue_SetPower_GatedPriorGets_ProveParallelWithBoundedConcurrency()
     {
-        // 8 lights × 300ms prior GETs: sequential would take ≥2400ms before
-        // the first toggle; bounded-parallel (4) finishes in ~2 rounds.
+        // Issue #417 (same deflake as the #394/#403 PUT proofs): the
+        // first bounded wave of prior GETs is held in flight (none can
+        // complete) until the test observes it — exactly 4 GETs in
+        // flight before any completes proves parallel-but-bounded
+        // deterministically, with no elapsed/window assertion a loaded
+        // runner could miss. A sequential snapshot can never reach 4,
+        // so the wait times out (diagnostic backstop only).
         var ids = new[] { "1", "2", "3", "4", "5", "6", "7", "8" };
-        var handler = new SlowPriorsHueHandler(getDelayMs: 300, priorOnById: null);
+        var handler = new SlowPriorsHueHandler(getDelayMs: 0, priorOnById: null, gateGets: true);
         var client = new HueLightsClient(() => HueConfig(ids), handler);
 
-        var watch = Stopwatch.StartNew();
-        var result = await client.SetPowerAsync(true);
-        watch.Stop();
+        var powerTask = client.SetPowerAsync(true);
+        try
+        {
+            await handler.FourthGetStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(4, handler.CurrentInFlightGets);
+            Assert.True(handler.MaxConcurrentGets >= 2 && handler.MaxConcurrentGets <= 4,
+                $"expected parallel-but-bounded prior GETs, max in-flight was {handler.MaxConcurrentGets}");
+        }
+        finally
+        {
+            handler.ReleaseGets.TrySetResult();
+        }
+
+        var result = await powerTask.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Equal("💡 Lights on.", result);
         Assert.Equal(ids.Length, handler.PutCount);
-        Assert.True(handler.MaxConcurrentGets > 1,
-            $"expected parallel prior GETs, max in-flight was {handler.MaxConcurrentGets}");
-        Assert.True(handler.MaxConcurrentGets <= 4,
-            $"expected bounded prior concurrency (≤4), max in-flight was {handler.MaxConcurrentGets}");
-        Assert.True(watch.Elapsed < TimeSpan.FromMilliseconds(1600),
-            $"prior snapshot + toggles took {watch.ElapsedMilliseconds}ms; sequential GETs alone would exceed 2400ms");
+        Assert.True(handler.MaxConcurrentGets >= 2 && handler.MaxConcurrentGets <= 4,
+            $"expected parallel-but-bounded prior GETs, max in-flight was {handler.MaxConcurrentGets}");
     }
 
     // ── 2b. parallel priors keep per-light restore + honest counts ───────
@@ -281,19 +292,30 @@ public class StreamEffectFollowUp216Tests
     /// Slow-priors fake: every GET is delayed (and in-flight GETs counted),
     /// PUTs answer immediately unless <paramref name="throwOnPut"/> matches,
     /// in which case they throw the credential-bearing transport exception.
-    /// Thread-safe: the priors snapshot now issues concurrent GETs.
+    /// Thread-safe: the priors snapshot now issues concurrent GETs. With
+    /// <paramref name="gateGets"/> the GETs are held until released (the
+    /// #417 sentinel: a bounded wave accumulates in flight first).
     /// </summary>
     private sealed class SlowPriorsHueHandler(
         int getDelayMs,
         IReadOnlyDictionary<string, bool>? priorOnById,
-        Func<string, string?, bool>? throwOnPut = null) : HttpMessageHandler
+        Func<string, string?, bool>? throwOnPut = null,
+        bool gateGets = false) : HttpMessageHandler
     {
         private readonly object _gate = new();
         private readonly List<(string Url, string? Body)> _puts = [];
         private int _inFlightGets;
         private int _maxConcurrentGets;
 
+        public TaskCompletionSource ReleaseGets { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource FourthGetStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public int MaxConcurrentGets => Volatile.Read(ref _maxConcurrentGets);
+
+        public int CurrentInFlightGets => Volatile.Read(ref _inFlightGets);
 
         public int PutCount
         {
@@ -322,7 +344,14 @@ public class StreamEffectFollowUp216Tests
                             break;
                     }
 
-                    await Task.Delay(getDelayMs, ct).ConfigureAwait(false);
+                    if (inFlight == 4)
+                        FourthGetStarted.TrySetResult();
+
+                    if (gateGets)
+                        await ReleaseGets.Task.WaitAsync(ct).ConfigureAwait(false);
+
+                    if (getDelayMs > 0)
+                        await Task.Delay(getDelayMs, ct).ConfigureAwait(false);
 
                     var id = url[(url.LastIndexOf('/') + 1)..];
                     var on = priorOnById is not null && priorOnById.TryGetValue(id, out var prior)

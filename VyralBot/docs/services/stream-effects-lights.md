@@ -507,9 +507,10 @@ only the generic reason (no app key, credentials, paths, URLs or control
 chars; `GetLightsAsync` also drops the inner exception), while a Hue
 error-in-200 description is preserved scrubbed ("unauthorized user"
 survives; its embedded URL/path/credential fragments do not); and the
-mid-SetPower priors snapshot against a gated slow fake (300ms GETs × 8
-lights) proves parallel-but-bounded reads (max 4 in flight, total well
-under the sequential ≥2.4s), with a mid-batch failure after slow priors
+mid-SetPower priors snapshot against a gated fake (first wave of GETs
+held in flight × 8 lights; issue #417 sentinel — 4 in flight before any
+completes, no wall-clock/elapsed assertion) proves parallel-but-bounded
+reads, with a mid-batch failure after slow priors
 restoring the correct per-light prior and reporting honest counts (since
 issue #403 the concurrently issued third light switches too and is
 restored — the counts report the lights actually switched).
@@ -522,9 +523,10 @@ provider flip gated mid-snapshot aborts the flash promptly with no
 further GETs or PUTs, while slow snapshot GETs that miss the 5s deadline
 fail the flash without toggles.
 `tests/VyralBot.UI.Tests/HueIssue394ParallelFlashPutTests.cs` — issue #394:
-per-cycle flash PUTs and finally-restores against a fake delaying each
-PUT 250ms (8 lights x 2 cycles) prove parallel-but-bounded writes (max
->1 and <=4 in flight per phase, well under the sequential total);
+per-cycle flash PUTs and finally-restores against a gated fake (8 lights
+x 2 cycles; issue #417 sentinel — each phase's bounded wave held in
+flight, exactly 4 issued/in-flight before any completes) prove
+parallel-but-bounded writes per phase with no wall-clock assertion;
 distinct first/second target PUT failures with inverted completion
 order report the first in target order, attempt the whole cycle, stop
 further cycles, and restore every light once; parallel restores with
@@ -535,9 +537,10 @@ issuing (exactly the in-flight wave sent), reports the stop, and still
 restores every target.
 `tests/VyralBot.UI.Tests/HueIssue403ParallelSetPowerTests.cs` — issue
 #403 (follow-up from the PR #400 review): SetPower batch PUTs against a
-fake delaying each PUT 300ms (8 lights) prove parallel-but-bounded
-writes (max >1 and <=4 in flight, well under the sequential 2.4s) with a
-plain `Lights on.`; mixed success/failure (lights 2 and 4 rejected,
+gated fake (8 lights; issue #417 sentinel — bounded wave held in flight,
+exactly 4 issued/in-flight before any completes, plus a regression with
+PUT entries staggered 400ms apart) prove parallel-but-bounded writes
+with no wall-clock assertion and a plain `Lights on.`; mixed success/failure (lights 2 and 4 rejected,
 inverted completion order) reports the first failure in target order
 sanitized with the exact #191 counts (3 switched / 3 restored /
 2 not attempted) and restores exactly the switched lights; a kill
