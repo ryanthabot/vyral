@@ -43,6 +43,11 @@ public interface ITwitchService
     /// <summary>
     /// Sends a message to the connected channel.
     /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown when not connected, or when the underlying socket send fails
+    /// (#458) — a message that never left the socket is never reported as
+    /// sent. Messages are generic and safe to surface to the user.
+    /// </exception>
     Task SendMessageAsync(string message);
 
     /// <summary>

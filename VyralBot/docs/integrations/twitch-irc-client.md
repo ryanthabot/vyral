@@ -32,14 +32,16 @@ Custom WebSocket-based Twitch IRC client. Replaces TwitchLib.Client for lower ov
 | Method | Description |
 |--------|-------------|
 | `ConnectAsync(string username, string oauthToken, string channel)` | Sends PASS, NICK, CAP REQ (twitch.tv/tags, twitch.tv/commands), JOIN; starts read + keepalive tasks |
-| `SendMessageAsync(string message)` | Sends PRIVMSG to joined channel |
+| `SendMessageAsync(string message)` | Sends PRIVMSG to joined channel; throws `InvalidOperationException` when not connected / socket not open / send faults (#458) |
 | `Disconnect()` | Cancels background tasks, disposes |
 | `Dispose()` | Closes WebSocket gracefully via CloseOutputAsync |
 
 ## Internal Implementation
 - **`ReadMessagesAsync()`** — continuous read loop using `ArrayPool<byte>` for buffer management
 - **`ProcessIrcMessage(string)`** — parses IRC message format, extracts tags (badges, display-name, mod, subscriber, etc.), handles PRIVMSG, PING (auto PONG), NOTICE
-- **`KeepAliveAsync()`** — sends PING every 60 seconds to maintain connection
+- **`KeepAliveAsync()`** — sends PING every 60 seconds to maintain connection (best-effort send)
+- **`SendRawAsync(string)`** — throwing raw send: rechecks socket state, propagates faults. Used by the connect handshake and chat sends.
+- **`SendRawBestEffortAsync(string)`** — best-effort variant for PING/PONG only: logs a warning and swallows failures so protocol traffic can never kill the keep-alive/receive loops (#458)
 
 ## TwitchMessageEventArgs
 | Property | Type |
