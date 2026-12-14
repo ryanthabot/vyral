@@ -133,7 +133,7 @@ public class Issue413ProfileSwitchAtomicityTests
     {
         var source = ReadSource("VyralBot/src/VyralBot.Core/Services/Chat/ChatEventSettingsService.cs");
 
-        var invalidate = ExtractMethodBody(source, "public void InvalidateCache()");
+        var invalidate = SourcePin.ExtractMethodBody(source, "public void InvalidateCache()");
         var deferIdx = invalidate.IndexOf("DeferredInvalidateCache", StringComparison.Ordinal);
         Assert.True(deferIdx >= 0, "InvalidateCache should still defer via DeferredInvalidateCache when a load holds the lock");
 
@@ -145,7 +145,7 @@ public class Issue413ProfileSwitchAtomicityTests
             "InvalidateCache defers without checking tracked load-hold state — a non-load lock holder " +
             "(brief reader/save) queues a deferred clear that can wipe the post-switch reload (spurious reload)");
 
-        var deferred = ExtractMethodBody(source, "private void DeferredInvalidateCache()");
+        var deferred = SourcePin.ExtractMethodBody(source, "private void DeferredInvalidateCache()");
         var clearIdx = deferred.IndexOf("ClearCacheLocked()", StringComparison.Ordinal);
         Assert.True(clearIdx >= 0, "DeferredInvalidateCache should clear the (stale) dictionary when it runs");
         var beforeClear = deferred.Substring(0, clearIdx);
@@ -393,28 +393,6 @@ public class Issue413ProfileSwitchAtomicityTests
             }
         }
         return false;
-    }
-
-    private static string ExtractMethodBody(string source, string signature)
-    {
-        var start = source.IndexOf(signature, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"method '{signature}' not found");
-        var openBrace = source.IndexOf('{', start);
-        Assert.True(openBrace >= 0, $"method '{signature}' has no body opening brace");
-
-        var depth = 0;
-        for (var i = openBrace; i < source.Length; i++)
-        {
-            if (source[i] == '{') depth++;
-            else if (source[i] == '}')
-            {
-                depth--;
-                if (depth == 0)
-                    return source.Substring(openBrace, i - openBrace + 1);
-            }
-        }
-        Assert.Fail($"method '{signature}' body never closes");
-        return string.Empty;
     }
 
     private static string ReadSource(string relativePath)

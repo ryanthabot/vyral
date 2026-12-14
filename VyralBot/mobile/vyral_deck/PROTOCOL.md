@@ -81,6 +81,29 @@ unchanged; no re-pairing is needed). The server also closes sessions on
 stop and on unpair; unpair closes are best-effort and concurrent, so a
 stalled client cannot delay the unpair of the others.
 
+## Client connection lifecycle
+
+The reference client (`deck_connection.dart`) bounds every phase so a
+sleepy/dead PC cannot wedge the dial or block reconnects:
+
+- **Connect: 10s.** The WebSocket dial fails fast with a timeout (not a
+  token rejection) if the handshake does not complete in 10s. A
+  `Future.timeout` does not cancel the underlying dial, so a handshake
+  that completes *after* the timeout — or after a newer connect attempt
+  started, or after dispose — is closed on arrival and never adopted as a
+  session (attempt generation guard).
+- **Socket close: 3s.** Closing a half-open socket is abandoned after 3s
+  (the reference is already nulled), so reconnects never wait on a stalled
+  close handshake.
+- **Heartbeat: ping every 10s, dead after 3 silent intervals.** The server
+  has no heartbeat of its own — it only answers `ping` with `pong`. The
+  client sends `ping` every 10s on the live connection; *any* inbound
+  frame (`pong`, `state`, `config`, …) resets the miss counter. After 3
+  ping intervals with no inbound frame at all, the client declares the
+  peer dead (PC asleep / network gone with no TCP close), tears the
+  session down and reconnects. Older servers need no change: they already
+  answer `ping` with `pong`.
+
 ## Live-state payload
 
 `welcome.state` and every `state` frame carry the same map:
