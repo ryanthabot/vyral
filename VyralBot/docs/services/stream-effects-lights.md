@@ -522,6 +522,18 @@ token not cancelled still returns the generic failure string; and a Hue
 provider flip gated mid-snapshot aborts the flash promptly with no
 further GETs or PUTs, while slow snapshot GETs that miss the 5s deadline
 fail the flash without toggles.
+`tests/VyralBot.UI.Tests/HueIssue351BoundedReadAndParallelSnapshotTests.cs` —
+issue #351: the pre-flash originals snapshot against a gated fake (8 lights;
+issue #417 sentinel — the first bounded wave of GETs held in flight, exactly
+4 issued/in-flight before any completes) proves parallel-but-bounded
+snapshot reads with no wall-clock assertion, target order preserved in the
+restores despite out-of-order completion; distinct snapshot GET failures
+report the first in target order and fail the flash with no PUTs; a provider
+flip gated mid-snapshot aborts promptly with the in-flight reads cancelled
+and no toggles; and the bounded response reads (1 MiB cap) are pinned at all
+three sites — lights list, flash snapshot state, and PUT result — oversized
+bodies fail sanitized with the tail never surfaced and at most the cap plus
+one read chunk pulled from the wire.
 `tests/VyralBot.UI.Tests/HueIssue394ParallelFlashPutTests.cs` — issue #394:
 per-cycle flash PUTs and finally-restores against a gated fake (8 lights
 x 2 cycles; issue #417 sentinel — each phase's bounded wave held in
