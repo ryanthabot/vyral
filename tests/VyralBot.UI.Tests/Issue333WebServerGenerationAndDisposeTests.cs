@@ -499,8 +499,11 @@ public class Issue333WebServerGenerationAndDisposeTests
 
     /// <summary>
     /// True when <paramref name="index"/> lies inside the brace block of
-    /// the nearest preceding <c>lock (_stateLock)</c> (brace counting
-    /// from that lock's opening brace).
+    /// the nearest preceding <c>lock (_stateLock)</c>. Block extent comes
+    /// from <see cref="SourcePin.ExtractBalancedBlock"/> (issue #533):
+    /// string/comment/char-aware, so braces inside literals in the lock
+    /// body cannot shrink or overrun the block the way the previous
+    /// naive counter did.
     /// </summary>
     private static bool IsInsideStateLockBlock(string source, int index)
     {
@@ -513,20 +516,9 @@ public class Issue333WebServerGenerationAndDisposeTests
         if (openBrace < 0 || openBrace > index)
             return false;
 
-        var depth = 0;
-        for (var i = openBrace; i < source.Length; i++)
-        {
-            if (source[i] == '{') depth++;
-            else if (source[i] == '}')
-            {
-                depth--;
-                if (depth == 0)
-                    return index < i; // block closed before the stamp
-            }
-            if (i == index)
-                return depth >= 1;
-        }
-        return false;
+        var block = SourcePin.ExtractBalancedBlock(
+            source, openBrace, $"lock (_stateLock) block at {lockIndex}");
+        return index < openBrace + block.Length;
     }
 
     private static string? FindRepoRoot()

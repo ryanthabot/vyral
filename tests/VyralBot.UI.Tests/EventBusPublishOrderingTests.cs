@@ -291,11 +291,15 @@ public class EventBusPublishOrderingTests
 
     /// <summary>
     /// Returns 1-based line numbers of Task.Run lambdas whose braced block
-    /// contains a PublishAsync call. Brace matching is heuristic (string
-    /// literals with balanced {placeholders} are fine) and sufficient here:
-    /// every publish site in these files is a Task.Run(async () => { ... }).
+    /// contains a PublishAsync call. Block extraction delegates to
+    /// <see cref="SourcePin.ExtractBalancedBlock"/> (issue #533): brace
+    /// matching is string/comment/char-aware, so a '{' or '}' inside a
+    /// string literal in the lambda body cannot truncate or overrun the
+    /// block the way the previous naive counter did. Internal (not
+    /// private) so the #533 regression tests can call it directly — same
+    /// pattern as <c>FixedDelay300GuardTests.IsFixedDelay300</c>.
     /// </summary>
-    private static List<int> TaskRunPublishLines(string source)
+    internal static List<int> TaskRunPublishLines(string source)
     {
         var lines = new List<int>();
         var index = 0;
@@ -313,28 +317,15 @@ public class EventBusPublishOrderingTests
                 break;
             }
 
-            var depth = 0;
-            var end = -1;
-            for (var i = openBrace; i < source.Length; i++)
-            {
-                if (source[i] == '{') depth++;
-                else if (source[i] == '}' && --depth == 0)
-                {
-                    end = i;
-                    break;
-                }
-            }
+            var block = SourcePin.ExtractBalancedBlock(
+                source, openBrace, $"Task.Run block at line {source[..at].Count(c => c == '\n') + 1}");
 
-            if (end > openBrace)
+            // SafePublishAsync(...) call sites invoke the helper; the
+            // wrapper being hunted is the PublishAsync inside the helper's
+            // own Task.Run block (KickLibChatService), not those calls.
+            if (block.Contains("PublishAsync(") && !block.Contains("SafePublishAsync("))
             {
-                var block = source[openBrace..end];
-                // SafePublishAsync(...) call sites invoke the helper; the
-                // wrapper being hunted is the PublishAsync inside the helper's
-                // own Task.Run block (KickLibChatService), not those calls.
-                if (block.Contains("PublishAsync(") && !block.Contains("SafePublishAsync("))
-                {
-                    lines.Add(source[..at].Count(c => c == '\n') + 1);
-                }
+                lines.Add(source[..at].Count(c => c == '\n') + 1);
             }
 
             index = at + "Task.Run(".Length;
