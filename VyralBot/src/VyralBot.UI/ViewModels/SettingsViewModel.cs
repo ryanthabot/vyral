@@ -97,9 +97,10 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
     [ObservableProperty]
     private string? _statusMessage;
 
-    // #504: bumped whenever a new status message is shown. A delayed clear
-    // only clears while the generation it captured is still current, so an
-    // earlier save's pending clear cannot erase a later save's message.
+    // #510 (extends #504): bumped whenever a new status message is shown. A
+    // delayed clear only clears while the generation it captured is still
+    // current, so an earlier save's pending clear cannot erase a later
+    // save's message early.
     private int _statusGeneration;
 
     partial void OnStatusMessageChanged(string? value)
@@ -570,8 +571,7 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
             _categorySettingsLoaded = false;
             await LoadCategorySettingsAsync();
 
-            await Task.Delay(1500);
-            StatusMessage = null;
+            await ClearStatusAfterDelayAsync(1500);
         }
         catch (UnauthorizedAccessException)
         {
@@ -648,8 +648,7 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
             _logger.LogInformation("Support links saved (Discord set: {Discord}, Ideas set: {Ideas})",
                 !string.IsNullOrWhiteSpace(DiscordInviteUrl), !string.IsNullOrWhiteSpace(IdeasUrl));
 
-            await Task.Delay(2000);
-            StatusMessage = null;
+            await ClearStatusAfterDelayAsync();
         }
         catch (Exception ex)
         {
@@ -673,8 +672,7 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
                 StatusMessage = $"Auto-login {(AutoLogin ? "enabled" : "disabled")}";
                 _logger.LogInformation("Auto-login setting updated: {AutoLogin}", AutoLogin);
                 
-                await Task.Delay(2000);
-                StatusMessage = null;
+                await ClearStatusAfterDelayAsync();
             }
         }
         catch (Exception ex)
@@ -784,8 +782,7 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
             
             await LoadProfilesAsync();
             
-            await Task.Delay(2000);
-            StatusMessage = null;
+            await ClearStatusAfterDelayAsync();
         }
         catch (UnauthorizedAccessException)
         {
@@ -850,8 +847,7 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
             // Refresh profiles list
             await LoadProfilesAsync();
 
-            await Task.Delay(2000);
-            StatusMessage = null;
+            await ClearStatusAfterDelayAsync();
         }
         catch (Exception ex)
         {
@@ -937,8 +933,7 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
             _profileToDelete = null;
             ShowDeleteConfirmation = false;
             
-            await Task.Delay(2000);
-            StatusMessage = null;
+            await ClearStatusAfterDelayAsync();
         }
         catch (Exception ex)
         {
@@ -990,8 +985,7 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
             StatusMessage = $"Profile exported to: {resultPath}";
             _logger.LogInformation("Profile exported: {Path}", resultPath);
             
-            await Task.Delay(3000);
-            StatusMessage = null;
+            await ClearStatusAfterDelayAsync(3000);
         }
         catch (Exception ex)
         {
@@ -2201,15 +2195,15 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
         ApplyCustomTheme();
     }
 
-    private async Task ClearStatusAfterDelayAsync()
+    private async Task ClearStatusAfterDelayAsync(int delayMs = 2000)
     {
-        // #504: stamp this clear with a fresh generation. Incrementing here
+        // #510: stamp this clear with a fresh generation. Incrementing here
         // (not only in OnStatusMessageChanged) matters when a later save sets
         // the SAME message text: the property setter is then a no-op and no
         // change hook fires, but this save must still supersede any earlier
         // save's pending clear.
         var generation = Interlocked.Increment(ref _statusGeneration);
-        await Task.Delay(2000);
+        await Task.Delay(delayMs);
         if (Volatile.Read(ref _statusGeneration) == generation)
         {
             StatusMessage = null;
