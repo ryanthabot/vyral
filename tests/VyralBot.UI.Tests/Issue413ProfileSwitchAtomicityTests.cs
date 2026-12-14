@@ -369,7 +369,14 @@ public class Issue413ProfileSwitchAtomicityTests
         return hits;
     }
 
-    /// <summary>True when <paramref name="index"/> lies inside the brace block of any <paramref name="lockText"/> block.</summary>
+    /// <summary>
+    /// True when <paramref name="index"/> lies inside the brace block of
+    /// any <paramref name="lockText"/> block. Block extents come from
+    /// <see cref="SourcePin.ExtractBalancedBlock"/> (issue #533):
+    /// string/comment/char-aware, so braces inside literals in a lock
+    /// body cannot shrink or overrun the block the way the previous
+    /// naive counter did.
+    /// </summary>
     private static bool IsInsideLockBlock(string source, int index, string lockText)
     {
         foreach (var lockIndex in FindAll(source, lockText))
@@ -378,19 +385,10 @@ public class Issue413ProfileSwitchAtomicityTests
             if (openBrace < 0 || openBrace > index)
                 continue;
 
-            var depth = 0;
-            for (var i = openBrace; i < source.Length; i++)
-            {
-                if (source[i] == '{') depth++;
-                else if (source[i] == '}')
-                {
-                    depth--;
-                    if (depth == 0)
-                        break; // this lock block closed before index
-                }
-                if (i == index)
-                    return depth >= 1;
-            }
+            var block = SourcePin.ExtractBalancedBlock(
+                source, openBrace, $"{lockText} block at {lockIndex}");
+            if (index < openBrace + block.Length)
+                return true;
         }
         return false;
     }

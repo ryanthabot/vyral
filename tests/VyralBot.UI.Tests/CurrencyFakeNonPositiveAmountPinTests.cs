@@ -263,6 +263,11 @@ public class CurrencyFakeNonPositiveAmountPinTests
         return null;
     }
 
+    // Justified exception to the SourcePin migration (#533): FindMatching
+    // runs only on StripCommentsAndStrings output (position-preserving
+    // blanking of comments and string/char literals, interpolation holes
+    // blanked too), so counting here is already string-aware, and it also
+    // matches parens, which SourcePin does not offer.
     private static int FindMatching(string text, int open, char openCh, char closeCh)
     {
         var depth = 0;

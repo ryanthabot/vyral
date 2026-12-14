@@ -172,7 +172,10 @@ public class TwitchIrcSerializedSends492Tests
     public void SendRawAsync_SerializesBehindGateAndRechecksAfterAcquiring_SourcePin()
     {
         var source = ReadRepoFile("VyralBot/src/VyralBot.Integrations/Twitch/LightweightTwitchIrc.cs");
-        var raw = ExtractBody(source, "private async Task SendRawAsync", "private async Task SendRawBestEffortAsync");
+        // Balanced-brace body via SourcePin (issue #533): the previous
+        // slice-to-next-signature helper could truncate at signature text
+        // inside a string or attribute an intervening member to SendRawAsync.
+        var raw = SourcePin.ExtractMethodBody(source, "private async Task SendRawAsync");
 
         Assert.Contains("SemaphoreSlim _sendGate", source);
         Assert.Contains("_sendGate.WaitAsync", raw);
@@ -334,12 +337,4 @@ public class TwitchIrcSerializedSends492Tests
             $"Could not locate {relativePath} from {AppContext.BaseDirectory}");
     }
 
-    private static string ExtractBody(string source, string signature, string nextSignature)
-    {
-        var start = source.IndexOf(signature, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"Signature not found: {signature} — update the #492 tests.");
-        var end = source.IndexOf(nextSignature, start, StringComparison.Ordinal);
-        Assert.True(end > start, $"No following member after: {signature} — update the #492 tests.");
-        return source[start..end];
-    }
 }
