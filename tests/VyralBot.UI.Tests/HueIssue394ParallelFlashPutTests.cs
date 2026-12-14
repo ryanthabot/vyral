@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -46,32 +45,58 @@ public class HueIssue394ParallelFlashPutTests
     // ── 1. per-cycle flash PUTs + restores are parallel and bounded ──────
 
     [Fact]
-    public async Task Hue_Flash_SlowPuts_AreParallelBoundedForCyclesAndRestores()
+    public async Task Hue_Flash_GatedPuts_ProveParallelBoundedForCyclesAndRestores()
     {
-        // 8 lights x 2 cycles: 16 flash PUTs + 8 restores, each 250ms.
-        // Sequential would take >= 24 x 250ms = 6000ms with max 1 PUT in
-        // flight. Bounded-parallel (4) finishes in ~6 rounds (~1500ms).
+        // Issue #417: the proof is a gated sentinel, not a wall-clock
+        // window. 8 lights x 2 cycles (16 flash PUTs) + 8 restores. Each
+        // phase's first bounded wave is held in flight (none can
+        // complete) until the test observes it: exactly 4 PUTs issued
+        // and in flight before any completes proves parallelism (>= 2)
+        // and the bound (<= 4) deterministically for both phases,
+        // however long scheduling took under full-suite load. A strictly
+        // sequential client can never reach 4 in flight, so the waits
+        // time out (diagnostic backstops only — no elapsed asserted).
         var ids = new[] { "1", "2", "3", "4", "5", "6", "7", "8" };
-        var handler = new FakeHueHandler(flashDelayMs: 250, restoreDelayMs: 250);
+        var handler = new FakeHueHandler(
+            flashDelayMs: 0, restoreDelayMs: 0, gateFlashPuts: true, gateRestorePuts: true);
         var client = new HueLightsClient(() => HueConfig(ids), handler);
 
-        var watch = Stopwatch.StartNew();
-        var result = await client.FlashAsync("#FF00AA", times: 2, intervalMs: 50);
-        watch.Stop();
+        var flashTask = client.FlashAsync("#FF00AA", times: 2, intervalMs: 50);
+        try
+        {
+            // Cycle-1 sentinel: bounded wave in flight, none completed,
+            // no 5th flash PUT issued yet.
+            await handler.FourthFlashPutStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(4, handler.FlashPuts.Count);
+            Assert.Equal(4, handler.CurrentInFlightFlashPuts);
+            Assert.True(handler.MaxConcurrentFlashPuts >= 2 && handler.MaxConcurrentFlashPuts <= 4,
+                $"expected parallel-but-bounded flash PUTs, max in-flight was {handler.MaxConcurrentFlashPuts}");
+
+            handler.ReleaseFlashPuts.TrySetResult();
+
+            // Restore sentinel (finally-restore after both cycles): same
+            // bounded wave, held before any restore completes.
+            await handler.FourthRestorePutStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(4, handler.RestorePuts.Count);
+            Assert.Equal(4, handler.CurrentInFlightRestorePuts);
+            Assert.True(handler.MaxConcurrentRestores >= 2 && handler.MaxConcurrentRestores <= 4,
+                $"expected parallel-but-bounded restore PUTs, max in-flight was {handler.MaxConcurrentRestores}");
+        }
+        finally
+        {
+            handler.ReleaseFlashPuts.TrySetResult();
+            handler.ReleaseRestorePuts.TrySetResult();
+        }
+
+        var result = await flashTask.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Contains("Flashed 8 light(s) 2x", result, StringComparison.Ordinal);
         Assert.Equal(16, handler.FlashPuts.Count);
         Assert.Equal(8, handler.RestorePuts.Count);
-        Assert.True(handler.MaxConcurrentFlashPuts > 1,
-            $"expected parallel flash PUTs, max in-flight was {handler.MaxConcurrentFlashPuts}");
-        Assert.True(handler.MaxConcurrentFlashPuts <= 4,
-            $"expected bounded flash concurrency (<=4), max in-flight was {handler.MaxConcurrentFlashPuts}");
-        Assert.True(handler.MaxConcurrentRestores > 1,
-            $"expected parallel restore PUTs, max in-flight was {handler.MaxConcurrentRestores}");
-        Assert.True(handler.MaxConcurrentRestores <= 4,
-            $"expected bounded restore concurrency (<=4), max in-flight was {handler.MaxConcurrentRestores}");
-        Assert.True(watch.Elapsed < TimeSpan.FromMilliseconds(3500),
-            $"flash took {watch.ElapsedMilliseconds}ms; 24 sequential 250ms PUTs would exceed 6000ms");
+        Assert.True(handler.MaxConcurrentFlashPuts >= 2 && handler.MaxConcurrentFlashPuts <= 4,
+            $"expected parallel-but-bounded flash PUTs, max in-flight was {handler.MaxConcurrentFlashPuts}");
+        Assert.True(handler.MaxConcurrentRestores >= 2 && handler.MaxConcurrentRestores <= 4,
+            $"expected parallel-but-bounded restore PUTs, max in-flight was {handler.MaxConcurrentRestores}");
     }
 
     // ── 2. first failure in TARGET order wins, all restores still run ────
@@ -118,15 +143,30 @@ public class HueIssue394ParallelFlashPutTests
     public async Task Hue_Flash_RestoreFailures_CountIsExactAndEveryRestoreAttempted()
     {
         // Restores for lights 2 and 4 are rejected; 1 and 3 succeed.
-        // All 4 restores are attempted (parallel, delayed) and the
-        // reported count is exactly 2.
+        // All 4 restores are attempted — proved parallel-but-bounded by
+        // the gated sentinel (issue #417: all 4 held in flight before
+        // any completes, never by a delay window) — and the reported
+        // count is exactly 2.
         var handler = new FakeHueHandler(
             flashDelayMs: 0,
-            restoreDelayMs: 200,
-            restoreErrorIds: new HashSet<string> { "2", "4" });
+            restoreDelayMs: 0,
+            restoreErrorIds: new HashSet<string> { "2", "4" },
+            gateRestorePuts: true);
         var client = new HueLightsClient(() => HueConfig(["1", "2", "3", "4"]), handler);
 
-        var result = await client.FlashAsync("#FF00AA", times: 1, intervalMs: 50);
+        var flashTask = client.FlashAsync("#FF00AA", times: 1, intervalMs: 50);
+        try
+        {
+            await handler.FourthRestorePutStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(4, handler.RestorePuts.Count);
+            Assert.Equal(4, handler.CurrentInFlightRestorePuts);
+        }
+        finally
+        {
+            handler.ReleaseRestorePuts.TrySetResult();
+        }
+
+        var result = await flashTask.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Contains("Flashed 4 light(s) 1x", result, StringComparison.Ordinal);
         Assert.Contains("(2 restore(s) failed)", result, StringComparison.Ordinal);
@@ -134,10 +174,8 @@ public class HueIssue394ParallelFlashPutTests
         Assert.Equal(
             ["1", "2", "3", "4"],
             handler.RestorePuts.Select(p => LightIdOf(p.Url)).OrderBy(id => id, StringComparer.Ordinal).ToArray());
-        Assert.True(handler.MaxConcurrentRestores > 1,
-            $"expected parallel restore PUTs, max in-flight was {handler.MaxConcurrentRestores}");
-        Assert.True(handler.MaxConcurrentRestores <= 4,
-            $"expected bounded restore concurrency (<=4), max in-flight was {handler.MaxConcurrentRestores}");
+        Assert.True(handler.MaxConcurrentRestores >= 2 && handler.MaxConcurrentRestores <= 4,
+            $"expected parallel-but-bounded restore PUTs, max in-flight was {handler.MaxConcurrentRestores}");
     }
 
     // ── 4. abort honoured mid-cycle: queued PUTs never issue ─────────────
@@ -196,8 +234,10 @@ public class HueIssue394ParallelFlashPutTests
     /// <summary>
     /// Thread-safe Hue fake: GETs answer immediately; PUTs are recorded,
     /// optionally delayed per phase/per light, optionally error-in-200
-    /// per light, and optionally gated (flash PUTs held until released).
-    /// In-flight maxima are tracked separately for flash vs restore PUTs.
+    /// per light, and optionally gated (flash and/or restore PUTs held
+    /// until released — the #417 sentinel: a bounded wave accumulates
+    /// in flight before any completes). In-flight maxima and current
+    /// in-flight counts are tracked separately for flash vs restore PUTs.
     /// </summary>
     private sealed class FakeHueHandler : HttpMessageHandler
     {
@@ -210,6 +250,7 @@ public class HueIssue394ParallelFlashPutTests
         private readonly IReadOnlyDictionary<string, int> _flashDelayById;
         private readonly HashSet<string> _restoreErrorIds;
         private readonly bool _gateFlashPuts;
+        private readonly bool _gateRestorePuts;
         private int _inFlightFlash;
         private int _maxFlash;
         private int _inFlightRestore;
@@ -221,7 +262,8 @@ public class HueIssue394ParallelFlashPutTests
             IReadOnlyDictionary<string, string>? flashErrorById = null,
             IReadOnlyDictionary<string, int>? flashDelayById = null,
             HashSet<string>? restoreErrorIds = null,
-            bool gateFlashPuts = false)
+            bool gateFlashPuts = false,
+            bool gateRestorePuts = false)
         {
             _flashDelayMs = flashDelayMs;
             _restoreDelayMs = restoreDelayMs;
@@ -229,6 +271,7 @@ public class HueIssue394ParallelFlashPutTests
             _flashDelayById = flashDelayById ?? new Dictionary<string, int>();
             _restoreErrorIds = restoreErrorIds ?? [];
             _gateFlashPuts = gateFlashPuts;
+            _gateRestorePuts = gateRestorePuts;
         }
 
         public TaskCompletionSource ReleaseFlashPuts { get; } =
@@ -237,8 +280,17 @@ public class HueIssue394ParallelFlashPutTests
         public TaskCompletionSource FourthFlashPutStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        public TaskCompletionSource ReleaseRestorePuts { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource FourthRestorePutStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public int MaxConcurrentFlashPuts => Volatile.Read(ref _maxFlash);
         public int MaxConcurrentRestores => Volatile.Read(ref _maxRestore);
+
+        public int CurrentInFlightFlashPuts => Volatile.Read(ref _inFlightFlash);
+        public int CurrentInFlightRestorePuts => Volatile.Read(ref _inFlightRestore);
 
         public List<(string Url, string? Body)> FlashPuts
         {
@@ -280,9 +332,12 @@ public class HueIssue394ParallelFlashPutTests
 
             if (isRestore)
             {
-                ObserveMax(ref _maxRestore, Interlocked.Increment(ref _inFlightRestore));
+                var inFlightRestore = Interlocked.Increment(ref _inFlightRestore);
+                ObserveMax(ref _maxRestore, inFlightRestore);
                 lock (_gate)
                     _restorePuts.Add((url, body));
+                if (inFlightRestore == 4)
+                    FourthRestorePutStarted.TrySetResult();
             }
             else
             {
@@ -298,6 +353,9 @@ public class HueIssue394ParallelFlashPutTests
             {
                 if (!isRestore && _gateFlashPuts)
                     await ReleaseFlashPuts.Task.ConfigureAwait(false);
+
+                if (isRestore && _gateRestorePuts)
+                    await ReleaseRestorePuts.Task.ConfigureAwait(false);
 
                 var delayMs = isRestore
                     ? _restoreDelayMs
