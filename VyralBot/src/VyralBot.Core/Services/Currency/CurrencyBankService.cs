@@ -28,32 +28,80 @@ public class CurrencyBankService : ICurrencyBankService
     // proceed in parallel. Lock order is always bank gate -> currency gate
     // (Deposit/Withdraw call into CurrencyService while holding it), so it can
     // never deadlock against CurrencyService's own account gates.
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> _bankAccountGates = new();
+    // Bounded eviction (mirrors CurrencyService._accountGates, issue #130):
+    // this static map would otherwise grow forever — one semaphore per viewer
+    // ever seen — in a 24/7 process. Each entry is a holder whose RefCount
+    // pins it while any caller has issued it and not yet finished (the whole
+    // issue -> WaitAsync -> work -> release span); the sweep may only evict
+    // by CAS-claiming RefCount 0 -> -1, so a just-issued gate can never be
+    // orphaned and split one account across two semaphores (double-withdraw).
+    // An evicted idle viewer simply gets a fresh gate on its next operation.
+    private sealed class BankGateHolder
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
 
-    // Bounded eviction (mirrors CurrencyService._accountGates): this static map
-    // would otherwise grow forever — one semaphore per viewer ever seen — in a
-    // 24/7 process. Past the threshold, a rate-limited sweep on gate access
-    // removes gates nobody holds (CurrentCount == 1); held gates are never
-    // evicted, so in-flight bank mutations stay serialized. An evicted idle
-    // viewer simply gets a fresh gate on its next deposit/withdraw.
+        /// <summary>0 = mapped and unpinned (evictable), &gt; 0 = pinned by that
+        /// many callers between issue and release, -1 = claimed by the evictor.</summary>
+        public int RefCount;
+    }
+
+    private static readonly ConcurrentDictionary<string, BankGateHolder> _bankAccountGates = new();
     private const int BankGateEvictionThreshold = 10_000;
     private static readonly long BankGateSweepIntervalTicks = TimeSpan.FromMinutes(1).Ticks;
     private static long _nextBankGateSweepTicksUtc;
 
-    private static SemaphoreSlim GetBankAccountGate(string username, string platform)
+    /// <summary>Issues and pins the viewer's gate holder; balance every pin
+    /// with <see cref="ReleaseBankAccountGate"/> (normally via
+    /// <see cref="AcquireBankAccountGateAsync"/>).</summary>
+    private static BankGateHolder GetBankAccountGate(string username, string platform)
     {
-        var gate = _bankAccountGates.GetOrAdd(
-            $"{username.ToLowerInvariant()}:{platform.ToLowerInvariant()}",
-            _ => new SemaphoreSlim(1, 1));
-        EvictIdleBankGatesIfNeeded();
-        return gate;
+        var key = $"{username.ToLowerInvariant()}:{platform.ToLowerInvariant()}";
+        while (true)
+        {
+            var holder = _bankAccountGates.GetOrAdd(key, static _ => new BankGateHolder());
+            if (Interlocked.Increment(ref holder.RefCount) > 0)
+            {
+                EvictIdleBankGatesIfNeeded();
+                return holder;
+            }
+
+            // Evictor claimed this holder (-1) between GetOrAdd and the pin:
+            // undo and retry on a fresh holder.
+            Interlocked.Decrement(ref holder.RefCount);
+            Thread.Yield();
+        }
+    }
+
+    /// <summary>Waits on the pinned gate; drops the pin if the wait fails.</summary>
+    private static async Task<BankGateHolder> AcquireBankAccountGateAsync(string username, string platform)
+    {
+        var holder = GetBankAccountGate(username, platform);
+        try
+        {
+            await holder.Semaphore.WaitAsync();
+            return holder;
+        }
+        catch
+        {
+            Interlocked.Decrement(ref holder.RefCount);
+            throw;
+        }
+    }
+
+    /// <summary>Releases the semaphore, then drops the pin (semaphore first,
+    /// so the sweep cannot claim the holder while it is still held).</summary>
+    private static void ReleaseBankAccountGate(BankGateHolder holder)
+    {
+        holder.Semaphore.Release();
+        Interlocked.Decrement(ref holder.RefCount);
     }
 
     /// <summary>
     /// Trims <see cref="_bankAccountGates"/> when it grows past
     /// <see cref="BankGateEvictionThreshold"/>: at most one sweep per minute
-    /// (Interlocked claim on the next-sweep timestamp), removing only
-    /// semaphores nobody holds. Best-effort and allocation-free when idle.
+    /// (Interlocked claim on the next-sweep timestamp), removing only holders
+    /// nobody has pinned — claimed atomically via CAS RefCount 0 -&gt; -1
+    /// (issue #130). Best-effort and allocation-free when idle.
     /// </summary>
     private static void EvictIdleBankGatesIfNeeded()
     {
@@ -78,10 +126,9 @@ public class CurrencyBankService : ICurrencyBankService
 
         foreach (var pair in _bankAccountGates)
         {
-            if (pair.Value.CurrentCount == 1)
+            if (Interlocked.CompareExchange(ref pair.Value.RefCount, -1, 0) == 0)
             {
-                // Nothing to dispose: an unheld SemaphoreSlim owns no handles.
-                _bankAccountGates.TryRemove(pair.Key, out _);
+                ((System.Collections.Generic.ICollection<KeyValuePair<string, BankGateHolder>>)_bankAccountGates).Remove(pair);
             }
         }
     }
@@ -96,15 +143,45 @@ public class CurrencyBankService : ICurrencyBankService
         _currencyService = currencyService ?? throw new ArgumentNullException(nameof(currencyService));
     }
 
+    /// <summary>
+    /// Validates the configured withdrawal-penalty percent (issue #196).
+    /// A percent outside [0, 100] or non-finite (NaN / ±Infinity — the
+    /// "non-numeric" values a corrupted DB row or a failed UI parse can
+    /// carry) must never reach the penalty arithmetic in
+    /// <see cref="WithdrawAsync"/>: a negative penalty would credit the
+    /// wallet MORE than the bank was deducted (minted points). Finite
+    /// values clamp into [0, 100]; non-finite values fall back to the
+    /// 0 default (no penalty). Applied at both seams — here on read
+    /// (covers legacy DB rows however they got there) and in
+    /// <see cref="CurrencyService.SaveSettingsAsync"/> on write — so an
+    /// invalid stored value can never do arithmetic, and a newly saved
+    /// invalid value is corrected instead of persisted.
+    /// </summary>
+    internal static double SanitizeWithdrawalPenaltyPercent(double configured)
+        => !double.IsFinite(configured) ? 0.0 : Math.Clamp(configured, 0.0, 100.0);
+
     public async Task<BankSettings> GetBankSettingsAsync()
     {
         var settings = await _currencyService.GetSettingsAsync();
+        var configuredPenalty = settings?.BankWithdrawalPenalty ?? 0.0;
+        var penaltyPercent = SanitizeWithdrawalPenaltyPercent(configuredPenalty);
+        if (penaltyPercent != configuredPenalty)
+        {
+            _logger.LogWarning(
+                "Stored BankWithdrawalPenalty {Configured} is outside the valid percent range — using {Sanitized} (finite values clamp to [0, 100], non-finite fall back to 0); re-save the currency settings to persist the correction",
+                configuredPenalty, penaltyPercent);
+        }
+
         return new BankSettings(
             Enabled: settings?.BankEnabled ?? false,
             DailyInterestRate: settings?.BankInterestRate ?? 1.0,
             MaxBankBalance: settings?.BankMaxBalance ?? 1000000,
-            WithdrawalPenaltyPercent: settings?.BankWithdrawalPenalty ?? 0.0,
-            WithdrawalCooldownMinutes: settings?.BankWithdrawalCooldownMinutes ?? 0
+            WithdrawalPenaltyPercent: penaltyPercent,
+            WithdrawalCooldownMinutes: settings?.BankWithdrawalCooldownMinutes ?? 0,
+            // Same single read as the math above (issue #213): carried on the
+            // snapshot so Deposit/Withdraw never re-read settings after the
+            // transfer lands just to name the currency in the reply.
+            CurrencyName: settings?.CurrencyName ?? "Points"
         );
     }
 
@@ -117,8 +194,7 @@ public class CurrencyBankService : ICurrencyBankService
         if (!bankSettings.Enabled)
             return (false, "Banking is currently disabled.");
 
-        var gate = GetBankAccountGate(username, platform);
-        await gate.WaitAsync();
+        var gate = await AcquireBankAccountGateAsync(username, platform);
         try
         {
             // Check wallet balance
@@ -127,31 +203,106 @@ public class CurrencyBankService : ICurrencyBankService
                 return (false, $"Insufficient wallet balance (have {balance:N0}, need {amount:N0}).");
 
             // Check max bank balance
-            var account = await GetOrCreateAccountAsync(username, platform);
+            UserBankAccount account;
+            try
+            {
+                account = await GetOrCreateAccountAsync(username, platform);
+            }
+            catch (Exception ex)
+            {
+                // No money has moved yet (the wallet debit below has not run),
+                // so the deposit simply fails retryable.
+                _logger.LogError(ex,
+                    "Failed to load or create the bank account for deposit of {Amount} by {Username} ({Platform}) — no wallet debit issued, retry is safe",
+                    amount, username, platform);
+                return (false, "Deposit failed — please try again in a moment.");
+            }
+
             if (bankSettings.MaxBankBalance > 0 && (long)account.BankBalance + amount > bankSettings.MaxBankBalance)
                 return (false, $"Deposit would exceed bank cap of {bankSettings.MaxBankBalance:N0}.");
 
-            // Remove from wallet
-            var removed = await _currencyService.RemoveCurrencyAsync(
-                username, platform, amount, "Bank deposit", "BankDeposit");
+            // Remove from wallet (the claim). RemoveCurrencyAsync reports
+            // failure by returning false (it never throws in production) —
+            // the bool MUST be checked, and a throw from any other
+            // implementation is treated the same way (issue #196, mirror of
+            // the #162 wallet-credit check in WithdrawAsync): no bank
+            // credit has been issued yet, so the deposit simply fails
+            // retryable — never report success for money that did not move.
+            var bankBalanceBefore = account.BankBalance;
+            var totalDepositedBefore = account.TotalDeposited;
+            bool removed;
+            try
+            {
+                removed = await _currencyService.RemoveCurrencyAsync(
+                    username, platform, amount, "Bank deposit", "BankDeposit");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex,
+                    "Wallet debit of {Amount} for deposit by {Username} ({Platform}) threw — no bank credit issued, retry is safe",
+                    amount, username, platform);
+                return (false, "Deposit failed — please try again in a moment.");
+            }
+
             if (!removed)
                 return (false, "Failed to deduct from wallet.");
 
-            // Add to bank
+            // Add to bank. The wallet debit above has landed, so a failed
+            // bank-credit save must refund the wallet debit (checked bool +
+            // catch, same pattern as WithdrawAsync's revert): an unchecked
+            // failed credit would silently destroy the deposited points
+            // while the exception propagated as if the deposit had failed
+            // cleanly (issue #196).
             account.BankBalance += amount;
             account.TotalDeposited += amount;
             account.UpdatedAt = DateTime.UtcNow;
-            await _dataService.SaveUserBankAccountAsync(account);
+            try
+            {
+                await _dataService.SaveUserBankAccountAsync(account);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex,
+                    "Failed to save bank credit of {Amount} for {Username} ({Platform}) after the wallet debit landed — refunding the wallet debit",
+                    amount, username, platform);
+                account.BankBalance = bankBalanceBefore;
+                account.TotalDeposited = totalDepositedBefore;
 
-            var settings = await _currencyService.GetSettingsAsync();
-            var currencyName = settings?.CurrencyName ?? "Points";
+                var refunded = false;
+                try
+                {
+                    refunded = await _currencyService.AddCurrencyAsync(
+                        username, platform, amount, "Bank deposit refund", "BankDepositRefund");
+                }
+                catch (Exception refundEx)
+                {
+                    _logger.LogCritical(refundEx,
+                        "CRITICAL: wallet refund of {Amount} for failed deposit by {Username} ({Platform}) threw after the bank credit save failed — the wallet debit landed without a bank credit, manual adjustment may be needed",
+                        amount, username, platform);
+                }
 
+                if (!refunded)
+                {
+                    _logger.LogCritical(
+                        "CRITICAL: wallet refund of {Amount} for failed deposit by {Username} ({Platform}) did not land after the bank credit save failed — the wallet debit landed without a bank credit, manual adjustment may be needed",
+                        amount, username, platform);
+                }
+
+                // A landed refund leaves the deposit retryable; a failed
+                // refund is the CRITICAL-logged manual-adjustment case
+                // above. Either way the deposit never reports success.
+                return (false, "Deposit failed — please try again in a moment.");
+            }
+
+            // Issue #213: no trailing GetSettingsAsync here — the reply names
+            // the currency from the same pre-transfer snapshot (bankSettings)
+            // that gated the cap check, so one operation = one settings read.
             _logger.LogInformation("{Username} ({Platform}) deposited {Amount} to bank", username, platform, amount);
-            return (true, $"🏦 Deposited {amount:N0} {currencyName}. Bank balance: {account.BankBalance:N0}");
+            return (true, $"🏦 Deposited {amount:N0} {bankSettings.CurrencyName}. Bank balance: {account.BankBalance:N0}");
         }
         finally
         {
-            gate.Release();
+            ReleaseBankAccountGate(gate);
         }
     }
 
@@ -164,8 +315,7 @@ public class CurrencyBankService : ICurrencyBankService
         if (!bankSettings.Enabled)
             return (false, "Banking is currently disabled.");
 
-        var gate = GetBankAccountGate(username, platform);
-        await gate.WaitAsync();
+        var gate = await AcquireBankAccountGateAsync(username, platform);
         try
         {
             var account = await _dataService.GetUserBankAccountAsync(username, platform);
@@ -194,32 +344,92 @@ public class CurrencyBankService : ICurrencyBankService
 
             // Calculate penalty
             var penalty = (int)(amount * bankSettings.WithdrawalPenaltyPercent / 100.0);
-            var netAmount = amount - penalty;
+            var netAmount = Math.Max(0, amount - penalty);
 
-            // Deduct from bank
+            // Deduct from bank (the claim). If the save faults, no wallet
+            // credit has been issued yet, so the withdrawal simply fails
+            // retryable — never report success for money that did not move.
+            var bankBalanceBefore = account.BankBalance;
+            var totalWithdrawnBefore = account.TotalWithdrawn;
             account.BankBalance -= amount;
             account.TotalWithdrawn += amount;
             account.UpdatedAt = DateTime.UtcNow;
-            await _dataService.SaveUserBankAccountAsync(account);
+            try
+            {
+                await _dataService.SaveUserBankAccountAsync(account);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex,
+                    "Failed to save bank deduction for withdrawal of {Amount} by {Username} ({Platform}) — no wallet credit issued, retry is safe",
+                    amount, username, platform);
+                account.BankBalance = bankBalanceBefore;
+                account.TotalWithdrawn = totalWithdrawnBefore;
+                return (false, "Withdrawal failed — please try again in a moment.");
+            }
 
-            // Add net amount to wallet
-            await _currencyService.AddCurrencyAsync(
-                username, platform, netAmount, "Bank withdrawal", "BankWithdrawal");
+            // Add net amount to wallet. AddCurrencyAsync reports failure by
+            // returning false (it never throws) — the bool MUST be checked
+            // (issue #162, same pattern as auction refunds in #130): the
+            // bank deduction above already landed, so an unchecked failed
+            // credit would silently destroy the viewer's banked points
+            // while reporting a successful withdrawal. A net amount of 0
+            // (penalty consumed the whole withdrawal) needs no credit.
+            var credited = netAmount <= 0;
+            if (!credited)
+            {
+                try
+                {
+                    credited = await _currencyService.AddCurrencyAsync(
+                        username, platform, netAmount, "Bank withdrawal", "BankWithdrawal");
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogCritical(ex,
+                        "CRITICAL: wallet credit of {NetAmount} for withdrawal by {Username} ({Platform}) threw after the bank deduction of {Amount} landed — reverting the bank deduction",
+                        netAmount, username, platform, amount);
+                }
+            }
+
+            if (!credited)
+            {
+                _logger.LogCritical(
+                    "CRITICAL: wallet credit of {NetAmount} for withdrawal by {Username} ({Platform}) did not land after the bank deduction of {Amount} — reverting the bank deduction so the withdrawal stays retryable",
+                    netAmount, username, platform, amount);
+
+                account.BankBalance = bankBalanceBefore;
+                account.TotalWithdrawn = totalWithdrawnBefore;
+                account.UpdatedAt = DateTime.UtcNow;
+                try
+                {
+                    await _dataService.SaveUserBankAccountAsync(account);
+                }
+                catch (Exception revertEx)
+                {
+                    _logger.LogCritical(revertEx,
+                        "CRITICAL: could not revert bank deduction of {Amount} for {Username} ({Platform}) after its wallet credit failed — bank row is deducted without a wallet credit, manual adjustment may be needed",
+                        amount, username, platform);
+                }
+
+                // The cooldown stamp below is only set on a landed credit,
+                // so this failed attempt stays immediately retryable.
+                return (false, "Withdrawal failed — please try again in a moment.");
+            }
 
             _lastWithdrawalUtc[GetWithdrawalKey(username, platform)] = DateTime.UtcNow;
 
-            var settings = await _currencyService.GetSettingsAsync();
-            var currencyName = settings?.CurrencyName ?? "Points";
-
+            // Issue #213: no trailing GetSettingsAsync here — penalty,
+            // cooldown and the currency name all come from the one
+            // pre-transfer snapshot (bankSettings) taken above.
             var penaltyText = penalty > 0 ? $" (penalty: {penalty:N0})" : "";
             _logger.LogInformation("{Username} ({Platform}) withdrew {Amount} from bank (penalty: {Penalty})",
                 username, platform, amount, penalty);
 
-            return (true, $"🏦 Withdrew {netAmount:N0} {currencyName}{penaltyText}. Bank balance: {account.BankBalance:N0}");
+            return (true, $"🏦 Withdrew {netAmount:N0} {bankSettings.CurrencyName}{penaltyText}. Bank balance: {account.BankBalance:N0}");
         }
         finally
         {
-            gate.Release();
+            ReleaseBankAccountGate(gate);
         }
     }
 

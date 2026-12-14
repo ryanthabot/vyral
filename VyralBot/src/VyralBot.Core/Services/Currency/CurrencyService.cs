@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using VyralBot.Core.Services.EventBus;
 using VyralBot.Core.Services.Linking;
+using VyralBot.Core.Services.Profiles;
 using VyralBot.Core.Services.StreamStatus;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
@@ -22,6 +23,63 @@ public class CurrencyService : ICurrencyService
     private CurrencySetting? _cachedSettings;
     private DateTime _settingsCacheTime = DateTime.MinValue;
     private readonly TimeSpan _settingsCacheDuration = TimeSpan.FromMinutes(5);
+    // Issue #395 generation stamp (WebServer #333 pattern): bumped by
+    // every profile-switch invalidation BEFORE the caches clear. A fill
+    // started under an older generation (settings load, unified-config
+    // read, unified-target resolution, chat-activity/first-chat stamps)
+    // must not repopulate the caches when it completes after the switch —
+    // its values belong to the previous profile. Fills capture the
+    // generation at start and check it again at write time.
+    private long _profileCacheGeneration;
+    // Issue #413: the generation check and the cache write must be atomic
+    // w.r.t. the bump+clear in InvalidateProfileScopedCaches. Every
+    // generation-guarded fill re-checks the generation INSIDE this lock at
+    // write time, and invalidation bumps+clears under the same lock — so a
+    // fill's write is either wholly before the bump (and is then cleared)
+    // or wholly after (and its in-lock check fails). Leaf lock only: never
+    // held across an await or an external call.
+    private readonly object _profileCacheLock = new();
+    // Issue #424 single-flight load gates: on a cold/TTL-expired/
+    // post-switch miss, every concurrent caller used to issue its own
+    // SQLite read (and its own default-create save for settings). The
+    // first caller now loads while the rest wait on the gate, then
+    // double-check the cache (and re-capture the generation) inside the
+    // gate — the generation check+write stays atomic under
+    // _profileCacheLock above (issues #395/#413 unchanged). Each gate is
+    // held only across its own data-service read(s): loads never nest
+    // (settings load never reads the unified config and vice versa —
+    // callers sequence GetSettings before ResolveUnifiedTarget), and
+    // profile invalidation never takes a gate (it bumps+clears under
+    // _profileCacheLock only), so a switch can never deadlock a loader:
+    // the in-flight fill simply observes the generation change, loops,
+    // and re-reads against the new profile while still holding the gate.
+    private readonly SemaphoreSlim _settingsLoadGate = new(1, 1);
+    private readonly SemaphoreSlim _unifiedConfigLoadGate = new(1, 1);
+    private readonly Func<DateTime> _utcNow;
+
+    // Issue #91: the generic chat handler calls AwardChatActivityAsync and
+    // AwardFirstChatBonusAsync for every non-command message, and both used
+    // to SELECT the currency row every time — the chat-activity one even when
+    // it then returned "still on cooldown". Two bounded in-memory maps now
+    // answer the repeat-message cases without SQLite:
+    //  - _chatActivityStamps: canonical "user:platform" -> last awarded (or
+    //    persisted-seeded) chat-activity time. Checked under the account
+    //    gate before any DB read, so cooled-down repeats are pure memory
+    //    while the gate still serializes the award itself. A stamp miss
+    //    falls through to the persisted LastChatActivityUpdate exactly as
+    //    before (restart/external writes seed the stamp from the DB value).
+    //  - _firstChatBonusKnown: canonical "user:platform" -> when the bonus
+    //    decision was made (paid, or a row already existed). The check itself
+    //    is unchanged on a miss; a failed payout deliberately does NOT mark
+    //    the viewer known, so the next message retries as before.
+    // Both die with the profile (cleared alongside the settings/unified
+    // caches below) and are pruned past a fixed capacity — pruning only ever
+    // costs one re-check against the DB, never a wrong award. Mirrors the
+    // bounded-dedup pattern in FirstTimeChatterService.
+    private static readonly TimeSpan FirstChatBonusKnownMaxAge = TimeSpan.FromHours(1);
+    private const int HotPathStampPruneThreshold = 4096;
+    private readonly ConcurrentDictionary<string, DateTime> _chatActivityStamps = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTime> _firstChatBonusKnown = new(StringComparer.Ordinal);
 
     public CurrencyService(
         ILogger<CurrencyService> logger,
@@ -30,7 +88,9 @@ public class CurrencyService : ICurrencyService
         ILoyaltyTierService loyaltyTierService,
         IMultiPlatformBonusService? multiPlatformBonus = null,
         IStreamLiveRegistry? streamLiveRegistry = null,
-        IEventBus? eventBus = null)
+        IEventBus? eventBus = null,
+        Func<DateTime>? utcNow = null,
+        IProfileSwitchCacheRegistry? switchCacheRegistry = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _dataService = dataService ?? throw new ArgumentNullException(nameof(dataService));
@@ -38,11 +98,20 @@ public class CurrencyService : ICurrencyService
         _loyaltyTierService = loyaltyTierService ?? throw new ArgumentNullException(nameof(loyaltyTierService));
         _multiPlatformBonus = multiPlatformBonus;
         _streamLiveRegistry = streamLiveRegistry;
+        _utcNow = utcNow ?? (static () => DateTime.UtcNow);
 
         // The settings cache and the per-account unified-target cache are not
         // keyed by profile, so they must be dropped whenever the active profile
         // changes — otherwise the new profile is served the previous profile's
         // currency settings / link resolutions until the TTLs expire.
+        //
+        // Issue #389 audit: this same bus-only hook lagged under EventBus
+        // saturation exactly like StreamEffectsConfigService's, with looser
+        // backstops (settings 5min / unified-target 60s / unified-config 30s
+        // TTLs). The synchronous registry is now the primary seam; the bus
+        // subscription remains as belt-and-braces (a second clear is a no-op).
+        switchCacheRegistry?.Register(InvalidateProfileScopedCaches);
+
         if (eventBus != null)
         {
             eventBus.SubscribeAsync<ProfileSwitchedEvent>(async e =>
@@ -51,38 +120,128 @@ public class CurrencyService : ICurrencyService
                     "Profile switched ({OldProfile} -> {NewProfile}); invalidating currency caches",
                     e.OldProfileName, e.NewProfileName);
 
-                _cachedSettings = null;
-                _settingsCacheTime = DateTime.MinValue;
-                _unifiedCache.Clear();
-                _unifiedConfigCheckedAtUtc = DateTime.MinValue;
+                InvalidateProfileScopedCaches();
                 await Task.CompletedTask;
             });
         }
     }
 
+    /// <summary>
+    /// Drops every profile-scoped currency cache (issue #389 seam shared by
+    /// the synchronous profile-switch registry and the belt-and-braces
+    /// ProfileSwitchedEvent handler).
+    /// </summary>
+    private void InvalidateProfileScopedCaches()
+    {
+        // Bump first (issue #395), then clear — both under
+        // _profileCacheLock (issue #413) so the bump+clear is atomic
+        // w.r.t. a fill's check+write: any in-flight fill stamped with the
+        // old generation observes the mismatch at its in-lock write check
+        // and discards, and a fill that wrote just before the bump is
+        // cleared here.
+        lock (_profileCacheLock)
+        {
+            Interlocked.Increment(ref _profileCacheGeneration);
+            _cachedSettings = null;
+            _settingsCacheTime = DateTime.MinValue;
+            _unifiedCache.Clear();
+            _unifiedConfigCheckedAtUtc = DateTime.MinValue;
+            _chatActivityStamps.Clear();
+            _firstChatBonusKnown.Clear();
+        }
+    }
+
+    // Cache-hit probe under the lock (issue #413): generation capture
+    // and the cached-field reads are atomic w.r.t. the bump+clear, so a
+    // hit can never serve the previous profile. Returns the cached
+    // settings on a fresh hit, else null (generation still captured).
+    private CurrencySetting? TryGetCachedSettings(out long generation)
+    {
+        lock (_profileCacheLock)
+        {
+            generation = Volatile.Read(ref _profileCacheGeneration);
+            var cached = _cachedSettings;
+            if (cached != null && DateTime.UtcNow - _settingsCacheTime < _settingsCacheDuration)
+            {
+                return cached;
+            }
+        }
+
+        return null;
+    }
+
     public async Task<CurrencySetting?> GetSettingsAsync()
     {
-        // Return cached settings if still valid
-        if (_cachedSettings != null && DateTime.UtcNow - _settingsCacheTime < _settingsCacheDuration)
+        // Fast path (no gate when the cache is warm).
+        if (TryGetCachedSettings(out _) is { } warmed)
         {
-            return _cachedSettings;
+            return warmed;
         }
 
-        _cachedSettings = await _dataService.GetCurrencySettingsAsync();
-
-        // If no settings exist, create defaults
-        if (_cachedSettings == null)
+        // Single-flight load (issue #424): exactly one caller performs
+        // the SQLite read (and any default-create save) per miss epoch;
+        // concurrent callers wait here, then double-check the cache
+        // inside the gate and serve the fill without touching SQLite.
+        await _settingsLoadGate.WaitAsync();
+        try
         {
-            _cachedSettings = new CurrencySetting
+            while (true)
             {
-                CurrencyName = "Points",
-                CurrencySymbol = "⭐"
-            };
-            await _dataService.SaveCurrencySettingsAsync(_cachedSettings);
-        }
+                // Double-check inside the gate, capturing the generation
+                // fresh: a waiter queued across a profile switch probes
+                // the NEW profile's (empty) cache instead of serving or
+                // discarding against the stale generation captured
+                // before the wait.
+                if (TryGetCachedSettings(out var generation) is { } cachedHit)
+                {
+                    return cachedHit;
+                }
 
-        _settingsCacheTime = DateTime.UtcNow;
-        return _cachedSettings;
+                var fetched = await _dataService.GetCurrencySettingsAsync();
+
+                // Issue #395: a profile switch landed while this read was in
+                // flight; its row belongs to the previous profile. Discard
+                // and re-read against the new profile instead of caching it.
+                if (Volatile.Read(ref _profileCacheGeneration) != generation)
+                    continue;
+
+                // If no settings exist, create defaults — under the gate,
+                // so the default-create save also happens exactly once.
+                if (fetched == null)
+                {
+                    fetched = new CurrencySetting
+                    {
+                        CurrencyName = "Points",
+                        CurrencySymbol = "⭐"
+                    };
+                    await _dataService.SaveCurrencySettingsAsync(fetched);
+                }
+
+                // Issue #413: re-check the generation and write atomically
+                // under _profileCacheLock — a switch landing between the
+                // checks above and this write must not leave the stale row
+                // cached under the new profile.
+                bool stale;
+                lock (_profileCacheLock)
+                {
+                    stale = Volatile.Read(ref _profileCacheGeneration) != generation;
+                    if (!stale)
+                    {
+                        _cachedSettings = fetched;
+                        _settingsCacheTime = DateTime.UtcNow;
+                    }
+                }
+
+                if (stale)
+                    continue;
+
+                return fetched;
+            }
+        }
+        finally
+        {
+            _settingsLoadGate.Release();
+        }
     }
 
     /// <inheritdoc />
@@ -90,12 +249,42 @@ public class CurrencyService : ICurrencyService
     {
         if (settings == null) throw new ArgumentNullException(nameof(settings));
 
+        // Bank withdrawal-penalty percent validation (issue #196): an
+        // out-of-range or non-finite value must never be persisted to reach
+        // the withdrawal arithmetic (a negative penalty mints points).
+        // Finite values clamp to [0, 100]; non-finite fall back to the 0
+        // default. The read seam in CurrencyBankService.GetBankSettingsAsync
+        // applies the same sanitization to any legacy stored value. The
+        // caller's object is corrected in place so the UI shows what will
+        // actually be used; the BankWithdrawalPenalty setter raises
+        // PropertyChanged on the change (issue #213), refreshing the
+        // bound settings UI instead of leaving the stale out-of-range value.
+        var sanitizedPenalty = CurrencyBankService.SanitizeWithdrawalPenaltyPercent(settings.BankWithdrawalPenalty);
+        if (sanitizedPenalty != settings.BankWithdrawalPenalty)
+        {
+            _logger.LogWarning(
+                "BankWithdrawalPenalty {Configured} is outside the valid percent range — saving {Sanitized} instead (finite values clamp to [0, 100], non-finite fall back to 0)",
+                settings.BankWithdrawalPenalty, sanitizedPenalty);
+            settings.BankWithdrawalPenalty = sanitizedPenalty;
+        }
+
+        var generation = Volatile.Read(ref _profileCacheGeneration);
         await _dataService.SaveCurrencySettingsAsync(settings);
 
         // Refresh the cache so saved edits take effect immediately
         // (otherwise the 5-minute cache would keep serving the previous values).
-        _cachedSettings = settings;
-        _settingsCacheTime = DateTime.UtcNow;
+        // Issue #395: if a profile switch landed during the save, this
+        // object belongs to the previous profile — do not cache it under
+        // the new one (the next read re-loads from the new profile).
+        // Issue #413: check+write atomic under _profileCacheLock.
+        lock (_profileCacheLock)
+        {
+            if (Volatile.Read(ref _profileCacheGeneration) == generation)
+            {
+                _cachedSettings = settings;
+                _settingsCacheTime = DateTime.UtcNow;
+            }
+        }
 
         _logger.LogInformation("Saved currency settings (Name: {CurrencyName})", settings.CurrencyName);
     }
@@ -129,17 +318,67 @@ public class CurrencyService : ICurrencyService
     private static readonly long UnifiedCacheSweepIntervalTicks = TimeSpan.FromMinutes(1).Ticks;
     private static long _nextUnifiedCacheSweepTicksUtc;
 
+    // Unified-config cache probe under the lock (issues #413/#424):
+    // generation capture and the cached-value reads are atomic w.r.t.
+    // the bump+clear. Returns true on a fresh hit (value in
+    // <paramref name="enabled"/>), else false (generation still captured).
+    private bool TryGetUnifiedConfigCached(out long generation, out bool enabled)
+    {
+        lock (_profileCacheLock)
+        {
+            generation = Volatile.Read(ref _profileCacheGeneration);
+            enabled = _unifiedConfigEnabled;
+            return DateTime.UtcNow - _unifiedConfigCheckedAtUtc < UnifiedConfigCacheTtl;
+        }
+    }
+
     private async Task<bool> IsUnifiedBalancesEnabledAsync()
     {
-        if (DateTime.UtcNow - _unifiedConfigCheckedAtUtc < UnifiedConfigCacheTtl)
+        // Fast path (no gate when the config cache is warm).
+        if (TryGetUnifiedConfigCached(out _, out var warmed))
         {
-            return _unifiedConfigEnabled;
+            return warmed;
         }
 
-        var raw = await _dataService.GetConfigValueAsync("Linking.UnifiedBalances");
-        _unifiedConfigEnabled = raw == null || !bool.TryParse(raw, out var parsed) || parsed;
-        _unifiedConfigCheckedAtUtc = DateTime.UtcNow;
-        return _unifiedConfigEnabled;
+        // Single-flight load (issue #424), same shape as the settings
+        // load: one SQLite config read per miss epoch; waiters
+        // double-check inside the gate with a fresh generation.
+        await _unifiedConfigLoadGate.WaitAsync();
+        try
+        {
+            while (true)
+            {
+                if (TryGetUnifiedConfigCached(out var generation, out var hitValue))
+                {
+                    return hitValue;
+                }
+
+                var raw = await _dataService.GetConfigValueAsync("Linking.UnifiedBalances");
+                var enabled = raw == null || !bool.TryParse(raw, out var parsed) || parsed;
+
+                // Issue #395 + #413: discard a pre-switch answer, and make the
+                // generation check+write atomic under _profileCacheLock.
+                bool stale;
+                lock (_profileCacheLock)
+                {
+                    stale = Volatile.Read(ref _profileCacheGeneration) != generation;
+                    if (!stale)
+                    {
+                        _unifiedConfigEnabled = enabled;
+                        _unifiedConfigCheckedAtUtc = DateTime.UtcNow;
+                    }
+                }
+
+                if (stale)
+                    continue;
+
+                return enabled;
+            }
+        }
+        finally
+        {
+            _unifiedConfigLoadGate.Release();
+        }
     }
 
     /// <summary>
@@ -149,6 +388,12 @@ public class CurrencyService : ICurrencyService
     /// </summary>
     private async Task<UnifiedTarget?> ResolveUnifiedTargetAsync(string username, string platform)
     {
+        // Issue #395: stamp the resolution at entry; the cache write at
+        // the end is skipped when a profile switch bumped the generation
+        // mid-resolution (the raced result is still returned once — the
+        // overlap itself, not cache staleness).
+        var generation = Volatile.Read(ref _profileCacheGeneration);
+
         if (!await IsUnifiedBalancesEnabledAsync())
         {
             return null;
@@ -189,7 +434,15 @@ public class CurrencyService : ICurrencyService
             _logger.LogWarning(ex, "Unified balance resolution failed for {Username}/{Platform}", username, platform);
         }
 
-        _unifiedCache[cacheKey] = (new UnifiedTarget(result?.Username ?? username, result?.Platform ?? platform), DateTime.UtcNow);
+        // Issue #413: check+write atomic under _profileCacheLock — the
+        // invalidation Clear() runs under the same lock.
+        lock (_profileCacheLock)
+        {
+            if (Volatile.Read(ref _profileCacheGeneration) == generation)
+            {
+                _unifiedCache[cacheKey] = (new UnifiedTarget(result?.Username ?? username, result?.Platform ?? platform), DateTime.UtcNow);
+            }
+        }
         return result;
     }
 
@@ -297,7 +550,10 @@ public class CurrencyService : ICurrencyService
         // earned/spent history survives consolidation unchanged. Nothing to
         // aggregate here; only the unified-target cache needs invalidating in
         // case the canonical row moved.
-        _unifiedCache.Clear();
+        lock (_profileCacheLock)
+        {
+            _unifiedCache.Clear();
+        }
     }
 
     public async Task<int> GetBalanceAsync(string username, string platform)
@@ -323,34 +579,98 @@ public class CurrencyService : ICurrencyService
     // the same instant. These gates serialize every mutation for one
     // canonical (post-unification) account; different viewers proceed in
     // parallel. Keyed on the lower-cased "username:platform" identity.
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> _accountGates = new();
+    //
+    // Bounded eviction (issue #130): a channel with millions of viewers would
+    // otherwise grow _accountGates forever (one semaphore per viewer ever
+    // seen, and the map is static). Each entry is a holder whose RefCount
+    // pins it while any caller has issued it and not yet finished (the whole
+    // GetAccountGate -> WaitAsync -> work -> ReleaseAccountGate span, not
+    // just while the semaphore is held). The sweep may only evict a holder
+    // by CAS-claiming RefCount 0 -> -1; a concurrent pin either wins first
+    // (RefCount >= 1, claim fails) or observes the claim (increment returns
+    // <= 0) and retries on a fresh holder — so a just-issued gate can never
+    // be orphaned between GetOrAdd and WaitAsync and split one account
+    // across two semaphores (the old CurrentCount == 1 check allowed exactly
+    // that, double-spending check-then-act paths at the 10k cap).
+    private sealed class AccountGateHolder
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
 
-    // Bounded eviction: a channel with millions of viewers would otherwise grow
-    // _accountGates forever (one semaphore per viewer ever seen, and the map is
-    // static). When the map exceeds the threshold, a rate-limited sweep on gate
-    // access removes entries whose semaphore is unheld (CurrentCount == 1);
-    // held gates are never evicted, so in-flight mutations stay serialized and
-    // an evicted idle viewer simply gets a fresh gate on its next award. Known
-    // benign race: a caller between GetOrAdd and WaitAsync can lose its entry —
-    // that microsecond window only opens above 10k entries and self-heals.
+        /// <summary>0 = mapped and unpinned (evictable), &gt; 0 = pinned by that
+        /// many callers between issue and release, -1 = claimed by the evictor.</summary>
+        public int RefCount;
+    }
+
+    private static readonly ConcurrentDictionary<string, AccountGateHolder> _accountGates = new();
     private const int AccountGateEvictionThreshold = 10_000;
     private static readonly long GateSweepIntervalTicks = TimeSpan.FromMinutes(1).Ticks;
     private static long _nextGateSweepTicksUtc;
 
-    private static SemaphoreSlim GetAccountGate(string username, string platform)
+    /// <summary>
+    /// Issues the account's gate holder and pins it (RefCount++) so the
+    /// eviction sweep can never remove it out from under this caller. Every
+    /// pin must be balanced by <see cref="ReleaseAccountGate"/> — normally via
+    /// <see cref="AcquireAccountGateAsync"/>, which waits on the semaphore too.
+    /// </summary>
+    private static AccountGateHolder GetAccountGate(string username, string platform)
     {
-        var gate = _accountGates.GetOrAdd(
-            $"{username.ToLowerInvariant()}:{platform.ToLowerInvariant()}",
-            _ => new SemaphoreSlim(1, 1));
-        EvictIdleAccountGatesIfNeeded();
-        return gate;
+        var key = $"{username.ToLowerInvariant()}:{platform.ToLowerInvariant()}";
+        while (true)
+        {
+            var holder = _accountGates.GetOrAdd(key, static _ => new AccountGateHolder());
+            if (Interlocked.Increment(ref holder.RefCount) > 0)
+            {
+                EvictIdleAccountGatesIfNeeded();
+                return holder;
+            }
+
+            // The evictor claimed this holder (-1) between GetOrAdd and the
+            // pin: undo the increment and retry — the retry either joins the
+            // fresh holder the evictor is about to leave room for, or spins
+            // briefly (Thread.Yield) until the removal lands.
+            Interlocked.Decrement(ref holder.RefCount);
+            Thread.Yield();
+        }
+    }
+
+    /// <summary>
+    /// Waits on the account's pinned gate and returns the holder to pass to
+    /// <see cref="ReleaseAccountGate"/>. On a wait failure the pin is dropped
+    /// here so it never leaks.
+    /// </summary>
+    private static async Task<AccountGateHolder> AcquireAccountGateAsync(string username, string platform)
+    {
+        var holder = GetAccountGate(username, platform);
+        try
+        {
+            await holder.Semaphore.WaitAsync();
+            return holder;
+        }
+        catch
+        {
+            Interlocked.Decrement(ref holder.RefCount);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Releases the semaphore, then drops the pin so the holder becomes
+    /// evictable once its last caller finishes. Semaphore first: while the
+    /// pin is still held the sweep cannot claim the holder.
+    /// </summary>
+    private static void ReleaseAccountGate(AccountGateHolder holder)
+    {
+        holder.Semaphore.Release();
+        Interlocked.Decrement(ref holder.RefCount);
     }
 
     /// <summary>
     /// Trims <see cref="_accountGates"/> when it grows past
     /// <see cref="AccountGateEvictionThreshold"/>: at most one sweep per
     /// minute (Interlocked claim on the next-sweep timestamp), removing only
-    /// semaphores nobody holds. Best-effort and allocation-free when idle.
+    /// holders nobody has pinned — claimed atomically via CAS RefCount
+    /// 0 -&gt; -1 so a just-issued or in-flight gate is never evicted
+    /// (issue #130). Best-effort and allocation-free when idle.
     /// </summary>
     private static void EvictIdleAccountGatesIfNeeded()
     {
@@ -374,10 +694,13 @@ public class CurrencyService : ICurrencyService
 
         foreach (var pair in _accountGates)
         {
-            if (pair.Value.CurrentCount == 1)
+            // Claim-then-remove: only the CAS winner (RefCount was 0) may
+            // remove, and no new pin can land on a claimed holder (its
+            // increment returns <= 0 and the caller retries instead). The
+            // conditional KeyValuePair remove guards the same-key remap.
+            if (Interlocked.CompareExchange(ref pair.Value.RefCount, -1, 0) == 0)
             {
-                // Nothing to dispose: an unheld SemaphoreSlim owns no handles.
-                _accountGates.TryRemove(pair.Key, out _);
+                ((System.Collections.Generic.ICollection<KeyValuePair<string, AccountGateHolder>>)_accountGates).Remove(pair);
             }
         }
     }
@@ -413,8 +736,7 @@ public class CurrencyService : ICurrencyService
             (username, platform) = (unified.Username, unified.Platform);
         }
 
-        var gate = GetAccountGate(username, platform);
-        await gate.WaitAsync();
+        var gate = await AcquireAccountGateAsync(username, platform);
         try
         {
             return await AddCurrencyUngatedAsync(username, platform, amount, reason, transactionType,
@@ -422,7 +744,7 @@ public class CurrencyService : ICurrencyService
         }
         finally
         {
-            gate.Release();
+            ReleaseAccountGate(gate);
         }
     }
 
@@ -456,7 +778,9 @@ public class CurrencyService : ICurrencyService
 
             await _dataService.SaveUserCurrencyAsync(userCurrency);
 
-            // Log transaction
+            // Log transaction. Isolated (see RecordCurrencyTransactionAsync):
+            // the balance above has already persisted, so an audit-row failure
+            // must never be reported to the caller as a failed add.
             var transaction = new CurrencyTransaction
             {
                 Username = username,
@@ -468,7 +792,7 @@ public class CurrencyService : ICurrencyService
                 BalanceAfter = userCurrency.Balance,
                 Timestamp = DateTime.UtcNow
             };
-            await _dataService.SaveCurrencyTransactionAsync(transaction);
+            await RecordCurrencyTransactionAsync(transaction);
 
             // W2T5: append the per-platform ledger delta under the canonical
             // (pool-owner) viewer identity, tagged with the ORIGINAL earn
@@ -509,8 +833,7 @@ public class CurrencyService : ICurrencyService
             (username, platform) = (unified.Username, unified.Platform);
         }
 
-        var gate = GetAccountGate(username, platform);
-        await gate.WaitAsync();
+        var gate = await AcquireAccountGateAsync(username, platform);
         try
         {
             return await RemoveCurrencyUngatedAsync(username, platform, amount, reason, transactionType,
@@ -518,7 +841,7 @@ public class CurrencyService : ICurrencyService
         }
         finally
         {
-            gate.Release();
+            ReleaseAccountGate(gate);
         }
     }
 
@@ -548,7 +871,9 @@ public class CurrencyService : ICurrencyService
 
             await _dataService.SaveUserCurrencyAsync(userCurrency);
 
-            // Log transaction
+            // Log transaction. Isolated (see RecordCurrencyTransactionAsync):
+            // the balance above has already persisted, so an audit-row failure
+            // must never be reported to the caller as a failed remove.
             var transaction = new CurrencyTransaction
             {
                 Username = username,
@@ -560,7 +885,7 @@ public class CurrencyService : ICurrencyService
                 BalanceAfter = userCurrency.Balance,
                 Timestamp = DateTime.UtcNow
             };
-            await _dataService.SaveCurrencyTransactionAsync(transaction);
+            await RecordCurrencyTransactionAsync(transaction);
 
             // W2T5: append the per-platform ledger delta under the canonical
             // (pool-owner) viewer identity, tagged with the ORIGINAL spend
@@ -578,6 +903,29 @@ public class CurrencyService : ICurrencyService
         {
             _logger.LogError(ex, "Failed to remove currency from {Username} ({Platform})", username, platform);
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Appends the CurrencyTransaction audit row for a balance change that has
+    /// ALREADY been saved. Never throws: a transaction-log failure must never
+    /// change the result reported to the caller, because the balance moved —
+    /// a false report makes TransferCurrencyAsync mint points (credit leg) or
+    /// destroy them (debit leg). Mirrors <see cref="RecordPlatformLedgerDeltaAsync"/>,
+    /// which runs after the same balance save with the same isolation. The lost
+    /// audit row is logged at warning so the gap stays discoverable.
+    /// </summary>
+    private async Task RecordCurrencyTransactionAsync(CurrencyTransaction transaction)
+    {
+        try
+        {
+            await _dataService.SaveCurrencyTransactionAsync(transaction);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Currency transaction log failed for {Username} ({Platform}) amount {Amount} ({TransactionType}) — the balance was already saved",
+                transaction.Username, transaction.Platform, transaction.Amount, transaction.TransactionType);
         }
     }
 
@@ -708,6 +1056,11 @@ public class CurrencyService : ICurrencyService
 
     public async Task AwardChatActivityAsync(string username, string platform, string? channelId = null)
     {
+        // Issue #395: stamp writes below are skipped if a profile switch
+        // invalidates mid-award (previous-profile stamps must not
+        // suppress the new profile's cooldowns).
+        var generation = Volatile.Read(ref _profileCacheGeneration);
+
         // W1T4: Discord chat activity points are paid ONLY in channels the
         // streamer assigned (per-bot AssignedChannelIds). Callers without
         // channel info (channelId == null) keep working (back-compat) and are
@@ -744,18 +1097,42 @@ public class CurrencyService : ICurrencyService
         var chatCanonicalUser = chatTarget?.Username ?? username;
         var chatCanonicalPlatform = chatTarget?.Platform ?? platform;
 
-        var chatGate = GetAccountGate(chatCanonicalUser, chatCanonicalPlatform);
-        await chatGate.WaitAsync();
+        var chatGate = await AcquireAccountGateAsync(chatCanonicalUser, chatCanonicalPlatform);
         try
         {
+            var chatStampKey = HotPathStampKey(chatCanonicalUser, chatCanonicalPlatform);
+            var chatNow = _utcNow();
+
+            // In-memory cooldown first (issue #91): a viewer awarded moments
+            // ago is answered from the stamp with no SELECT at all. The gate
+            // above still serializes check -> award -> stamp, so concurrent
+            // messages cannot both spend the same stamp.
+            if (_chatActivityStamps.TryGetValue(chatStampKey, out var chatStamp)
+                && chatNow - chatStamp < TimeSpan.FromSeconds(settings.ChatActivityCooldown))
+            {
+                return; // Still on cooldown (in-memory stamp, no DB read)
+            }
+
             var userCurrency = await _dataService.GetUserCurrencyAsync(chatCanonicalUser, chatCanonicalPlatform);
 
             // Check cooldown
             if (userCurrency?.LastChatActivityUpdate != null)
             {
-                var timeSinceLastUpdate = DateTime.UtcNow - userCurrency.LastChatActivityUpdate.Value;
+                var timeSinceLastUpdate = chatNow - userCurrency.LastChatActivityUpdate.Value;
                 if (timeSinceLastUpdate.TotalSeconds < settings.ChatActivityCooldown)
                 {
+                    // Seed the in-memory stamp from the persisted value so the
+                    // rest of this cooldown window needs no further SELECTs.
+                    // Issue #413: check+write atomic under _profileCacheLock.
+                    lock (_profileCacheLock)
+                    {
+                        if (Volatile.Read(ref _profileCacheGeneration) == generation)
+                        {
+                            _chatActivityStamps[chatStampKey] = userCurrency.LastChatActivityUpdate.Value;
+                            PruneHotPathStamps(_chatActivityStamps, chatNow,
+                                TimeSpan.FromSeconds(Math.Max(settings.ChatActivityCooldown, 60)));
+                        }
+                    }
                     return; // Still on cooldown
                 }
             }
@@ -763,25 +1140,70 @@ public class CurrencyService : ICurrencyService
             // Award currency (platform x boost x tier multipliers applied; floored
             // to int). Ungated add: this method already holds the account gate.
             var awardAmount = await ApplyEarnMultipliersAsync(settings.ChatActivityAmount, username, platform);
+
+            // Issue #140: a FAILED payout must stay retryable. The add reports
+            // failure by false (it never throws), so capture it — stamping the
+            // cooldown for a payout that never landed would swallow the retry:
+            // the next message would hit the in-memory cooldown above and the
+            // award would be lost until the window lapsed. (For a brand-new
+            // viewer the missing row accidentally left things retryable; for
+            // an existing viewer the row is there, so the stamp was written.)
+            var payoutLanded = awardAmount <= 0;
             if (awardAmount > 0)
             {
-                await AddCurrencyUngatedAsync(chatCanonicalUser, chatCanonicalPlatform, awardAmount,
+                payoutLanded = await AddCurrencyUngatedAsync(chatCanonicalUser, chatCanonicalPlatform, awardAmount,
                     "Chat activity", "Earn", platform, username);
+            }
+
+            if (!payoutLanded)
+            {
+                return; // Nothing credited, nothing stamped — next message retries.
             }
 
             // Update cooldown timestamp. Re-fetch first: a brand-new viewer's record was
             // null above and is only created inside the add — without the re-fetch
             // LastChatActivityUpdate would stay null and the next message would double-pay.
-            var currencyForCooldown = await _dataService.GetUserCurrencyAsync(chatCanonicalUser, chatCanonicalPlatform);
-            if (currencyForCooldown != null)
+            var awardedAt = _utcNow();
+            try
             {
-                currencyForCooldown.LastChatActivityUpdate = DateTime.UtcNow;
-                await _dataService.SaveUserCurrencyAsync(currencyForCooldown);
+                var currencyForCooldown = await _dataService.GetUserCurrencyAsync(chatCanonicalUser, chatCanonicalPlatform);
+                if (currencyForCooldown != null)
+                {
+                    currencyForCooldown.LastChatActivityUpdate = awardedAt;
+                    await _dataService.SaveUserCurrencyAsync(currencyForCooldown);
+                }
+            }
+            catch (Exception ex)
+            {
+                // The balance above has already been awarded: a failed
+                // persisted-stamp write must not escape (the caller would log
+                // a failed award for a payout that landed) and must not leave
+                // the viewer unstamped, or the next message re-reads the old
+                // persisted timestamp and double-pays. The in-memory stamp
+                // below still records the award for this process; the
+                // persisted value lags until the next successful award.
+                _logger.LogError(ex,
+                    "Chat activity cooldown stamp could not be persisted for {Username} ({Platform}) — the award landed, stamping in memory only",
+                    chatCanonicalUser, chatCanonicalPlatform);
+            }
+
+            // Mirror the award in memory whether or not the persisted stamp
+            // landed: the payout succeeded, so repeats inside the cooldown
+            // must be answered here, never paid twice.
+            // Issue #413: check+write atomic under _profileCacheLock.
+            lock (_profileCacheLock)
+            {
+                if (Volatile.Read(ref _profileCacheGeneration) == generation)
+                {
+                    _chatActivityStamps[chatStampKey] = awardedAt;
+                    PruneHotPathStamps(_chatActivityStamps, awardedAt,
+                        TimeSpan.FromSeconds(Math.Max(settings.ChatActivityCooldown, 60)));
+                }
             }
         }
         finally
         {
-            chatGate.Release();
+            ReleaseAccountGate(chatGate);
         }
     }
 
@@ -812,8 +1234,7 @@ public class CurrencyService : ICurrencyService
         var watchCanonicalUser = watchTarget?.Username ?? username;
         var watchCanonicalPlatform = watchTarget?.Platform ?? platform;
 
-        var watchGate = GetAccountGate(watchCanonicalUser, watchCanonicalPlatform);
-        await watchGate.WaitAsync();
+        var watchGate = await AcquireAccountGateAsync(watchCanonicalUser, watchCanonicalPlatform);
         try
         {
             var userCurrency = await _dataService.GetUserCurrencyAsync(watchCanonicalUser, watchCanonicalPlatform);
@@ -849,7 +1270,7 @@ public class CurrencyService : ICurrencyService
         }
         finally
         {
-            watchGate.Release();
+            ReleaseAccountGate(watchGate);
         }
     }
 
@@ -990,8 +1411,7 @@ public class CurrencyService : ICurrencyService
         // Hold the account gate across the claimed-today check -> streak save ->
         // payout so two concurrent !daily commands cannot both pass the check
         // and double-claim (each bumping the streak twice).
-        var dailyGate = GetAccountGate(username, platform);
-        await dailyGate.WaitAsync();
+        var dailyGate = await AcquireAccountGateAsync(username, platform);
         try
         {
             var streak = await _dataService.GetViewerStreakAsync(username, platform);
@@ -1006,6 +1426,12 @@ public class CurrencyService : ICurrencyService
             {
                 return (false, 0, streak.CurrentStreak, "You've already claimed your daily bonus today!");
             }
+
+            // Captured before any mutation so a failed payout can revert the
+            // claim fields exactly (see below).
+            var previousCurrentStreak = streak.CurrentStreak;
+            var previousLongestStreak = streak.LongestStreak;
+            var previousLastDailyClaimDate = streak.LastDailyClaimDate;
 
             // Check streak continuity (must have claimed yesterday)
             if (streak.LastDailyClaimDate.HasValue &&
@@ -1036,13 +1462,64 @@ public class CurrencyService : ICurrencyService
                     bonus += settings.StreakBonusDay1;
             }
 
-            streak.LastDailyClaimDate = DateTime.UtcNow;
-            await _dataService.SaveViewerStreakAsync(streak);
-
             var currencyName = settings.CurrencyName;
+
+            // Claim BEFORE paying (same pattern as redemption Reject): the
+            // streak save is the claim — if it throws, nothing was paid and
+            // the attempt stays retryable. Only then pay, checking the bool
+            // (the add reports failure by false, never throws); on payout
+            // failure revert the claim fields and re-save so today stays
+            // retryable. A failed revert leaves the claim consumed with no
+            // payout (CRITICAL-logged) — never a second payment. (Saving the
+            // streak only AFTER a successful payout would instead mint a
+            // second bonus on a same-day retry whenever that save failed.)
+            streak.LastDailyClaimDate = DateTime.UtcNow;
+            try
+            {
+                await _dataService.SaveViewerStreakAsync(streak);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Daily bonus claim save failed for {Username} ({Platform}) — nothing paid, retry is safe",
+                    username, platform);
+                return (false, 0, previousCurrentStreak,
+                    "Daily bonus failed — please try again in a moment.");
+            }
+
             // Ungated add: this method already holds the account gate.
-            await AddCurrencyUngatedAsync(username, platform, bonus,
-                $"Daily bonus (streak: {streak.CurrentStreak})", "DailyBonus", platform, username);
+            bool paid;
+            try
+            {
+                paid = await AddCurrencyUngatedAsync(username, platform, bonus,
+                    $"Daily bonus (streak: {streak.CurrentStreak})", "DailyBonus", platform, username);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogCritical(ex, "CRITICAL: daily bonus payout of {Bonus} to {Username} ({Platform}) threw — reverting today's claim",
+                    bonus, username, platform);
+                paid = false;
+            }
+
+            if (!paid)
+            {
+                _logger.LogError("Daily bonus payout of {Bonus} to {Username} ({Platform}) failed — reverting today's claim",
+                    bonus, username, platform);
+                streak.CurrentStreak = previousCurrentStreak;
+                streak.LongestStreak = previousLongestStreak;
+                streak.LastDailyClaimDate = previousLastDailyClaimDate;
+                try
+                {
+                    await _dataService.SaveViewerStreakAsync(streak);
+                }
+                catch (Exception revertEx)
+                {
+                    _logger.LogCritical(revertEx,
+                        "CRITICAL: could not revert daily claim for {Username} ({Platform}) after its payout failed — claim consumed with no payout, manual adjustment may be needed",
+                        username, platform);
+                }
+                return (false, 0, previousCurrentStreak,
+                    "Daily bonus payout failed — please try again in a moment.");
+            }
 
             var streakText = streak.CurrentStreak > 1 ? $" 🔥 {streak.CurrentStreak}-day streak!" : "";
             return (true, bonus, streak.CurrentStreak,
@@ -1050,12 +1527,63 @@ public class CurrencyService : ICurrencyService
         }
         finally
         {
-            dailyGate.Release();
+            ReleaseAccountGate(dailyGate);
+        }
+    }
+
+    /// <summary>
+    /// Canonical hot-path stamp key ("username:platform", lower-cased — the
+    /// same shape <see cref="GetAccountGate"/> uses), so linked accounts
+    /// resolved to one canonical row share one stamp.
+    /// </summary>
+    private static string HotPathStampKey(string username, string platform)
+        => $"{username.ToLowerInvariant()}:{platform.ToLowerInvariant()}";
+
+    /// <summary>
+    /// Bounds a hot-path stamp map past <see cref="HotPathStampPruneThreshold"/>
+    /// entries: drops stamps older than <paramref name="maxAge"/> (inert —
+    /// the next message simply re-checks the DB), and if still over capacity
+    /// (a very large room inside the window), drops the oldest excess.
+    /// Pruning never changes an outcome, it only trades a bounded re-check
+    /// for bounded memory.
+    /// </summary>
+    private static void PruneHotPathStamps(
+        ConcurrentDictionary<string, DateTime> stamps, DateTime now, TimeSpan maxAge)
+    {
+        if (stamps.Count <= HotPathStampPruneThreshold)
+        {
+            return;
+        }
+
+        foreach (var stale in stamps
+                     .Where(kvp => now - kvp.Value >= maxAge)
+                     .Select(kvp => kvp.Key)
+                     .ToList())
+        {
+            stamps.TryRemove(stale, out _);
+        }
+
+        if (stamps.Count > HotPathStampPruneThreshold)
+        {
+            var excess = stamps.Count - HotPathStampPruneThreshold;
+            foreach (var oldest in stamps
+                         .OrderBy(kvp => kvp.Value)
+                         .Take(excess)
+                         .Select(kvp => kvp.Key)
+                         .ToList())
+            {
+                stamps.TryRemove(oldest, out _);
+            }
         }
     }
 
     public async Task AwardFirstChatBonusAsync(string username, string platform)
     {
+        // Issue #395: stamp writes below are skipped if a profile switch
+        // invalidates mid-check (previous-profile decisions must not
+        // suppress the new profile's first-chat bonus).
+        var generation = Volatile.Read(ref _profileCacheGeneration);
+
         var settings = await GetSettingsRequiredAsync();
         if (!settings.FirstChatBonusEnabled) return;
 
@@ -1066,23 +1594,64 @@ public class CurrencyService : ICurrencyService
         var firstTarget = await ResolveUnifiedTargetAsync(username, platform);
         var firstCanonicalUser = firstTarget?.Username ?? username;
         var firstCanonicalPlatform = firstTarget?.Platform ?? platform;
+        var firstStampKey = HotPathStampKey(firstCanonicalUser, firstCanonicalPlatform);
 
-        var firstGate = GetAccountGate(firstCanonicalUser, firstCanonicalPlatform);
-        await firstGate.WaitAsync();
+        // Issue #91 fast path: this viewer's bonus decision (paid, or a row
+        // already existed) is remembered in memory, so their hundredth
+        // message does not SELECT forever. Checked again under the gate.
+        if (_firstChatBonusKnown.ContainsKey(firstStampKey))
+        {
+            return;
+        }
+
+        var firstGate = await AcquireAccountGateAsync(firstCanonicalUser, firstCanonicalPlatform);
         try
         {
+            if (_firstChatBonusKnown.ContainsKey(firstStampKey))
+            {
+                return; // A concurrent first message already decided this.
+            }
+
             // Check if user already has a currency record (not first time)
             var existing = await _dataService.GetUserCurrencyAsync(firstCanonicalUser, firstCanonicalPlatform);
-            if (existing != null) return;
+            if (existing != null)
+            {
+                var decidedAt = _utcNow();
+                // Issue #413: check+write atomic under _profileCacheLock.
+                lock (_profileCacheLock)
+                {
+                    if (Volatile.Read(ref _profileCacheGeneration) == generation)
+                    {
+                        _firstChatBonusKnown[firstStampKey] = decidedAt;
+                        PruneHotPathStamps(_firstChatBonusKnown, decidedAt, FirstChatBonusKnownMaxAge);
+                    }
+                }
+                return;
+            }
 
-            await AddCurrencyUngatedAsync(firstCanonicalUser, firstCanonicalPlatform,
+            var paid = await AddCurrencyUngatedAsync(firstCanonicalUser, firstCanonicalPlatform,
                 settings.FirstChatBonusAmount, "First-time chatter bonus", "FirstChat", platform, username);
 
-            _logger.LogInformation("Awarded first-chat bonus to {Username} ({Platform})", username, platform);
+            if (paid)
+            {
+                var decidedAt = _utcNow();
+                // Issue #413: check+write atomic under _profileCacheLock.
+                lock (_profileCacheLock)
+                {
+                    if (Volatile.Read(ref _profileCacheGeneration) == generation)
+                    {
+                        _firstChatBonusKnown[firstStampKey] = decidedAt;
+                        PruneHotPathStamps(_firstChatBonusKnown, decidedAt, FirstChatBonusKnownMaxAge);
+                    }
+                }
+                _logger.LogInformation("Awarded first-chat bonus to {Username} ({Platform})", username, platform);
+            }
+            // A failed payout leaves the viewer unknown on purpose: the next
+            // message re-checks and retries, exactly as before this cache.
         }
         finally
         {
-            firstGate.Release();
+            ReleaseAccountGate(firstGate);
         }
     }
 

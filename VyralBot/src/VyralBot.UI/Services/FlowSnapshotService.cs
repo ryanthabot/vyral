@@ -31,8 +31,11 @@ public static class FlowSnapshotService
         {
             ["id"] = snapshot.Id,
             ["name"] = snapshot.Name,
-            // Top-level description/enabled round-trip with the snapshot DTO
-            // (the DTO deserializer reads both keys case-insensitively).
+            // Top-level description/enabled are recorded on export (the DTO
+            // deserializer reads both keys case-insensitively). NOTE: the
+            // import side deliberately strips "enabled" — an exported flag
+            // describes the author's copy, never execution authority for the
+            // importer (see SanitizeImportedSnapshot).
             ["description"] = string.IsNullOrWhiteSpace(snapshot.Description) ? null : snapshot.Description.Trim(),
             ["enabled"] = snapshot.Enabled,
             ["trigger"] = snapshot.Trigger == null ? null : new Dictionary<string, object?>
@@ -69,6 +72,10 @@ public static class FlowSnapshotService
             }).ToList(),
             ["entryNodeId"] = snapshot.EntryNodeId,
             ["errorHandlerEntryId"] = snapshot.ErrorHandlerEntryId,
+            // Per-platform reply overrides (issue #98) so an exported/shared
+            // command keeps them; the parse side maps the map back onto
+            // FlowEditorSnapshotDto.PlatformResponses (sanitized there).
+            ["platformResponses"] = NormalizePlatformResponses(snapshot.PlatformResponses),
             ["nodes"] = (snapshot.Nodes ?? new List<FlowNodeDto>()).Select(n => new Dictionary<string, object?>
             {
                 ["id"] = n.Id,
@@ -114,6 +121,45 @@ public static class FlowSnapshotService
         !string.IsNullOrWhiteSpace(blockType) &&
         (BlockCatalog.Find(blockType!) != null || ExtraImportableTypes.Contains(blockType!));
 
+    /// <summary>
+    /// Canonicalizes per-platform replies: only Twitch/Kick/YouTube/Discord
+    /// (canonical casing, matched case-insensitively), trimmed, blank entries
+    /// dropped, values clamped to the import ceiling. Returns null when
+    /// nothing survives so documents/DTOs keep the legacy "no overrides"
+    /// shape (issue #98).
+    /// </summary>
+    private static Dictionary<string, string>? NormalizePlatformResponses(Dictionary<string, string>? responses)
+    {
+        if (responses is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (platform, reply) in responses)
+        {
+            string? canonical = CanonicalPlatform(platform);
+            var value = reply?.Trim();
+            if (canonical != null && !string.IsNullOrWhiteSpace(value))
+            {
+                map[canonical] = value!.Length > MaxImportConfigValueLength
+                    ? value[..MaxImportConfigValueLength]
+                    : value;
+            }
+        }
+
+        return map.Count > 0 ? map : null;
+    }
+
+    private static string? CanonicalPlatform(string? platform) => platform?.Trim().ToLowerInvariant() switch
+    {
+        "twitch" => "Twitch",
+        "kick" => "Kick",
+        "youtube" => "YouTube",
+        "discord" => "Discord",
+        _ => null
+    };
+
     /// <summary>Clamps a node config to the import ceilings (key count + value length).</summary>
     private static Dictionary<string, string> SanitizeConfig(Dictionary<string, string> config, int maxKeys)
     {
@@ -140,7 +186,13 @@ public static class FlowSnapshotService
     /// Shared/imported documents are sanitized first: unknown node types,
     /// duplicate/empty ids, oversized node lists and routing references to
     /// dropped nodes are removed so a hostile or newer-version document cannot
-    /// inject nodes this build cannot render or execute.
+    /// inject nodes this build cannot render or execute. The document's
+    /// <c>enabled</c> flag is also stripped — every import arrives disabled,
+    /// so nothing fires until the streamer reviews it and enables it
+    /// deliberately. The top-level <c>id</c> is likewise regenerated as a
+    /// fresh GUID-N: an imported document never keeps its claimed identity
+    /// (issue #85 — draft-path traversal, save-overwrite collisions and
+    /// component-prefix tampering all keyed off that id).
     /// </summary>
     public static FlowEditorSnapshotDto? ParseDocument(string json)
     {
@@ -189,15 +241,40 @@ public static class FlowSnapshotService
     }
 
     /// <summary>
-    /// Clamps an imported snapshot to the safe shape: drops unknown node types,
+    /// Clamps an imported snapshot to the safe shape: forces it disabled,
+    /// regenerates the top-level id, drops unknown node types,
     /// duplicate/oversized ids and pathological config payloads, then clears
     /// every routing reference that no longer resolves (draft-shaped payloads
     /// carry routing on the DTO; file-shaped ones are wired later from the
-    /// <c>connections</c> array, which drops orphans on its own). Returns false
-    /// when the document exceeds the node ceiling and must be rejected whole.
+    /// <c>connections</c> array, which drops orphans on its own). Returns
+    /// false when the document exceeds the node ceiling and must be rejected
+    /// whole.
     /// </summary>
     private static bool SanitizeImportedSnapshot(FlowEditorSnapshotDto dto)
     {
+        // Imported documents never carry execution authority: whatever the
+        // document claims, it lands in the editor as a disabled draft the
+        // streamer must review and enable deliberately. (Own-workflow open,
+        // draft restore and undo do NOT go through this sanitizer — they
+        // deserialize the DTO directly and keep their stored Enabled flag.)
+        dto.Enabled = false;
+
+        // Same for identity (issue #85): the document's top-level id is never
+        // trusted. The editor copies it into _workflowId, which keys the
+        // autosave draft path ("{id}.json" — a "../"/rooted id would escape
+        // the drafts dir), the workflow row written on SAVE (a colliding id
+        // overwrites an existing flow) and the Discord component-child prefix
+        // ("vyralwf:{id}:"). Every import gets a fresh GUID-N instead, so it
+        // cannot collide with any existing row — even a well-formed GUID the
+        // document chose deliberately. Set before the no-nodes early return
+        // below: an empty flow still gets an editor id and autosaves.
+        dto.Id = Guid.NewGuid().ToString("N");
+
+        // Per-platform replies: canonical platform keys only, trimmed,
+        // blanks/unknown platforms dropped, values clamped to the import
+        // ceiling (issue #98 — carried in documents, sanitized on import).
+        dto.PlatformResponses = NormalizePlatformResponses(dto.PlatformResponses);
+
         if (dto.Options is { Count: > MaxImportOptions })
         {
             dto.Options = dto.Options.Take(MaxImportOptions).ToList();

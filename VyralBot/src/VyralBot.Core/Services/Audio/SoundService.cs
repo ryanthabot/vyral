@@ -18,13 +18,21 @@ public class SoundService : ISoundService
     private readonly IDataService _dataService;
     private readonly IProfileService? _profileService;
     private readonly string _globalDirectory = Path.Combine(AppContext.BaseDirectory, "wwwroot", "sounds");
-    private string _soundsDirectory;
+    // Volatile: the profile-switch registry re-points this on the switch
+    // thread while playback/upload callers read it from other threads.
+    private volatile string _soundsDirectory;
+
+    // Upper bound on dedupe suffixes tried by UploadSoundAsync, so a library
+    // planted with many unusable (e.g. escaping-link) candidates terminates
+    // with ArgumentException instead of spinning.
+    private const int MaxDedupeAttempts = 100;
 
     public SoundService(
         ILogger<SoundService> logger,
         IDataService dataService,
         IProfileService? profileService = null,
-        IEventBus? eventBus = null)
+        IEventBus? eventBus = null,
+        IProfileSwitchCacheRegistry? switchCacheRegistry = null)
     {
         _logger = logger;
         _dataService = dataService;
@@ -43,6 +51,17 @@ public class SoundService : ISoundService
         Directory.CreateDirectory(_soundsDirectory);
         MigrateLegacySounds(_globalDirectory);
 
+        // Issue #395: the sounds directory is a per-profile pointer, so
+        // it belongs on the synchronous #389 seam like every other
+        // profile-scoped cache: ProfileService invokes the registry on
+        // the switch thread right after rewriting current_profile.txt,
+        // whereas the bus handler below only runs when the queued event
+        // is eventually dispatched (and never if DropOldest evicts it) —
+        // until then playback/uploads would keep using the previous
+        // profile's library. The bus subscription remains as
+        // belt-and-braces (re-resolving to the same directory is a no-op).
+        switchCacheRegistry?.Register(RefreshSoundsDirectory);
+
         if (eventBus != null)
         {
             eventBus.SubscribeAsync<ProfileSwitchedEvent>(async e =>
@@ -51,11 +70,23 @@ public class SoundService : ISoundService
                     "Profile switched ({OldProfile} -> {NewProfile}); switching sounds directory",
                     e.OldProfileName, e.NewProfileName);
 
-                _soundsDirectory = ResolveSoundsDirectory();
-                Directory.CreateDirectory(_soundsDirectory);
+                RefreshSoundsDirectory();
                 await Task.CompletedTask;
             });
         }
+    }
+
+    /// <summary>
+    /// Re-points <see cref="_soundsDirectory"/> at the now-current
+    /// profile's sounds folder (issue #395 registry seam, shared with the
+    /// belt-and-braces bus handler). Runs synchronously on the switch
+    /// thread: one current-profile resolution plus a directory-ensure
+    /// (a no-op when the folder already exists).
+    /// </summary>
+    private void RefreshSoundsDirectory()
+    {
+        _soundsDirectory = ResolveSoundsDirectory();
+        Directory.CreateDirectory(_soundsDirectory);
     }
 
     /// <summary>
@@ -169,21 +200,46 @@ public class SoundService : ISoundService
         }
 
         fileName ??= Path.GetFileName(sourceFilePath);
-        var destPath = Path.Combine(_soundsDirectory, fileName);
+        var destPath = ResolveSoundPath(fileName)
+            ?? throw new ArgumentException(
+                $"Invalid sound file name: '{fileName}'. Sound names must be plain file names inside the sounds library.",
+                nameof(fileName));
 
         // If file exists, append number to avoid overwrite
         if (File.Exists(destPath))
         {
+            var requestedFileName = fileName;
             var nameWithoutExt = Path.GetFileNameWithoutExtension(fileName);
             var extension = Path.GetExtension(fileName);
-            var counter = 1;
+            var foundCandidate = false;
 
-            do
+            for (var counter = 1; counter <= MaxDedupeAttempts; counter++)
             {
-                fileName = $"{nameWithoutExt}_{counter}{extension}";
-                destPath = Path.Combine(_soundsDirectory, fileName);
-                counter++;
-            } while (File.Exists(destPath));
+                var candidateFileName = $"{nameWithoutExt}_{counter}{extension}";
+                // A deduped name built from the validated plain name does not
+                // always resolve: an existing candidate entry can be a
+                // symlink/junction escaping the library, which the resolver
+                // rejects with null (#106). Treat that as "candidate
+                // unusable" and advance to the next suffix instead of
+                // dereferencing/copying through a null path.
+                var candidatePath = ResolveSoundPath(candidateFileName);
+                if (candidatePath is null || File.Exists(candidatePath))
+                {
+                    continue;
+                }
+
+                fileName = candidateFileName;
+                destPath = candidatePath;
+                foundCandidate = true;
+                break;
+            }
+
+            if (!foundCandidate)
+            {
+                throw new ArgumentException(
+                    $"Invalid sound file name: '{requestedFileName}'. Sound names must be plain file names inside the sounds library.",
+                    nameof(fileName));
+            }
         }
 
         await Task.Run(() => File.Copy(sourceFilePath, destPath));
@@ -196,7 +252,12 @@ public class SoundService : ISoundService
     {
         try
         {
-            var filePath = Path.Combine(_soundsDirectory, fileName);
+            var filePath = ResolveSoundPath(fileName);
+            if (filePath is null)
+            {
+                _logger.LogWarning("Rejected invalid sound file name for deletion: {FileName}", fileName);
+                return Task.FromResult(false);
+            }
 
             if (!File.Exists(filePath))
             {
@@ -266,24 +327,41 @@ public class SoundService : ISoundService
         }
     }
 
-    public async Task PlaySoundFileAsync(string soundFile, float volume = 1.0f)
+    public async Task<bool> PlaySoundFileAsync(string soundFile, float volume = 1.0f)
     {
+        // True once the sound has been dispatched to at least one enabled
+        // output. Reported to callers that need an honest result (deck
+        // buttons, workflow nodes); fire-and-forget callers ignore it.
+        // Never throws — failures log and come back as false (#459).
+        var played = false;
         try
         {
-            var filePath = Path.Combine(_soundsDirectory, soundFile);
+            var filePath = ResolveSoundPath(soundFile);
+            if (filePath is null)
+            {
+                _logger.LogWarning("Rejected invalid sound file name: {SoundFile}", soundFile);
+                return false;
+            }
 
             if (!File.Exists(filePath))
             {
                 _logger.LogWarning("Sound file not found: {SoundFile}", soundFile);
-                return;
+                return false;
             }
 
             var settings = await GetAudioSettingsAsync();
+
+            if (!settings.StreamerSoundsEnabled && !settings.StreamSoundsEnabled)
+            {
+                _logger.LogDebug("All sounds disabled - skipping playback of {SoundFile}", soundFile);
+                return false;
+            }
 
             // Play locally for streamer
             if (settings.StreamerSoundsEnabled)
             {
                 _ = Task.Run(() => PlayLocalSoundAsync(filePath, volume));
+                played = true;
             }
 
             // Send to browser source for stream
@@ -301,9 +379,15 @@ public class SoundService : ISoundService
                     volume = broadcastVolume
                 };
                 var json = System.Text.Json.JsonSerializer.Serialize(payload);
-                if (AudioWebSocketBroadcaster.BroadcastAsync != null)
+                // Snapshot the static slot once: the web server's stop path
+                // clears it (issue #257), so re-reading the field between the
+                // null check and the invoke could turn a live broadcast into
+                // a null-reference fault instead of the warning path below.
+                var broadcastAsync = AudioWebSocketBroadcaster.BroadcastAsync;
+                if (broadcastAsync != null)
                 {
-                    await AudioWebSocketBroadcaster.BroadcastAsync(json);
+                    await broadcastAsync(json);
+                    played = true;
                 }
                 else
                 {
@@ -311,19 +395,25 @@ public class SoundService : ISoundService
                 }
             }
 
-            _logger.LogDebug("🔊 Played sound: {SoundFile} (Volume: {Volume}, Streamer: {Streamer}, Stream: {Stream})",
-                soundFile, volume, settings.StreamerSoundsEnabled, settings.StreamSoundsEnabled);
+            if (played)
+            {
+                _logger.LogDebug("🔊 Played sound: {SoundFile} (Volume: {Volume}, Streamer: {Streamer}, Stream: {Stream})",
+                    soundFile, volume, settings.StreamerSoundsEnabled, settings.StreamSoundsEnabled);
+            }
+
+            return played;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error playing sound file: {SoundFile}", soundFile);
+            return played;
         }
     }
 
     public bool SoundFileExists(string fileName)
     {
-        var filePath = Path.Combine(_soundsDirectory, fileName);
-        return File.Exists(filePath);
+        var filePath = ResolveSoundPath(fileName);
+        return filePath != null && File.Exists(filePath);
     }
 
     public string GetSoundsDirectory()
@@ -359,6 +449,292 @@ public class SoundService : ISoundService
     }
 
     // Helper methods
+
+    /// <summary>
+    /// Resolves a caller-supplied sound name to a full path strictly inside
+    /// <see cref="_soundsDirectory"/>, or null when the name is not a plain
+    /// file name. Sound names can arrive from untrusted content (e.g. the
+    /// variable-substituted SoundName of a play_sound block in an imported
+    /// sharecode/marketplace workflow), so empty or rooted names, names
+    /// containing directory separators or a volume separator, and "." / ".."
+    /// are rejected outright; the final full-path containment check under the
+    /// sounds directory is defense-in-depth. Callers keep their existing
+    /// failure mode for a null result (throw / false / log-and-return).
+    ///
+    /// Two lexical-containment residuals are closed here as well (#66):
+    /// dot/space aliases ("...", ".. ", ". ") are trimmed by
+    /// <see cref="Path.GetFullPath"/> onto the sounds directory itself and are
+    /// rejected because no real file-name stem remains, and an existing
+    /// symlink/junction entry whose fully resolved final target (every path
+    /// component resolved, including intermediate directory links) lies
+    /// outside the sounds directory is rejected (a link planted by a sync tool or an extracted
+    /// sound pack must not let play/exists/delete/upload-copy follow it out
+    /// of the library). Links whose final target stays inside keep resolving
+    /// to their lexical path, and non-existent plain names keep the lexical
+    /// behaviour so new uploads still work.
+    /// </summary>
+    private string? ResolveSoundPath(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return null;
+        }
+
+        if (Path.IsPathRooted(fileName))
+        {
+            return null;
+        }
+
+        // Plain file names only: no separators of either kind (on any OS),
+        // no ':' (drive-relative names like "C:file.wav"), no traversal segments.
+        if (fileName.IndexOfAny(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, ':' }) >= 0
+            || fileName is "." or "..")
+        {
+            return null;
+        }
+
+        try
+        {
+            var fullDirectory = Path.GetFullPath(_soundsDirectory);
+            var fullPath = Path.GetFullPath(Path.Combine(fullDirectory, fileName));
+
+            var directoryWithSeparator = fullDirectory.EndsWith(Path.DirectorySeparatorChar)
+                ? fullDirectory
+                : fullDirectory + Path.DirectorySeparatorChar;
+            var comparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            // Dot/space aliases ("...", ".. ", ". ") collapse onto the sounds
+            // directory itself under GetFullPath's trailing dot/space trimming;
+            // no file-name stem remains, so this is not a sound file at all.
+            if (string.Equals(
+                    TrimTrailingDirectorySeparators(fullPath),
+                    TrimTrailingDirectorySeparators(fullDirectory),
+                    comparison))
+            {
+                return null;
+            }
+
+            if (!fullPath.StartsWith(directoryWithSeparator, comparison))
+            {
+                return null;
+            }
+
+            if (LinkTargetEscapesSoundsDirectory(fullPath, fullDirectory, directoryWithSeparator, comparison))
+            {
+                return null;
+            }
+
+            return fullPath;
+        }
+        catch (Exception)
+        {
+            // Unparseable name (invalid characters, over-long path, ...):
+            // treat as invalid rather than letting it reach the file system.
+            return null;
+        }
+    }
+
+    private static string TrimTrailingDirectorySeparators(string path)
+    {
+        var rootLength = Path.GetPathRoot(path)?.Length ?? 0;
+        var end = path.Length;
+        while (end > rootLength
+            && (path[end - 1] == Path.DirectorySeparatorChar
+                || path[end - 1] == Path.AltDirectorySeparatorChar))
+        {
+            end--;
+        }
+
+        return end == path.Length ? path : path[..end];
+    }
+
+    /// <summary>
+    /// True when <paramref name="fullPath"/> exists as a symlink/junction (or a
+    /// dangling link to a not-yet-existing target) whose OS-resolved final
+    /// target is outside the sounds directory. Resolution is component-wise
+    /// (see <see cref="TryResolveFinalLinkTarget"/>): chains of links, links
+    /// in intermediate path components, and relative targets are all
+    /// resolved, so a target that merely looks inside because it passes
+    /// through a directory link in the library is still caught. Plain
+    /// existing files and plain non-existent names have no link component
+    /// and never escape here. A link loop fails closed (treated as escaping).
+    /// </summary>
+    private static bool LinkTargetEscapesSoundsDirectory(
+        string fullPath,
+        string fullDirectory,
+        string directoryWithSeparator,
+        StringComparison comparison)
+    {
+        if (!TryResolveFinalLinkTarget(fullPath, comparison, out var finalTargetPath, out var isLinkLoop))
+        {
+            return false; // Not a link entry: lexical containment already passed.
+        }
+
+        if (isLinkLoop)
+        {
+            return true;
+        }
+
+        // The sounds directory itself may be reached through a junction (e.g.
+        // a relocated profile folder), in any component: a final target under
+        // the canonically resolved library root (every component resolved)
+        // is inside even if its spelling differs from the lexical directory.
+        var libraryRootWithSeparator = directoryWithSeparator;
+        if (TryResolveFinalLinkTarget(fullDirectory, comparison, out var finalDirectoryPath, out var directoryIsLinkLoop)
+            && !directoryIsLinkLoop)
+        {
+            var trimmed = TrimTrailingDirectorySeparators(finalDirectoryPath);
+            libraryRootWithSeparator = trimmed.EndsWith(Path.DirectorySeparatorChar)
+                ? trimmed
+                : trimmed + Path.DirectorySeparatorChar;
+        }
+
+        return !finalTargetPath.StartsWith(directoryWithSeparator, comparison)
+            && !finalTargetPath.StartsWith(libraryRootWithSeparator, comparison);
+    }
+
+    /// <summary>
+    /// Resolves <paramref name="path"/> the way the OS would, component by
+    /// component: every cumulative prefix is checked for a
+    /// <see cref="FileSystemInfo.LinkTarget"/> and the leftmost link found is
+    /// spliced in (relative targets resolved against that prefix's parent,
+    /// the remaining suffix re-attached), then the walk restarts on the
+    /// spliced path. Restarting matters: a spliced target can itself pass
+    /// through further links, in its final or any intermediate component
+    /// (e.g. sounds/via.wav -> sounds/dirlink/out.wav with dirlink -> outside
+    /// resolves to the true outside location, where reading only the final
+    /// component's LinkTarget would stop at a lexical inside path). Dangling
+    /// targets are handled because the target is read from the link entry
+    /// itself and need not exist. Returns false when no component of the
+    /// path is a link at all. When it returns true,
+    /// <paramref name="finalTargetPath"/> is the fully resolved end of the
+    /// chain (which may not exist, for a dangling link), or
+    /// <paramref name="isLinkLoop"/> is set when the chain cycles, exceeds
+    /// the depth guard, or hits an entry that cannot be inspected — callers
+    /// fail closed on those.
+    /// </summary>
+    private static bool TryResolveFinalLinkTarget(
+        string path,
+        StringComparison comparison,
+        out string finalTargetPath,
+        out bool isLinkLoop)
+    {
+        finalTargetPath = path;
+        isLinkLoop = false;
+
+        var currentPath = path;
+        var splicedAny = false;
+        var visited = new HashSet<string>(comparison == StringComparison.OrdinalIgnoreCase
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal);
+
+        for (var splice = 0; splice < 40; splice++)
+        {
+            string? linkPrefix = null;
+            string? linkTarget = null;
+
+            foreach (var prefix in GetPathPrefixes(currentPath))
+            {
+                string? prefixTarget;
+                try
+                {
+                    // Directory.Exists follows links, so a link to a directory
+                    // is a DirectoryInfo (junctions included); everything else,
+                    // including a dangling link, probes as a FileInfo.
+                    FileSystemInfo entry = Directory.Exists(prefix)
+                        ? new DirectoryInfo(prefix)
+                        : new FileInfo(prefix);
+                    prefixTarget = entry.LinkTarget;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _ = ex;
+                    // An entry we cannot inspect for a link target must not be
+                    // followed by callers — unless nothing is there at all (a
+                    // plain non-existent name probes as null rather than
+                    // throwing, but stay safe on runtimes where it throws).
+                    if (splicedAny || DirectoryEntryExists(prefix))
+                    {
+                        isLinkLoop = true; // fail closed, same as a loop
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                if (prefixTarget is not null)
+                {
+                    linkPrefix = prefix;
+                    linkTarget = prefixTarget;
+                    break;
+                }
+            }
+
+            if (linkPrefix is null)
+            {
+                finalTargetPath = currentPath;
+                return splicedAny;
+            }
+
+            if (!visited.Add(linkPrefix))
+            {
+                isLinkLoop = true;
+                return true;
+            }
+
+            var suffix = currentPath[linkPrefix.Length..]
+                .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var absoluteTarget = Path.IsPathRooted(linkTarget!)
+                ? linkTarget!
+                : Path.Combine(Path.GetDirectoryName(linkPrefix) ?? string.Empty, linkTarget!);
+            currentPath = Path.GetFullPath(
+                suffix.Length == 0 ? absoluteTarget : Path.Combine(absoluteTarget, suffix));
+            splicedAny = true;
+        }
+
+        // Chain longer than any sane link depth: fail closed.
+        isLinkLoop = true;
+        return true;
+    }
+
+    /// <summary>
+    /// Every cumulative prefix of <paramref name="path"/>, shortest first
+    /// (the root itself excluded — a drive/UNC root is never a link).
+    /// </summary>
+    private static IEnumerable<string> GetPathPrefixes(string path)
+    {
+        var root = Path.GetPathRoot(path) ?? string.Empty;
+        var prefix = root;
+        foreach (var segment in path[root.Length..].Split(
+                     new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            prefix = Path.Combine(prefix, segment);
+            yield return prefix;
+        }
+    }
+
+    /// <summary>
+    /// True when an entry with this path is present in its parent directory's
+    /// listing, even when neither File.Exists nor Directory.Exists sees it
+    /// (a dangling symlink's target does not exist).
+    /// </summary>
+    private static bool DirectoryEntryExists(string path)
+    {
+        var parent = Path.GetDirectoryName(path);
+        if (parent is null || !Directory.Exists(parent))
+        {
+            return false;
+        }
+
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        return Directory.EnumerateFileSystemEntries(parent)
+            .Any(entry => string.Equals(entry, path, comparison));
+    }
 
     private bool IsSupportedAudioFile(string filePath)
     {

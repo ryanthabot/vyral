@@ -19,14 +19,17 @@ public class ProfileService : IProfileService
 
     private readonly ILogger<ProfileService> _logger;
     private readonly IEventBus? _eventBus;
+    private readonly IProfileSwitchCacheRegistry? _switchCacheRegistry;
     private readonly string _profilesRootPath;
     private readonly string _currentProfilePath;
     private Profile? _currentProfile;
 
-    public ProfileService(ILogger<ProfileService> logger, IEventBus? eventBus = null)
+    public ProfileService(ILogger<ProfileService> logger, IEventBus? eventBus = null,
+        IProfileSwitchCacheRegistry? switchCacheRegistry = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _eventBus = eventBus;
+        _switchCacheRegistry = switchCacheRegistry;
 
         // Deterministic portable root: "appdata" next to the exe when writable,
         // else %LOCALAPPDATA%\VyralBot. The old fixed-walk heuristic produced a
@@ -84,14 +87,39 @@ public class ProfileService : IProfileService
         var profilePath = GetProfilePath(profileName);
         var profileJsonPath = Path.Combine(profilePath, "profile.json");
 
+        Profile? loadedProfile = null;
         if (File.Exists(profileJsonPath))
         {
             var json = await File.ReadAllTextAsync(profileJsonPath);
-            _currentProfile = JsonSerializer.Deserialize<Profile>(json) ?? throw new InvalidOperationException("Failed to deserialize profile");
+            loadedProfile = JsonSerializer.Deserialize<Profile>(json) ?? throw new InvalidOperationException("Failed to deserialize profile");
+
+            // Issue #167: never adopt the contained name unchecked. The
+            // directory (selected by current_profile.txt) is the identity the
+            // rest of the app resolves paths from; a valid-but-mismatched
+            // Name ("bob" inside alice/) would become _currentProfile and
+            // later saves keyed by that Name would write into the sibling
+            // "bob" directory, while an invalid traversal Name would be
+            // cached before SaveProfileAsync's backstop throws. Same rule
+            // GetProfilesAsync enforces: valid name, equal to the directory
+            // name. Anything else is refused and falls back to a regenerated
+            // profile named for the directory (the missing-file branch below).
+            if (!IsValidProfileName(loadedProfile.Name)
+                || !string.Equals(loadedProfile.Name, profileName, StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogWarning(
+                    "Refusing on-disk current profile in {Path}: contained name '{ProfileName}' is invalid or does not match the current profile directory '{ExpectedName}'; falling back to a profile named for the directory",
+                    profilePath, loadedProfile.Name, profileName);
+                loadedProfile = null;
+            }
+        }
+
+        if (loadedProfile != null)
+        {
+            _currentProfile = loadedProfile;
         }
         else
         {
-            // Create new profile
+            // Create new profile (profile.json missing, or refused above)
             _currentProfile = new Profile
             {
                 Name = profileName,
@@ -119,24 +147,43 @@ public class ProfileService : IProfileService
     public async Task<IEnumerable<Profile>> GetProfilesAsync()
     {
         var profiles = new List<Profile>();
-        
+
         if (!Directory.Exists(_profilesRootPath))
             return profiles;
 
         var profileDirs = Directory.GetDirectories(_profilesRootPath);
-        
+
         foreach (var dir in profileDirs)
         {
             var profileJsonPath = Path.Combine(dir, "profile.json");
-            
+
             if (File.Exists(profileJsonPath))
             {
                 try
                 {
                     var json = await File.ReadAllTextAsync(profileJsonPath);
                     var profile = JsonSerializer.Deserialize<Profile>(json);
-                    if (profile != null)
-                        profiles.Add(profile);
+                    if (profile == null)
+                        continue;
+
+                    // Issue #125: never trust the on-disk name. Import validates
+                    // ZIP names (#88/#103), but a profile.json planted directly
+                    // on disk can carry a traversal Name (e.g. "../victim") that
+                    // switch/delete would later use as a filesystem path. A
+                    // legitimate profile always has Name == its directory name
+                    // and passes the same rule CreateProfileAsync enforces;
+                    // anything else is quarantined (skipped, logged) here.
+                    var dirName = Path.GetFileName(dir);
+                    if (!IsValidProfileName(profile.Name)
+                        || !string.Equals(profile.Name, dirName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _logger.LogWarning(
+                            "Skipping on-disk profile in {Path}: contained name '{ProfileName}' is invalid or does not match its directory",
+                            dir, profile.Name);
+                        continue;
+                    }
+
+                    profiles.Add(profile);
                 }
                 catch (Exception ex)
                 {
@@ -154,7 +201,7 @@ public class ProfileService : IProfileService
             throw new ArgumentException("Profile name cannot be empty", nameof(name));
 
         // Validate name (alphanumeric, underscore, hyphen only)
-        if (!System.Text.RegularExpressions.Regex.IsMatch(name, @"^[a-zA-Z0-9_-]+$"))
+        if (!IsValidProfileName(name))
             throw new ArgumentException("Profile name can only contain letters, numbers, underscores, and hyphens", nameof(name));
 
         var profilePath = GetProfilePath(name);
@@ -190,6 +237,11 @@ public class ProfileService : IProfileService
 
     public async Task SwitchProfileAsync(string name, string? pinCode = null)
     {
+        // Issue #125: refuse traversal names before any path is built or
+        // current_profile.txt is written — never switch to a profile whose
+        // name escapes the profiles root.
+        EnsureValidProfileName(name);
+
         var oldProfileName = GetCurrentProfileName() ?? "none";
         
         var profilePath = GetProfilePath(name);
@@ -208,7 +260,18 @@ public class ProfileService : IProfileService
         
         // Clear cached current profile to force reload
         _currentProfile = null;
-        
+
+        // Issue #389: drop profile-scoped caches SYNCHRONOUSLY, right
+        // after the current_profile.txt rewrite above — from this instant
+        // ProfileAwareDataService already serves the new profile's DB, so
+        // any cache still holding the previous profile's values is stale
+        // on its face. The EventBus publish below only enqueues onto the
+        // bounded channel, so under bus saturation (or a DropOldest
+        // eviction) the handler-side invalidation could lag arbitrarily
+        // past the switch; the subscription remains as belt-and-braces.
+        // InvalidateAll never throws (per-callback isolation).
+        _switchCacheRegistry?.InvalidateAll();
+
         // Publish profile switched event
         if (_eventBus != null)
         {
@@ -223,6 +286,10 @@ public class ProfileService : IProfileService
 
     public async Task DeleteProfileAsync(string name)
     {
+        // Issue #125: refuse traversal names before the recursive delete —
+        // a poisoned name must never delete outside the profiles root.
+        EnsureValidProfileName(name);
+
         var profilePath = GetProfilePath(name);
         
         if (Directory.Exists(profilePath))
@@ -251,6 +318,33 @@ public class ProfileService : IProfileService
                         _logger.LogInformation("Cleared current_profile.txt after deleting current profile");
                     }
                     _currentProfile = null;
+
+                    // Issue #457: deleting the current profile is a profile
+                    // switch to "no profile" — mirror SwitchProfileAsync.
+                    // Drop profile-scoped caches SYNCHRONOUSLY, right after
+                    // clearing the current profile: from this instant no
+                    // profile is active, so any cache still holding the
+                    // deleted profile's values is stale on its face, and the
+                    // queued EventBus handler below could lag arbitrarily
+                    // (or be DropOldest-evicted) while those caches keep
+                    // serving the deleted profile until restart/TTL.
+                    // InvalidateAll never throws (per-callback isolation).
+                    _switchCacheRegistry?.InvalidateAll();
+
+                    // Publish profile switched event (NewProfileName empty =
+                    // no successor profile; consumers log + invalidate and
+                    // tolerate it — MainViewModel treats Old != New as a
+                    // teardown/reload, and cache-only subscribers ignore the
+                    // names beyond logging).
+                    if (_eventBus != null)
+                    {
+                        await _eventBus.PublishAsync(new ProfileSwitchedEvent
+                        {
+                            Source = "System",
+                            OldProfileName = name,
+                            NewProfileName = string.Empty
+                        });
+                    }
                 }
             }
             catch (IOException ex)
@@ -391,17 +485,129 @@ public class ProfileService : IProfileService
             throw new FileNotFoundException("Profile ZIP file not found", zipPath);
 
         using var archive = ZipFile.OpenRead(zipPath);
-        
-        // Find profile.json in the ZIP
-        var profileEntry = archive.Entries.FirstOrDefault(e => e.Name == "profile.json");
-        if (profileEntry == null)
-            throw new InvalidOperationException("Invalid profile ZIP - missing profile.json");
 
-        // Read profile metadata
-        using var stream = profileEntry.Open();
-        using var reader = new StreamReader(stream);
-        var json = await reader.ReadToEndAsync();
-        var profile = JsonSerializer.Deserialize<Profile>(json) ?? throw new InvalidOperationException("Failed to deserialize profile");
+        // Normalize every entry path up front (issue #88). The pre-#88 code
+        // validated only the FIRST entry whose file name was "profile.json"
+        // (ZipArchiveEntry.Name strips directories), so a crafted ZIP could
+        // put a valid nested decoy (sub/profile.json) first and an unchecked
+        // poisoned root profile.json second; the poisoned Name then landed
+        // on disk unchecked and later switch/delete calls traversed with it.
+        // Now: exactly one entry may normalize to the root profile.json,
+        // every other profile.json-named entry (nested, duplicate, or
+        // case/normalization variants) must also carry a valid name, and no
+        // entry may escape the destination — all checked before extraction.
+        var normalizedEntries = new List<(ZipArchiveEntry Entry, List<string> Segments)>();
+        // Issue #125: duplicate destinations are refused up front, before
+        // anything is extracted. Duplicate payload entries otherwise collide
+        // mid-ExtractToDirectory (IOException) leaving a partial profile on
+        // disk. Destination identity is the normalized segment list,
+        // Win32-trimmed (trailing dots/spaces) and case-insensitive, so
+        // "data/note.txt", "./data/note.txt", "x/../data/note.txt" and
+        // "DATA/NOTE.TXT" all count as the same destination. Directory
+        // entries (empty Name) may repeat, but never collide with a file.
+        var fileDestinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var dirDestinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Issue #167: proper-ancestor keys of every earlier destination, so
+        // a later FILE entry can be refused when an earlier entry nests
+        // under it (the reverse order is caught via fileDestinations).
+        var entryAncestorKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in archive.Entries)
+        {
+            if (EscapesDestination(entry.FullName))
+                throw new InvalidOperationException(
+                    $"Invalid profile ZIP - entry '{entry.FullName}' resolves outside the profile directory");
+            var segments = NormalizeEntrySegments(entry.FullName);
+
+            // Issue #167: ADS colons ("note.txt:hidden") are refused up
+            // front. The colon check in EscapesDestination only covers the
+            // drive-letter shape at FullName[1]; anywhere else on Windows
+            // ExtractToDirectory would silently create an alternate data
+            // stream instead of a file. No legitimate export contains ':'.
+            if (segments.Any(s => s.Contains(':')))
+                throw new InvalidOperationException(
+                    $"Invalid profile ZIP - entry '{entry.FullName}' contains ':' in a path segment (alternate data streams are not allowed)");
+
+            // Issue #167: all-dot/all-space segments ("...", " . ", " ")
+            // survive NormalizeEntrySegments as literal segments but Win32
+            // trims them to nothing/dots at extraction, failing only
+            // mid-ExtractToDirectory after a partial profile is on disk.
+            // (Single "." segments already drop out and ".." pops above.)
+            if (segments.Any(s => s.TrimEnd(' ', '.').Length == 0))
+                throw new InvalidOperationException(
+                    $"Invalid profile ZIP - entry '{entry.FullName}' contains a path segment that is all dots/spaces");
+
+            normalizedEntries.Add((entry, segments));
+
+            if (segments.Count == 0)
+                continue;
+            var trimmedSegments = segments.Select(s => s.TrimEnd(' ', '.')).ToList();
+            var destinationKey = string.Join("/", trimmedSegments);
+            if (entry.Name.Length == 0)
+            {
+                if (fileDestinations.Contains(destinationKey))
+                    throw new InvalidOperationException(
+                        $"Invalid profile ZIP - duplicate entry '{entry.FullName}' resolves to the same destination as an earlier entry");
+                dirDestinations.Add(destinationKey);
+            }
+            else
+            {
+                if (fileDestinations.Contains(destinationKey) || dirDestinations.Contains(destinationKey))
+                    throw new InvalidOperationException(
+                        $"Invalid profile ZIP - duplicate entry '{entry.FullName}' resolves to the same destination as an earlier entry");
+                fileDestinations.Add(destinationKey);
+            }
+
+            // Issue #167: file-vs-directory prefix conflicts ("a" plus
+            // "a/b.txt") never collide as equal destinations, so they
+            // previously died partway through ExtractToDirectory leaving a
+            // partial profile. Refuse both orders up front: an earlier
+            // file as a proper ancestor of this entry, or this file entry
+            // as a proper ancestor of an earlier entry. A directory entry
+            // ancestor of a later file ("data/" + "data/note.txt") and
+            // repeated directory entries remain legitimate.
+            var ancestorKeys = new List<string>();
+            for (var i = 1; i < trimmedSegments.Count; i++)
+                ancestorKeys.Add(string.Join("/", trimmedSegments.Take(i)));
+            if (ancestorKeys.Any(k => fileDestinations.Contains(k)))
+                throw new InvalidOperationException(
+                    $"Invalid profile ZIP - entry '{entry.FullName}' conflicts with an earlier file entry (a file cannot also be a directory)");
+            if (entry.Name.Length > 0 && entryAncestorKeys.Contains(destinationKey))
+                throw new InvalidOperationException(
+                    $"Invalid profile ZIP - entry '{entry.FullName}' conflicts with an earlier entry nested under it (a file cannot also be a directory)");
+            entryAncestorKeys.UnionWith(ancestorKeys);
+        }
+
+        var rootEntries = normalizedEntries
+            .Where(e => e.Entry.Name.Length > 0
+                        && e.Segments.Count == 1
+                        && IsProfileJsonSegment(e.Segments[0]))
+            .ToList();
+        if (rootEntries.Count == 0)
+            throw new InvalidOperationException("Invalid profile ZIP - missing profile.json");
+        if (rootEntries.Count > 1)
+            throw new InvalidOperationException("Invalid profile ZIP - multiple root profile.json entries");
+
+        // Read & validate the single root profile metadata. Never trust the
+        // ZIP's profile name as a filesystem path: apply the same rule
+        // CreateProfileAsync enforces before GetProfilePath /
+        // ExtractToDirectory, so separators, ".." segments or a rooted name
+        // in a crafted backup cannot extract outside the profiles root.
+        var profileEntry = rootEntries[0].Entry;
+        var profile = await ReadProfileEntryAsync(profileEntry);
+        ValidateImportedProfileName(profile.Name, profileEntry.FullName);
+
+        // Every other profile.json-named entry is name-bearing too: validate
+        // its contained name before anything is extracted, so a nested or
+        // second profile.json can never plant an unchecked traversal name.
+        foreach (var (entry, segments) in normalizedEntries)
+        {
+            if (ReferenceEquals(entry, profileEntry) || entry.Name.Length == 0 || segments.Count == 0)
+                continue;
+            if (!IsProfileJsonSegment(segments[^1]))
+                continue;
+            var nestedProfile = await ReadProfileEntryAsync(entry);
+            ValidateImportedProfileName(nestedProfile.Name, entry.FullName);
+        }
 
         // Check if profile already exists
         var profilePath = GetProfilePath(profile.Name);
@@ -410,14 +616,106 @@ public class ProfileService : IProfileService
 
         // Extract ZIP to profile directory
         ZipFile.ExtractToDirectory(zipPath, profilePath);
-        
+
         _logger.LogInformation("Imported profile: {ProfileName}", profile.Name);
-        
+
         return profile;
+    }
+
+    private static async Task<Profile> ReadProfileEntryAsync(ZipArchiveEntry entry)
+    {
+        using var stream = entry.Open();
+        using var reader = new StreamReader(stream);
+        var json = await reader.ReadToEndAsync();
+        return JsonSerializer.Deserialize<Profile>(json)
+            ?? throw new InvalidOperationException("Failed to deserialize profile");
+    }
+
+    private static void ValidateImportedProfileName(string? name, string entryPath)
+    {
+        if (!IsValidProfileName(name))
+            throw new InvalidOperationException(
+                $"Invalid profile ZIP - profile name '{name}' in entry '{entryPath}' can only contain letters, numbers, underscores, and hyphens");
+    }
+
+    /// <summary>
+    /// The one profile-name rule (letters, numbers, underscores, hyphens),
+    /// shared by create, import, on-disk enumeration, switch and delete.
+    /// Anchored with \A/\z so a trailing newline cannot slip past "$".
+    /// </summary>
+    private static bool IsValidProfileName(string? name) =>
+        !string.IsNullOrWhiteSpace(name)
+        && System.Text.RegularExpressions.Regex.IsMatch(name, @"\A[a-zA-Z0-9_-]+\z");
+
+    private static void EnsureValidProfileName(string? name)
+    {
+        if (!IsValidProfileName(name))
+            throw new ArgumentException(
+                $"Invalid profile name '{name}'. Profile name can only contain letters, numbers, underscores, and hyphens",
+                nameof(name));
+    }
+
+    /// <summary>
+    /// Lexically resolves an archive entry path into segments: both '/' and
+    /// '\' are separators, "." and empty segments drop out, ".." pops the
+    /// previous segment. Lets "./profile.json", "sub/../profile.json" and
+    /// "sub\profile.json" be recognized for what they extract to.
+    /// </summary>
+    private static List<string> NormalizeEntrySegments(string fullName)
+    {
+        var segments = new List<string>();
+        foreach (var part in fullName.Split('/', '\\'))
+        {
+            if (part.Length == 0 || part == ".")
+                continue;
+            if (part == "..")
+            {
+                if (segments.Count > 0)
+                    segments.RemoveAt(segments.Count - 1);
+                continue;
+            }
+            segments.Add(part);
+        }
+        return segments;
+    }
+
+    private static bool EscapesDestination(string fullName)
+    {
+        if (fullName.StartsWith('/') || fullName.StartsWith('\\'))
+            return true;
+        if (fullName.Length >= 2 && fullName[1] == ':')
+            return true;
+        var depth = 0;
+        foreach (var part in fullName.Split('/', '\\'))
+        {
+            if (part == "..")
+            {
+                depth--;
+                if (depth < 0)
+                    return true;
+            }
+            else if (part.Length > 0 && part != ".")
+            {
+                depth++;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsProfileJsonSegment(string segment)
+    {
+        // Trailing dots/spaces are stripped by Win32 path handling, so
+        // "profile.json." must not dodge the name-bearing check.
+        return string.Equals(segment.TrimEnd(' ', '.'), "profile.json", StringComparison.OrdinalIgnoreCase);
     }
 
     private string GetProfilePath(string profileName)
     {
+        // Backstop for every other entry point (current-profile load, PIN
+        // validation, credentials/data paths, export, save): a name that
+        // fails the shared rule never becomes a filesystem path, so no
+        // caller can traverse outside the profiles root with it.
+        EnsureValidProfileName(profileName);
         return Path.Combine(_profilesRootPath, profileName);
     }
 

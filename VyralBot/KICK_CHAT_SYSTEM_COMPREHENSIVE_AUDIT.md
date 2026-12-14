@@ -256,15 +256,10 @@ public async Task InitializeAsync()
         _webView = new WebView2();
         _chatWindow.Content = _webView;
         
-        // Use SHARED CoreWebView2Environment (saves 50-100MB per instance!)
-        _webView.CreationProperties = new CoreWebView2CreationProperties
-        {
-            UserDataFolder = WebView2EnvironmentManager.Instance.UserDataFolder
-        };
-        
-        await _webView.EnsureCoreWebView2Async(
-            WebView2EnvironmentManager.Instance.Environment
-        );
+        // Each WebView2 view creates its own CoreWebView2Environment
+        // (no shared environment manager — the former singleton was removed, #46/PR #50)
+        var env = await CoreWebView2Environment.CreateAsync(userDataFolder: tempFolder);
+        await _webView.EnsureCoreWebView2Async(env);
         
         // Set up message interception
         _webView.CoreWebView2.WebMessageReceived += CoreWebView2_WebMessageReceived;

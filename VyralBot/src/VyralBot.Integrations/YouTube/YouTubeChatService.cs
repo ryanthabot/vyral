@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading.Channels;
 using VyralBot.Core.Models;
 using VyralBot.Core.Services.Chat;
 using VyralBot.Core.Services.EventBus;
@@ -23,6 +24,46 @@ public class YouTubeChatService : IYouTubeService, IDisposable
     private readonly IDataService _dataService;
     private readonly IEventBus _eventBus;
     private readonly IChatMessageStore? _chatMessageStore;
+
+    /// <summary>
+    /// Bounded chat-store queue (#63, mirroring #61/#54 for Twitch/Kick):
+    /// storing a chat message only enqueues here (non-blocking TryWrite);
+    /// one background consumer drains it serially. Under sustained overload
+    /// the OLDEST pending write is dropped instead of stalling the poll
+    /// loop on SQLite I/O.
+    /// </summary>
+    private const int ChatStoreQueueCapacity = 1024;
+
+    // Fully qualified: this class has a string `Channel` property.
+    private readonly System.Threading.Channels.Channel<ChatStoreItem> _storeQueue =
+        System.Threading.Channels.Channel.CreateBounded<ChatStoreItem>(new BoundedChannelOptions(ChatStoreQueueCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleWriter = false,
+            SingleReader = true
+        });
+
+    private readonly CancellationTokenSource _storeShutdownCts = new();
+    private readonly Task? _storeConsumerTask;
+
+    private sealed record ChatStoreItem(string Platform, string Channel, IEvent Event);
+
+    /// <summary>
+    /// Per-discovery-round token-refresh budget (#170): shared by the
+    /// 'active' and fallback broadcast queries in one
+    /// <see cref="FindActiveLiveChatIdAsync"/> round so a persistently
+    /// rejected token costs at most one successful refresh per round, not
+    /// one per query. Only a refresh that actually succeeded claims the
+    /// budget (#243): a failed refresh (proactive or reactive) leaves the
+    /// remaining paths free to make their one reactive attempt, while a
+    /// successful refresh claims it even if the broadcasts still reject
+    /// the new token, so the fallback query does not refresh again.
+    /// </summary>
+    private sealed class BroadcastDiscoveryRefreshBudget
+    {
+        public bool RefreshSucceeded { get; set; }
+    }
+
     private readonly HttpClient _httpClient;
 
     private Platform? _platform;
@@ -86,7 +127,20 @@ public class YouTubeChatService : IYouTubeService, IDisposable
         _dataService = dataService;
         _eventBus = eventBus;
         _chatMessageStore = chatMessageStore;
-        _httpClient = new HttpClient();
+
+        // Explicit short timeout (#63): the HttpClient default is 100s, and
+        // most call sites (send, token refresh, broadcast discovery) pass no
+        // CancellationToken — one stalled Google response would freeze
+        // polling/disconnect for ~100s. Bounding the client bounds every
+        // SendAsync/PostAsync path regardless of the caller's token.
+        _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+
+        // Single chat-store consumer (#63): started only when a store is
+        // present; it is the ONLY task that ever calls the store.
+        if (_chatMessageStore != null)
+        {
+            _storeConsumerTask = Task.Run(StoreWritesLoopAsync);
+        }
     }
 
     public async Task ConnectAsync(string username, string accessToken, string channel)
@@ -519,7 +573,7 @@ public class YouTubeChatService : IYouTubeService, IDisposable
                 // If we don't have a liveChatId, try to find one
                 if (string.IsNullOrEmpty(_liveChatId))
                 {
-                    _liveChatId = await FindActiveLiveChatIdAsync();
+                    _liveChatId = await FindActiveLiveChatIdAsync(ct);
                     if (!string.IsNullOrEmpty(_liveChatId))
                     {
                         _logger.LogInformation("🔴 Found active live broadcast! LiveChatId: {LiveChatId}", _liveChatId);
@@ -715,7 +769,7 @@ public class YouTubeChatService : IYouTubeService, IDisposable
         // empty-message gate below so it fires exactly once per event.
         if (messageType is "newSponsorEvent" or "memberMilestoneChatEvent")
         {
-            PublishMembershipEvent(messageType, channelId, displayName, snippet);
+            await PublishMembershipEventAsync(messageType, channelId, displayName, snippet);
         }
 
         // Super Chats / Super Stickers (YouTube's cheer equivalent) likewise
@@ -724,7 +778,7 @@ public class YouTubeChatService : IYouTubeService, IDisposable
         // display string. Same fire-before-the-gate pattern as membership.
         if (messageType is "superChatEvent" or "superStickerEvent")
         {
-            PublishSuperChatEvent(messageType, channelId, displayName, snippet, publishedAt);
+            await PublishSuperChatEventAsync(messageType, channelId, displayName, snippet, publishedAt);
         }
 
         if (string.IsNullOrEmpty(messageText))
@@ -747,19 +801,19 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             LiveChatId = _liveChatId
         };
 
-        // Publish to EventBus (fire-and-forget to avoid blocking poll thread)
-        _ = Task.Run(async () =>
+        // Publish inline, in arrival order (typed before generic): this handler
+        // is already async and PublishAsync is a non-blocking channel write
+        // (DropOldest, synchronous in the normal path), so awaiting it does not
+        // block the poll thread on handlers — Task.Run only lost the order (#33).
+        try
         {
-            try
-            {
-                await _eventBus.PublishAsync(chatEvent);
-                _logger.LogDebug("✅ Published YouTubeChatMessageEvent from {Username}", displayName);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "❌ Failed to publish YouTubeChatMessageEvent for {Username}", displayName);
-            }
-        });
+            await _eventBus.PublishAsync(chatEvent).ConfigureAwait(false);
+            _logger.LogDebug("✅ Published YouTubeChatMessageEvent from {Username}", displayName);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ Failed to publish YouTubeChatMessageEvent for {Username}", displayName);
+        }
 
         // Also publish the platform-agnostic chat message event so unified
         // pipelines (commands, currency, giveaways, polls, watchtime) run for
@@ -781,45 +835,94 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             MessageId = string.IsNullOrEmpty(messageId) ? null : $"youtube:{messageId}"
         };
 
-        _ = Task.Run(async () =>
+        try
         {
-            try
-            {
-                await _eventBus.PublishAsync(genericEvent);
-                _logger.LogDebug("✅ Published ChatMessageReceivedEvent from YouTube user {Username}", displayName);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "❌ Failed to publish ChatMessageReceivedEvent for {Username}", displayName);
-            }
-        });
-
-        // Store in database
-        if (_platform?.YoutubeChatEnabled ?? true)
+            await _eventBus.PublishAsync(genericEvent).ConfigureAwait(false);
+            _logger.LogDebug("✅ Published ChatMessageReceivedEvent from YouTube user {Username}", displayName);
+        }
+        catch (Exception ex)
         {
-            try
-            {
-                if (_chatMessageStore != null)
-                {
-                    await _chatMessageStore.AddAsync("YouTube", _currentChannel ?? "Unknown", chatEvent);
-                }
-            }
-            catch (Exception storeEx)
-            {
-                _logger.LogWarning(storeEx, "Failed to store YouTube chat message from {Username}", displayName);
-            }
+            _logger.LogError(ex, "❌ Failed to publish ChatMessageReceivedEvent for {Username}", displayName);
         }
 
-        _logger.LogInformation("💬 YouTube chat: {Username}: {Message}", displayName, messageText);
+        // Store in database (enqueue only, #63): a non-blocking TryWrite to
+        // the bounded DropOldest store queue. The single consumer performs
+        // the SQLite I/O off the poll path, so a slow/locked DB cannot hold
+        // up the rest of this poll batch, the next message's publishes, or
+        // the next poll. YoutubeChatEnabled gating is preserved.
+        if (_platform?.YoutubeChatEnabled ?? true)
+        {
+            SafeStoreAsync(chatEvent);
+        }
+
+        _logger.LogDebug("💬 YouTube chat: {Username}: {Message}", displayName, messageText);
+    }
+
+    /// <summary>
+    /// Enqueues a chat event for persistence without blocking the poll loop
+    /// (#63, mirroring #54/#61). This is a non-blocking TryWrite to the
+    /// bounded DropOldest store queue: it never spawns a task per message
+    /// and never blocks; under sustained overload the oldest PENDING write
+    /// is dropped instead of queueing unboundedly. The single background
+    /// consumer (<see cref="StoreWritesLoopAsync"/>) performs the real
+    /// SQLite I/O serially in arrival order and logs failures exactly as
+    /// the old inline write did (LogWarning), so a faulted write is never
+    /// lost silently and never faults the consumer or the caller.
+    /// </summary>
+    private void SafeStoreAsync(YouTubeChatMessageEvent chatEvent)
+    {
+        if (_chatMessageStore == null || _disposed)
+        {
+            return;
+        }
+
+        // TryWrite returns false only once the queue is completed (Dispose);
+        // with DropOldest it otherwise always succeeds without blocking.
+        _storeQueue.Writer.TryWrite(new ChatStoreItem("YouTube", _currentChannel ?? "Unknown", chatEvent));
+    }
+
+    /// <summary>
+    /// Single-consumer store loop (#63): drains <see cref="_storeQueue"/>
+    /// serially, awaiting each store write in arrival order. A faulting
+    /// write is caught and logged (same LogWarning template as the old
+    /// inline write) and the loop continues with the next item.
+    /// </summary>
+    private async Task StoreWritesLoopAsync()
+    {
+        var store = _chatMessageStore!;
+
+        try
+        {
+            await foreach (var item in _storeQueue.Reader.ReadAllAsync(_storeShutdownCts.Token).ConfigureAwait(false))
+            {
+                try
+                {
+                    await store.AddAsync(item.Platform, item.Channel, item.Event).ConfigureAwait(false);
+                }
+                catch (Exception storeEx)
+                {
+                    _logger.LogWarning(storeEx, "Failed to store YouTube chat message from {Username}", (item.Event as YouTubeChatMessageEvent)?.Username ?? "unknown");
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown (Dispose cancels the token) - fall through.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "YouTube chat-store consumer loop terminated unexpectedly");
+        }
     }
 
     /// <summary>
     /// Publishes a structured <see cref="YouTubeMembershipEvent"/> for a new-member
     /// ("newSponsorEvent") or member-milestone ("memberMilestoneChatEvent") live chat
-    /// event. Fire-and-forget on the thread pool with the same try/catch logging the
-    /// chat message publishes use, so a publish failure never breaks the poll loop.
+    /// event. Awaited inline by the (already async) poll handler with the same
+    /// try/catch logging the chat message publishes use, so a publish failure never
+    /// breaks the poll loop and enqueue order matches arrival order (#33).
     /// </summary>
-    private void PublishMembershipEvent(string messageType, string channelId, string displayName, JsonElement snippet)
+    private async Task PublishMembershipEventAsync(string messageType, string channelId, string displayName, JsonElement snippet)
     {
         // newSponsorEvent → newSponsorDetails.memberLevelName;
         // memberMilestoneChatEvent → memberMilestoneChatDetails.memberLevelName.
@@ -842,29 +945,27 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             IsMilestone = messageType == "memberMilestoneChatEvent"
         };
 
-        _ = Task.Run(async () =>
+        try
         {
-            try
-            {
-                await _eventBus.PublishAsync(membershipEvent);
-                _logger.LogDebug("✅ Published YouTubeMembershipEvent for {Username} (milestone: {IsMilestone}, level: {Level})",
-                    displayName, membershipEvent.IsMilestone, membershipEvent.Level);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "❌ Failed to publish YouTubeMembershipEvent for {Username}", displayName);
-            }
-        });
+            await _eventBus.PublishAsync(membershipEvent).ConfigureAwait(false);
+            _logger.LogDebug("✅ Published YouTubeMembershipEvent for {Username} (milestone: {IsMilestone}, level: {Level})",
+                displayName, membershipEvent.IsMilestone, membershipEvent.Level);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ Failed to publish YouTubeMembershipEvent for {Username}", displayName);
+        }
     }
 
     /// <summary>
     /// Publishes a structured <see cref="YouTubeSuperChatEvent"/> for a Super Chat
     /// ("superChatEvent") or Super Sticker ("superStickerEvent") live chat event —
-    /// YouTube's cheer equivalent. Fire-and-forget on the thread pool with the same
-    /// try/catch logging the chat message publishes use, so a publish failure never
-    /// breaks the poll loop.
+    /// YouTube's cheer equivalent. Awaited inline by the (already async) poll
+    /// handler with the same try/catch logging the chat message publishes use, so a
+    /// publish failure never breaks the poll loop and enqueue order matches
+    /// arrival order (#33).
     /// </summary>
-    private void PublishSuperChatEvent(string messageType, string channelId, string displayName, JsonElement snippet, DateTime? publishedAt)
+    private async Task PublishSuperChatEventAsync(string messageType, string channelId, string displayName, JsonElement snippet, DateTime? publishedAt)
     {
         // superChatEvent → superChatDetails; superStickerEvent → superStickerDetails.
         var details = messageType == "superChatEvent"
@@ -919,19 +1020,16 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             CheeredAt = publishedAt
         };
 
-        _ = Task.Run(async () =>
+        try
         {
-            try
-            {
-                await _eventBus.PublishAsync(superChatEvent);
-                _logger.LogDebug("✅ Published YouTubeSuperChatEvent for {Username} ({Amount} {Currency}, sticker: {IsSticker})",
-                    displayName, superChatEvent.AmountDisplayString, superChatEvent.Currency, superChatEvent.IsSuperSticker);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "❌ Failed to publish YouTubeSuperChatEvent for {Username}", displayName);
-            }
-        });
+            await _eventBus.PublishAsync(superChatEvent).ConfigureAwait(false);
+            _logger.LogDebug("✅ Published YouTubeSuperChatEvent for {Username} ({Amount} {Currency}, sticker: {IsSticker})",
+                displayName, superChatEvent.AmountDisplayString, superChatEvent.Currency, superChatEvent.IsSuperSticker);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ Failed to publish YouTubeSuperChatEvent for {Username}", displayName);
+        }
     }
 
     /// <summary>
@@ -997,24 +1095,38 @@ public class YouTubeChatService : IYouTubeService, IDisposable
 
     #region Live Broadcast Discovery
 
-    private async Task<string?> FindActiveLiveChatIdAsync()
+    private async Task<string?> FindActiveLiveChatIdAsync(CancellationToken cancellationToken = default)
     {
         try
         {
-            await EnsureTokenFreshAsync();
+            // One refresh budget for the whole round (#170): the proactive
+            // expiry refresh (if any) and both broadcast queries share it, so
+            // a persistently rejected token costs at most one successful
+            // refresh per round instead of one per query. The budget is
+            // claimed only when the proactive refresh actually succeeded
+            // (#243); a failed proactive refresh leaves the reactive
+            // refresh+retry on 401/403 available.
+            var refreshBudget = new BroadcastDiscoveryRefreshBudget();
+            if (await EnsureTokenFreshAsync(cancellationToken))
+                refreshBudget.RefreshSucceeded = true;
 
             // First try active broadcasts
-            var chatId = await QueryBroadcastsForChatIdAsync("active");
+            var chatId = await QueryBroadcastsForChatIdAsync("active", cancellationToken, refreshBudget);
             if (!string.IsNullOrEmpty(chatId))
                 return chatId;
 
             // Fall back to all broadcasts (upcoming, testing, etc. also have liveChatIds)
             _logger.LogInformation("🔍 No active broadcast found, checking all broadcasts...");
-            chatId = await QueryBroadcastsForChatIdAsync(null);
+            chatId = await QueryBroadcastsForChatIdAsync(null, cancellationToken, refreshBudget);
             if (!string.IsNullOrEmpty(chatId))
                 return chatId;
 
             _logger.LogDebug("No YouTube live broadcasts with liveChatId found");
+            return null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug("YouTube broadcast discovery cancelled");
             return null;
         }
         catch (Exception ex)
@@ -1026,60 +1138,104 @@ public class YouTubeChatService : IYouTubeService, IDisposable
 
     /// <summary>
     /// Queries YouTube liveBroadcasts API for a liveChatId.
+    /// On 401/403 the token is refreshed and the query retried exactly once
+    /// (#95): a persistently rejected token fails cleanly instead of the
+    /// unbounded refresh-retry recursion this method used to perform.
+    /// When <paramref name="refreshBudget"/> is supplied (#170) that single
+    /// successful refresh is shared across both queries of a discovery
+    /// round: the fallback query still runs with the possibly-refreshed
+    /// token but does not refresh again after a success. A failed refresh
+    /// does not claim the budget (#243), so the fallback query may still
+    /// make its own reactive attempt on a transient failure.
     /// </summary>
     /// <param name="broadcastStatus">Status filter (active, upcoming, completed) or null for all broadcasts.</param>
-    private async Task<string?> QueryBroadcastsForChatIdAsync(string? broadcastStatus)
+    /// <param name="refreshBudget">Shared per-round refresh budget, or null for a standalone query (own single-refresh bound).</param>
+    private async Task<string?> QueryBroadcastsForChatIdAsync(string? broadcastStatus, CancellationToken cancellationToken = default, BroadcastDiscoveryRefreshBudget? refreshBudget = null)
     {
         try
         {
-            var url = broadcastStatus != null
-                ? $"{YouTubeApiBase}/liveBroadcasts?part=snippet&broadcastStatus={broadcastStatus}&mine=true"
-                : $"{YouTubeApiBase}/liveBroadcasts?part=snippet&mine=true";
-
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
-
-            var response = await _httpClient.SendAsync(request);
-
-            if (!response.IsSuccessStatusCode)
+            // Bounded retry (#95): initial attempt + at most one retry after
+            // a successful token refresh, mirroring SendMessageAsync and
+            // SendYouTubeApiAsync.
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                var errorBody = await response.Content.ReadAsStringAsync();
-                _logger.LogWarning("⚠️ Failed to check live broadcasts (status={Status}): {HttpStatus} - {Error}",
-                    broadcastStatus ?? "all", response.StatusCode, errorBody);
+                cancellationToken.ThrowIfCancellationRequested();
 
-                // Try refresh and retry once
-                if ((response.StatusCode == System.Net.HttpStatusCode.Unauthorized ||
-                     response.StatusCode == System.Net.HttpStatusCode.Forbidden) &&
-                    await RefreshTokenAsync())
+                var url = broadcastStatus != null
+                    ? $"{YouTubeApiBase}/liveBroadcasts?part=snippet&broadcastStatus={broadcastStatus}&mine=true"
+                    : $"{YouTubeApiBase}/liveBroadcasts?part=snippet&mine=true";
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
+
+                using var response = await _httpClient.SendAsync(request, cancellationToken);
+
+                if (!response.IsSuccessStatusCode)
                 {
-                    return await QueryBroadcastsForChatIdAsync(broadcastStatus);
+                    var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                    _logger.LogWarning("⚠️ Failed to check live broadcasts (status={Status}): {HttpStatus} - {Error}",
+                        broadcastStatus ?? "all", response.StatusCode, errorBody);
+
+                    var authRejected = response.StatusCode == System.Net.HttpStatusCode.Unauthorized ||
+                                       response.StatusCode == System.Net.HttpStatusCode.Forbidden;
+                    if (authRejected && attempt == 0 &&
+                        (refreshBudget == null || !refreshBudget.RefreshSucceeded))
+                    {
+                        // Claim the shared per-round budget only when the
+                        // refresh actually succeeded (#243): a successful
+                        // refresh means the fallback query in this round
+                        // must not spend a second refresh on a persistently
+                        // rejected token (#170), while a failed refresh
+                        // leaves the fallback its own reactive attempt.
+                        if (await RefreshTokenAsync(cancellationToken))
+                        {
+                            if (refreshBudget != null)
+                                refreshBudget.RefreshSucceeded = true;
+
+                            continue; // single retry with the refreshed token
+                        }
+                    }
+
+                    if (authRejected)
+                    {
+                        _logger.LogWarning(
+                            "⚠️ YouTube still rejects the token after one refresh (status={Status}): {HttpStatus}; giving up broadcast discovery for now (#95/#170).",
+                            broadcastStatus ?? "all", response.StatusCode);
+                    }
+
+                    return null;
+                }
+
+                var json = await response.Content.ReadAsStringAsync(cancellationToken);
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+
+                if (root.TryGetProperty("items", out var items))
+                {
+                    foreach (var item in items.EnumerateArray())
+                    {
+                        if (item.TryGetProperty("snippet", out var snippet) &&
+                            snippet.TryGetProperty("liveChatId", out var chatIdProp))
+                        {
+                            var chatId = chatIdProp.GetString();
+                            if (!string.IsNullOrEmpty(chatId))
+                            {
+                                _logger.LogInformation("🔴 Found broadcast (status={Status}) with liveChatId: {ChatId}",
+                                    broadcastStatus ?? "all", chatId);
+                                return chatId;
+                            }
+                        }
+                    }
                 }
 
                 return null;
             }
 
-            var json = await response.Content.ReadAsStringAsync();
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-
-            if (root.TryGetProperty("items", out var items))
-            {
-                foreach (var item in items.EnumerateArray())
-                {
-                    if (item.TryGetProperty("snippet", out var snippet) &&
-                        snippet.TryGetProperty("liveChatId", out var chatIdProp))
-                    {
-                        var chatId = chatIdProp.GetString();
-                        if (!string.IsNullOrEmpty(chatId))
-                        {
-                            _logger.LogInformation("🔴 Found broadcast (status={Status}) with liveChatId: {ChatId}",
-                                broadcastStatus ?? "all", chatId);
-                            return chatId;
-                        }
-                    }
-                }
-            }
-
+            return null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug("YouTube broadcast query cancelled (status={Status})", broadcastStatus ?? "all");
             return null;
         }
         catch (Exception ex)
@@ -1093,17 +1249,25 @@ public class YouTubeChatService : IYouTubeService, IDisposable
 
     #region Token Refresh
 
-    private async Task EnsureTokenFreshAsync()
+    /// <returns>
+    /// True only when a refresh was attempted (token expiring soon) and
+    /// actually succeeded (#243). False when no refresh was needed or the
+    /// refresh failed — a failed proactive refresh must not claim the
+    /// discovery round's refresh budget and block the reactive retry.
+    /// </returns>
+    private async Task<bool> EnsureTokenFreshAsync(CancellationToken cancellationToken = default)
     {
         if (_platform?.TokenExpiresAt.HasValue == true &&
             _platform.TokenExpiresAt.Value <= DateTime.UtcNow.AddMinutes(5))
         {
             _logger.LogInformation("🔄 YouTube access token expiring soon, refreshing...");
-            await RefreshTokenAsync();
+            return await RefreshTokenAsync(cancellationToken);
         }
+
+        return false;
     }
 
-    private async Task<bool> RefreshTokenAsync()
+    private async Task<bool> RefreshTokenAsync(CancellationToken cancellationToken = default)
     {
         try
         {
@@ -1130,8 +1294,8 @@ public class YouTubeChatService : IYouTubeService, IDisposable
                 ["grant_type"] = "refresh_token"
             });
 
-            var response = await _httpClient.PostAsync(TokenEndpoint, formContent);
-            var responseBody = await response.Content.ReadAsStringAsync();
+            var response = await _httpClient.PostAsync(TokenEndpoint, formContent, cancellationToken);
+            var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
 
             if (!response.IsSuccessStatusCode)
             {
@@ -1186,6 +1350,11 @@ public class YouTubeChatService : IYouTubeService, IDisposable
             _logger.LogError("❌ YouTube token refresh response missing access_token");
             return false;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug("YouTube token refresh cancelled");
+            return false;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "❌ Exception during YouTube token refresh");
@@ -1212,6 +1381,43 @@ public class YouTubeChatService : IYouTubeService, IDisposable
         }
 
         _pollCts?.Dispose();
+
+        // Stop the chat-store consumer (#63): complete the queue and cancel
+        // the loop WITHOUT waiting for it (no shutdown hang, even if a
+        // store write is stuck); the discarded consumer task observes the
+        // cancellation and ends on its own. Any still-queued writes are
+        // dropped.
+        try
+        {
+            _storeQueue.Writer.TryComplete();
+            _storeShutdownCts.Cancel();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Error stopping YouTube chat-store consumer");
+        }
+
+        // Dispose the shutdown CTS (#115): cancel-only leaked it. Disposing
+        // while ReadAllAsync is still registered on its token could surface
+        // ObjectDisposedException in the consumer loop, so when a consumer
+        // is running, dispose on its completion instead — still without
+        // waiting for it (a stuck store write must not hang shutdown; its
+        // CTS is then freed the moment the write unwinds). With no consumer
+        // task (no store attached) dispose right away. This sits outside
+        // the try/catch above so a failed TryComplete/Cancel cannot skip it.
+        if (_storeConsumerTask is null || _storeConsumerTask.IsCompleted)
+        {
+            _storeShutdownCts.Dispose();
+        }
+        else
+        {
+            _ = _storeConsumerTask.ContinueWith(
+                _ => _storeShutdownCts.Dispose(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
         _httpClient.Dispose();
         _disposed = true;
 

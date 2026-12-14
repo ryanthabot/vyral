@@ -13,7 +13,9 @@ namespace VyralBot.UI.Tests;
 /// <see cref="FlowSnapshotService.ParseDocument"/>, so a shared command or a
 /// re-imported <c>.flow.json</c> keeps its metadata (previously a shared
 /// <c>!mod</c> command silently fell back to tier "Mod" and re-imported flows
-/// lost their description/enabled flag).
+/// lost their description flag). One deliberate exception: <c>enabled</c> is
+/// recorded on export but stripped on import (issue #16) — imports always
+/// arrive disabled.
 /// </summary>
 public class FlowSnapshotRoundTripWave5Tests
 {
@@ -55,8 +57,13 @@ public class FlowSnapshotRoundTripWave5Tests
     }
 
     [Fact]
-    public void RoundTrip_PreservesEnabledTrue()
+    public void RoundTrip_ImportedEnabledTrue_ArrivesDisabled()
     {
+        // Issue #16: export records the author's Enabled flag faithfully, but
+        // the IMPORT side (ParseDocument is the import sanitizer) strips it —
+        // an enabled=true document must arrive as a disabled draft, never
+        // with execution authority. This replaces the old
+        // RoundTrip_PreservesEnabledTrue expectation.
         var parsed = RoundTrip(new FlowEditorSnapshotDto
         {
             Id = "f3",
@@ -64,7 +71,7 @@ public class FlowSnapshotRoundTripWave5Tests
             Enabled = true
         });
 
-        Assert.True(parsed.Enabled);
+        Assert.False(parsed.Enabled);
     }
 
     [Fact]

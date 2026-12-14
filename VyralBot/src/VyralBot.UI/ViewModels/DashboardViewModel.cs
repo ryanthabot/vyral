@@ -17,7 +17,7 @@ using VyralBot.UI.Services;
 namespace VyralBot.UI.ViewModels;
 
 /// <summary>
-/// Dashboard ViewModel showing overview and statistics. Also owns the
+/// Dashboard ViewModel owning the
 /// first-run Home "Get started" strip state (dismiss persists per app,
 /// visibility additionally collapses once any platform connects —
 /// the connection flags live on MainViewModel and are bound in XAML)
@@ -63,15 +63,6 @@ public partial class DashboardViewModel : ViewModelBase
     private readonly ILogger<DashboardViewModel>? _logger;
     private readonly Dispatcher _dispatcher;
     private readonly DispatcherTimer _quickStatusHideTimer;
-
-    [ObservableProperty]
-    private int _activeTriggerCount;
-
-    [ObservableProperty]
-    private int _totalActionCount;
-
-    [ObservableProperty]
-    private int _connectedPlatformCount;
 
     [ObservableProperty]
     private string _status = "Ready";
@@ -194,8 +185,6 @@ public partial class DashboardViewModel : ViewModelBase
         };
 
         _ = LoadTtsStateAsync();
-
-        LoadDashboard();
     }
 
     [RelayCommand]
@@ -521,12 +510,4 @@ public partial class DashboardViewModel : ViewModelBase
 
     partial void OnIsTtsEnabledChanged(bool value) =>
         TtsActionLabel = value ? "🔊 TTS: on" : "🔇 TTS: muted";
-
-    private void LoadDashboard()
-    {
-        // TODO: Load actual data from services
-        ActiveTriggerCount = 0;
-        TotalActionCount = 0;
-        ConnectedPlatformCount = 0;
-    }
 }

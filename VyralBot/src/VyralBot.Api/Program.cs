@@ -50,6 +50,12 @@ var dataService = app.Services.GetRequiredService<IDataService>();
 await dataService.EnsureDatabaseCreatedAsync();
 
 // Configure the HTTP request pipeline
+// Host-header gate (issue #86): a tunnel (non-loopback) Host may only reach
+// the signature-checked /webhooks/kick and the Bearer-gated /api branches;
+// loopback-Host behaviour is unchanged. Placed first so static files and
+// every other surface are unreachable via a tunnel hostname.
+app.UseMiddleware<TunnelHostGateMiddleware>();
+
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();

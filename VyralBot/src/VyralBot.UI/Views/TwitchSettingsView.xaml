@@ -62,9 +62,10 @@
                                          Foreground="{DynamicResource TwitchBrush}"
                                          HorizontalAlignment="Center"
                                          Margin="0,0,0,16"/>
-                <TextBlock Text="Configuration settings coming soon..." 
+                <TextBlock Text="Twitch connection settings live in Connections (Home → Connections → Twitch) — sign-in, reconnect and disconnect are managed there. Chat event settings are in the Chat hub."
                            FontSize="16"
                            HorizontalAlignment="Center"
+                           TextWrapping="Wrap" MaxWidth="520" TextAlignment="Center"
                            Foreground="{DynamicResource TextSecondaryBrush}"/>
             </StackPanel>
         </ScrollViewer>

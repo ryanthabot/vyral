@@ -13,7 +13,7 @@ The page only manages the *mappings*. The actual "when" is elsewhere: sounds fir
 
 Two things to know before uploading:
 
-- **The app ships with no sounds.** Nothing is bundled; a startup check only logs warnings for missing defaults like `follow.wav` (SoundService.cs). Upload your own.
+- **The app ships with no sounds.** Nothing is bundled; a startup check only logs an Information message for each missing default like `follow.wav` (SoundService.cs). Upload your own.
 - **Volume now applies to every format, `.wav` included.** All supported formats (`.wav`, `.mp3`, `.ogg`, `.m4a`) play locally through WPF `MediaPlayer` — which honors master and per-event volume. (Older builds used the Windows `.wav`-only `SoundPlayer`, which had no volume API and made wav event sounds ignore the sliders; that path is gone. Each playback runs on its own short-lived STA thread with its own MediaPlayer instance, so simultaneous sounds still overlap.)
 
 ## User Guide
@@ -143,21 +143,43 @@ The trigger call sites sit inside the same event handlers that produce the chat 
 
 ### Uploads and de-duplication
 
-`SoundService.UploadSoundAsync` validates the extension (.wav/.mp3/.ogg/.m4a), then copies the file into the sounds folder, renaming on collision (SoundService.cs:49-83):
+`SoundService.UploadSoundAsync` validates the extension (.wav/.mp3/.ogg/.m4a), then copies the file into the sounds folder, renaming on collision (SoundService.cs:190-249):
+
+Every name that reaches the file system — upload, delete, play, exists — goes through the central `ResolveSoundPath`, which accepts plain file names only (rejects empty/rooted names, any `/` or `\` separator, `:` volume separators and `.`/`..`) and verifies the resolved full path stays inside the sounds directory. This matters because names can come from imported workflow content (a `play_sound` block's variable-substituted `SoundName`): previously `../` traversal or a rooted path escaped the library entirely. Each API keeps its existing failure mode for a rejected name — upload throws `ArgumentException`, delete/exists return `false`, play logs, reports not-played (`false`), and does not broadcast. The resolver also rejects pure dot/space aliases (`...`, `.. `, `. `) that path normalisation collapses onto the sounds directory itself, and any existing symlink/junction entry in the library whose final link target lies outside it (chains, relative and dangling links, and targets passing through intermediate directory links all resolved component-wise) — so a planted link cannot make any caller follow it out; links ending inside and plain non-existent names (new uploads) keep resolving as before. During upload de-duplication, a suffix candidate whose existing entry is such an escaping link resolves to `null` and is skipped as unusable (bounded at 100 attempts, then `ArgumentException` for the requested name) (#106).
 
 ```csharp
 // If file exists, append number to avoid overwrite
 if (File.Exists(destPath))
 {
+    var requestedFileName = fileName;
     var nameWithoutExt = Path.GetFileNameWithoutExtension(fileName);
     var extension = Path.GetExtension(fileName);
-    var counter = 1;
-    do
+    var foundCandidate = false;
+    // Bounded (MaxDedupeAttempts = 100). A candidate that resolves to null
+    // (e.g. a planted escaping symlink/junction at that name, #106) is
+    // skipped as unusable; if no candidate resolves, upload throws
+    // ArgumentException for the requested name.
+    for (var counter = 1; counter <= MaxDedupeAttempts; counter++)
     {
-        fileName = $"{nameWithoutExt}_{counter}{extension}";
-        destPath = Path.Combine(_soundsDirectory, fileName);
-        counter++;
-    } while (File.Exists(destPath));
+        var candidateFileName = $"{nameWithoutExt}_{counter}{extension}";
+        var candidatePath = ResolveSoundPath(candidateFileName);
+        if (candidatePath is null || File.Exists(candidatePath))
+        {
+            continue;
+        }
+
+        fileName = candidateFileName;
+        destPath = candidatePath;
+        foundCandidate = true;
+        break;
+    }
+
+    if (!foundCandidate)
+    {
+        throw new ArgumentException(
+            $"Invalid sound file name: '{requestedFileName}'. Sound names must be plain file names inside the sounds library.",
+            nameof(fileName));
+    }
 }
 await Task.Run(() => File.Copy(sourceFilePath, destPath));
 ```
@@ -166,7 +188,7 @@ await Task.Run(() => File.Copy(sourceFilePath, destPath));
 
 ### Default sounds: checked, not shipped
 
-At profile load, `MainViewModel` calls `SoundService.InitializeDefaultSoundsAsync()` (MainViewModel.cs:233), which merely checks for five conventional file names and logs a warning for each missing one (SoundService.cs:202-227):
+At profile load, `MainViewModel` calls `SoundService.InitializeDefaultSoundsAsync()` (MainViewModel.cs:233), which merely checks for five conventional file names and logs an Information message for each missing one (SoundService.cs:424-449):
 
 ```csharp
 var defaultSounds = new Dictionary<string, string>
@@ -177,7 +199,7 @@ var defaultSounds = new Dictionary<string, string>
     { "cheer.wav",      "Default cheer sound" },
     { "giftsub.wav",    "Default gift sub sound" }
 };
-// ... only logs "⚠️ Default sound missing" — nothing is created or downloaded
+// ... only logs (at Information level) "⚠️ Default sound missing" — nothing is created or downloaded
 ```
 
 No audio files ship with the app; nothing is ever auto-assigned. If you want those names to mean something, upload files with those names and assign them yourself.
@@ -226,7 +248,7 @@ var eventTypes = new[]
 ### The event-play pipeline
 
 ```csharp
-// SoundService.cs:108-139 (excerpt)
+// SoundService.cs:279-328 (excerpt)
 public async Task PlayEventSoundAsync(string eventType, string platform)
 {
     var settings = await GetAudioSettingsAsync();
@@ -241,7 +263,7 @@ public async Task PlayEventSoundAsync(string eventType, string platform)
     var eventVolume = await GetEventVolumeAsync(eventType, platform);
     volume *= eventVolume;
 
-    await PlaySoundFileAsync(soundFile, volume);         // local SoundPlayer + WS broadcast
+    await PlaySoundFileAsync(soundFile, volume);         // local MediaPlayer + WS broadcast
 }
 ```
 
@@ -260,7 +282,7 @@ The full key set is those two patterns across the seventeen `<Platform>_<eventTy
 
 Every item below is verified against the current code. See the [known issues ledger](../reference/known-issues.md) for app-wide context.
 
-1. **No sounds are bundled** — a fresh install has an empty library, and `InitializeDefaultSoundsAsync` only logs warnings for missing conventional files (SoundService.cs). Nothing plays until you upload and assign. [known issues ledger](../reference/known-issues.md)
+1. **No sounds are bundled** — a fresh install has an empty library, and `InitializeDefaultSoundsAsync` only logs Information messages for missing conventional files (SoundService.cs). Nothing plays until you upload and assign. [known issues ledger](../reference/known-issues.md)
 2. **Viewer-side playback works** — the broadcast is camelCase `{"type":"play","sound":...,"volume":0..1}` and the page honors the volume field. [known issues ledger](../reference/known-issues.md) (KI-4 resolved)
 3. **Local playback honors volume for every format** — fixed 2026-11-07: all formats (wav included) play through WPF `MediaPlayer` per playback on its own STA thread; the old `System.Media.SoundPlayer` wav path (which ignored volume and left non-wav files silent locally) is gone.
 4. **Per-event volume applies to real events** — `GetEventVolumeAsync` parses the saved invariant string with `double.TryParse` (normalizing legacy whole-percent rows and clamping to 0..1), so the slider is honored everywhere, not just Test.

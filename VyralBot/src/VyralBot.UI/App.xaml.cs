@@ -1,14 +1,12 @@
-﻿﻿using Microsoft.Extensions.DependencyInjection;
+﻿using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Serilog;
 using System.IO;
 using System.Runtime;
 using System.Windows;
-using VyralBot.Core.Services.ActionDispatcher;
 using VyralBot.Core.Services.EventBus;
 using VyralBot.Core.Services.Chat;
-using VyralBot.Core.Services.TriggerEngine;
 using VyralBot.Core.Services.ProcessManagement;
 using VyralBot.Core.Services.Performance;
 using VyralBot.Core.Services.Profiles;
@@ -132,10 +130,6 @@ public partial class App : Application
         Log.Information("GC configured: LatencyMode={LatencyMode}, IsServerGC={IsServerGC}",
             GCSettings.LatencyMode, GCSettings.IsServerGC);
 
-        // Pre-warm WebView2 environment on background thread
-        // Per updated_performance_upgrade.md: TIER 2 optimization
-        WebView2EnvironmentManager.Instance.PreWarmAsync();
-
         // Build host with DI (Kestrel will be started on-demand by WebhookCoordinatorService).
         // A failure here (bad registration, missing assembly, type-load) means
         // the constructor throws BEFORE OnStartup can run its catch — WPF would
@@ -149,6 +143,13 @@ public partial class App : Application
                 // Profile service - must be registered first
                 services.AddSingleton<IProfileService, ProfileService>();
 
+                // Issue #389: synchronous profile-switch cache invalidation.
+                // ProfileService invokes this on SwitchProfileAsync (after
+                // rewriting current_profile.txt, before publishing
+                // ProfileSwitchedEvent) so profile-scoped TTL caches drop
+                // immediately instead of waiting on the queued EventBus.
+                services.AddSingleton<IProfileSwitchCacheRegistry, ProfileSwitchCacheRegistry>();
+
                 // Database - Profile-aware service that dynamically switches databases
                 services.AddSingleton<IDataService, ProfileAwareDataService>();
 
@@ -159,8 +160,6 @@ public partial class App : Application
                 services.AddSingleton<IChatEventSettingsService, ChatEventSettingsService>();
                 services.AddSingleton<IRuleEvaluator, RuleEvaluator>();
                 services.AddSingleton<IAutoReplyService, AutoReplyService>();
-                services.AddSingleton<IActionDispatcher, ActionDispatcher>();
-                services.AddSingleton<ITriggerEngine, TriggerEngine>();
                 services.AddSingleton<IProcessManager, ProcessManager>();
                 services.AddHostedService<PerformanceMonitor>();
 
@@ -296,6 +295,16 @@ public partial class App : Application
                         sp.GetRequiredService<UI.Services.VyralDeck.ObsRemoteBridge>(),
                         sp.GetRequiredService<VyralBot.Integrations.Obs.Engine.ObsOutputService>(),
                         sp.GetRequiredService<ITwitchService>()));
+
+                // Workflow show-alert bridge: the show_alert node resolves the
+                // Core IWorkflowAlertService from the execution context. The
+                // adapter (class at the file bottom, next to the stream-control
+                // adapter) adapts over IAlertService so persisted gating
+                // (do-not-disturb, master/per-event toggles) is reused, and a
+                // suppressed alert reports Shown=false instead of false success.
+                services.AddSingleton<VyralBot.Core.Services.Alerts.IWorkflowAlertService>(sp =>
+                    new AlertWorkflowAdapter(
+                        sp.GetRequiredService<UI.Services.IAlertService>()));
 
                 // Trigger service consumes the bridge + bot manager + the
                 // effective mod-tier resolver via its optional trailing ctor
@@ -512,8 +521,22 @@ public partial class App : Application
                     {
                         var s = await sp.GetRequiredService<StreamEffectsConfigService>().GetSnapshotAsync();
                         return new VyralBot.Integrations.Lights.LightsConfig(
-                            s.Provider, s.BridgeIp, s.AppKey, s.LightIds, s.WebhookUrl, s.WebhookToken);
-                    }));
+                            s.Provider, s.BridgeIp, s.AppKey, s.LightIds, s.WebhookUrl, s.WebhookToken,
+                            FlashCooldownSeconds: s.FlashCooldownSeconds,
+                            PowerDebounceMs: s.PowerDebounceMs);
+                    },
+                    liveRegistry: sp.GetService<VyralBot.Core.Services.StreamStatus.IStreamLiveRegistry>(),
+                    // Provider-only hot-path probe (issue #191): single-key
+                    // read for the mid-effect abort check, never the full
+                    // snapshot (with its DPAPI unwraps) per ≤50ms slice.
+                    providerProbe: () => sp.GetRequiredService<StreamEffectsConfigService>().GetProviderAsync()));
+                // Core-side lights seam for the workflow lights_flash /
+                // lights_power nodes: adapts the SAME ILightsClient singleton
+                // above, so workflow triggers share its provider config and
+                // one-effect lock with the deck/chat triggers.
+                services.AddSingleton<VyralBot.Core.Services.StreamEffects.ILightsService>(sp =>
+                    new VyralBot.Integrations.Lights.LightsServiceAdapter(
+                        sp.GetRequiredService<VyralBot.Integrations.Lights.ILightsClient>()));
                 services.AddSingleton<VyralBot.Integrations.StreamDeck.IStreamDeckStore>(sp =>
                 {
                     var cfg = sp.GetRequiredService<StreamEffectsConfigService>();
@@ -696,8 +719,10 @@ public partial class App : Application
             // Core-side IModDiscordBot mirror to IDiscordService (Core cannot
             // reference VyralBot.Integrations). The channel provider resolves
             // Config "Mod.ChannelId" (saved by the Moderator page / Settings →
-            // Moderator) first and falls back to the primary running bot's
-            // DiscordBots row. Best-effort — a failure here must not break
+            // Moderator) first and falls back to the ORIGIN bot's DiscordBots
+            // row (issue #126: per-bot, so a non-primary bot's mod channel
+            // matches its own messages and Primary's channel never authorizes
+            // another bot). Best-effort — a failure here must not break
             // startup.
             try
             {
@@ -708,20 +733,12 @@ public partial class App : Application
                 var modChannels = _host.Services.GetRequiredService<VyralBot.Core.Services.Channels.IConnectedChannelService>();
                 var modHandler = new DiscordModCommandHandler(); // stateless, no DI needed
 
-                modEngine.ModChannelIdProvider = () =>
-                {
-                    var configured = modData.GetConfigValueAsync("Mod.ChannelId").GetAwaiter().GetResult();
-                    if (!string.IsNullOrWhiteSpace(configured))
-                    {
-                        return configured;
-                    }
-
-                    var primaryBotId = modBotManager.Primary?.BotId;
-                    var botRows = modData.GetDiscordBotsAsync().GetAwaiter().GetResult();
-                    return !string.IsNullOrWhiteSpace(primaryBotId)
-                        ? botRows.FirstOrDefault(b => string.Equals(b.Id, primaryBotId, StringComparison.Ordinal))?.ModChannelId
-                        : botRows.FirstOrDefault(b => !string.IsNullOrWhiteSpace(b.ModChannelId))?.ModChannelId;
-                };
+                // Async end-to-end: this fires for every Discord chat message,
+                // so it must await SQLite instead of blocking a handler thread
+                // on a sync-over-async wait (issue #23).
+                modEngine.ModChannelIdProvider = botId =>
+                    VyralBot.Core.Services.Moderation.ModCommandEngine.ResolveModChannelIdAsync(
+                        modData, botId);
 
                 modEngine.BotResolver = botId =>
                 {
@@ -739,11 +756,27 @@ public partial class App : Application
                 modEngine.DiscordChatSubscriber = handler =>
                     modEventBus.SubscribeAsync<VyralBot.Integrations.Discord.Events.DiscordChatMessageEvent>(async e =>
                     {
-                        var modChannelId = modEngine.ModChannelIdProvider?.Invoke();
-                        var isModChannel = !string.IsNullOrWhiteSpace(e.ChannelId) &&
-                            string.Equals(e.ChannelId.Trim(), modChannelId?.Trim(), StringComparison.OrdinalIgnoreCase);
-                        if (!isModChannel &&
-                            !await modChannels.AcceptsCommandsAsync(e.BotId ?? "", e.ChannelId ?? "").ConfigureAwait(false))
+                        // Single-resolve per message (issue #117): the filter
+                        // resolves the mod channel (exactly once, via
+                        // ModChannelFilter, for the message's origin bot —
+                        // issue #126) and threads the result onto the
+                        // forwarded message, so the engine consumes it verbatim
+                        // instead of hitting SQLite a second time. Fault paths
+                        // fail closed at the filter (issue #144): during a
+                        // resolution outage ordinary chatter is dropped here
+                        // and only !mod/streamfx attempts are forwarded
+                        // fault-flagged (nothing executed; the engine's
+                        // generic fault reply is !mod-only since issue #168 —
+                        // plain stream-effect verbs are owned solely by the
+                        // router subscriber, so the engine stays silent for
+                        // them); a throwing AcceptsCommandsAsync is wrapped
+                        // the same way instead of faulting this subscriber.
+                        var decision = await VyralBot.Core.Services.Moderation.ModChannelFilter.DecideAsync(
+                            e.Message, e.ChannelId, e.BotId ?? "",
+                            modEngine.ModChannelIdProvider, modChannels,
+                            (ex, msg) => Log.Warning(ex, "{Message} — applying the mod-command filter fault path", msg))
+                            .ConfigureAwait(false);
+                        if (decision.Kind == VyralBot.Core.Services.Moderation.ModChannelFilterDecisionKind.Drop)
                         {
                             return;
                         }
@@ -751,7 +784,10 @@ public partial class App : Application
                         await handler(new VyralBot.Core.Services.Moderation.ModChannelMessage(
                             e.ChannelId, e.SenderUserId, e.Username, e.Message, e.BotId)
                         {
-                            GuildId = e.GuildId
+                            GuildId = e.GuildId,
+                            ResolvedModChannelId = decision.ResolvedModChannelId,
+                            HasResolvedModChannelId = decision.HasResolvedModChannelId,
+                            ModChannelResolutionFaulted = decision.ModChannelResolutionFaulted
                         }).ConfigureAwait(false);
                     });
 
@@ -788,6 +824,34 @@ public partial class App : Application
                 var streamEffects = _host.Services.GetRequiredService<StreamEffectSubscriber>();
                 await streamEffects.StartAsync();
                 Log.Information("Stream effect subscriber started");
+
+                // Discord reply honesty (issue #139): wire the lights
+                // guardrail preflight into both Discord stream-effect entry
+                // points so a gated-off lights effect replies ⛔ blocked
+                // with the reason (and writes no audit row) instead of
+                // claiming "triggered". The preflight is the manager's
+                // non-consuming gate peek; execution re-gates there anyway.
+                // Best-effort in its own try: a wiring failure here must not
+                // masquerade as (or undo) the subscriber start above.
+                try
+                {
+                    var lightsClient = _host.Services.GetRequiredService<VyralBot.Integrations.Lights.ILightsClient>();
+                    Func<string, Task<string?>> lightsGateCheck = verb => verb switch
+                    {
+                        "flashlights" => lightsClient.CheckGateAsync(isFlash: true),
+                        "lightson" or "lightsoff" => lightsClient.CheckGateAsync(isFlash: false),
+                        _ => Task.FromResult<string?>(null),
+                    };
+                    _host.Services.GetRequiredService<VyralBot.Core.Services.StreamEffects.StreamEffectCommandRouter>()
+                        .LightsGateCheck = lightsGateCheck;
+                    _host.Services.GetRequiredService<VyralBot.Core.Services.Moderation.ModCommandEngine>()
+                        .LightsGateCheck = lightsGateCheck;
+                    Log.Information("Stream effect lights gate wired into Discord command entry points");
+                }
+                catch (Exception gateEx)
+                {
+                    Log.Warning(gateEx, "Failed to wire stream effect lights gate into Discord command entry points");
+                }
             }
             catch (Exception ex)
             {
@@ -917,10 +981,6 @@ public partial class App : Application
                     _host.Services.GetRequiredService<ILogger<App>>().LogError(ex, "Failed to clean up expired link codes");
                 }
             });
-
-            // Start trigger engine
-            var triggerEngine = _host.Services.GetRequiredService<ITriggerEngine>();
-            await triggerEngine.StartAsync();
 
             // NOTE: Webhook coordinator is initialized AFTER profile loads in MainViewModel.OnProfileLoadedAsync
 
@@ -1936,6 +1996,51 @@ public partial class App : Application
 
         private static VyralBot.Workflows.Abstractions.StreamControlOutcome Fail(string what, Exception ex) =>
             new(false, $"{what} failed: {ex.Message}");
+    }
+
+    // ======================================================================
+    // Show-alert workflow adapter (IWorkflowAlertService, Core). Lives in
+    // the composition root next to the stream-control adapter: the workflow
+    // engine has no UI dependencies, so the show_alert node gets its
+    // overlays bridged here onto IAlertService. Always applySettings:true
+    // so the persisted gating (do-not-disturb, master and per-event
+    // toggles) and styling are reused exactly like a live event alert —
+    // never the settings-page test path (applySettings:false). Best-effort
+    // and NEVER throws: TryShowAlertAsync's bool maps onto Shown, with a
+    // generic suppressed message (AlertService logs the specific gate).
+    // ======================================================================
+
+    /// <summary>
+    /// Bridges the show_alert workflow node onto <see cref="UI.Services.IAlertService"/>.
+    /// </summary>
+    internal sealed class AlertWorkflowAdapter : VyralBot.Core.Services.Alerts.IWorkflowAlertService
+    {
+        private readonly UI.Services.IAlertService _alerts;
+
+        public AlertWorkflowAdapter(UI.Services.IAlertService alerts)
+        {
+            _alerts = alerts ?? throw new ArgumentNullException(nameof(alerts));
+        }
+
+        public async Task<VyralBot.Core.Services.Alerts.WorkflowAlertOutcome> ShowAlertAsync(
+            string title, string username, string? message, string? imageUrl)
+        {
+            try
+            {
+                var shown = await _alerts.TryShowAlertAsync(
+                    title, username, message, imageUrl, applySettings: true).ConfigureAwait(false);
+                return shown
+                    ? new VyralBot.Core.Services.Alerts.WorkflowAlertOutcome(
+                        true, $"Alert shown: {title} - {username}")
+                    : new VyralBot.Core.Services.Alerts.WorkflowAlertOutcome(
+                        false, $"Alert '{title}' was suppressed (do-not-disturb, alerts disabled, or its per-event toggle is off)");
+            }
+            catch (Exception ex)
+            {
+                return new VyralBot.Core.Services.Alerts.WorkflowAlertOutcome(
+                    false, $"Showing alert '{title}' failed: {ex.Message}");
+            }
+        }
     }
 }
 

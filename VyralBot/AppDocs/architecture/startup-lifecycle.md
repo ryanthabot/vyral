@@ -18,14 +18,13 @@ Related pages: [Profiles](../getting-started/profiles.md) for the user-facing si
 1. **Single-instance mutex** `VyralBot_SingleInstance_Mutex` (`App.xaml.cs:59`). A second instance shows a MessageBox and exits — profiles cannot run concurrently.
 2. **Serilog**: console + rolling daily file `logs/vyralbot-.txt` under the exe directory — caps below keep a 24/7 stream box's disk bounded even under a crash loop.
 3. **GC**: `GCSettings.LatencyMode = SustainedLowLatency` (a documented "TIER 4" optimization).
-4. **WebView2 prewarm** on a background thread via `WebView2EnvironmentManager.PreWarmAsync()`.
-5. **Host build**: full DI registration — EventBus, TriggerEngine, currency/giveaway/poll/watchtime services, Twitch/Kick/YouTube integrations, the web-server stack (`WebServerDependencyTracker`, `WebServerService`, `NgrokService`, `KickWebhookSubscriptionService`, `WebhookCoordinatorService`), all ViewModels, and `MainWindow` itself as singletons; views transient.
+4. **Host build**: full DI registration — EventBus, currency/giveaway/poll/watchtime services, Twitch/Kick/YouTube integrations, the web-server stack (`WebServerDependencyTracker`, `WebServerService`, `NgrokService`, `KickWebhookSubscriptionService`, `WebhookCoordinatorService`), all ViewModels, and `MainWindow` itself as singletons; views transient.
 
 ### `OnStartup`
 
 1. **Clean up leftover `msedgewebview2` processes** — scoped via a PowerShell `Get-CimInstance` query that matches only processes whose command line contains `VyralBot_WebView2_Temp` — and delete the `%TEMP%\VyralBot_WebView2_Temp` cache.
 2. `await _host.StartAsync()` — starts background services. Kestrel is *not* listening yet despite a log line claiming it is; the web server starts later, after profile load, via `WebhookCoordinatorService`.
-3. `EnsureDatabaseCreatedAsync()` on the profile-aware `IDataService`; start `ITriggerEngine`.
+3. `EnsureDatabaseCreatedAsync()` on the profile-aware `IDataService`.
 4. **Show `MainWindow` first** — there is always a window on screen, even before a profile is chosen.
 5. **Profile decision tree** (`App.xaml.cs:333-373`):
    - No profiles at all, or empty/missing `current_profile.txt` → show the profile selector overlay (first run forces creating a profile).
@@ -98,7 +97,6 @@ Boot failures (host build, startup) skip the dialog and show a plain MessageBox 
 | `MainViewModel` | The shell: navigation, profile-load orchestration, platform auto-connect, the GC-heavy dispose routine |
 | `ProfileService` | Profile CRUD + switch (publishes `ProfileSwitchedEvent`); resolves the portable `appdata/` root |
 | `ProfileSettingsLoader` | Strictly-ordered settings load before connections |
-| `WebView2EnvironmentManager` | Background WebView2 prewarm |
 | `WebhookCoordinatorService` | Auto-start of the web stack during profile load |
 
 ## Files & Code
@@ -110,7 +108,6 @@ Boot failures (host build, startup) skip the dialog and show a plain MessageBox 
 | [MainWindow.xaml](../../src/VyralBot.UI/MainWindow.xaml) | Shell chrome, sidebar, the ViewModel→View `DataTemplate` map, the home page (inline), and the profile selector overlay |
 | [ProfileService.cs](../../src/VyralBot.Core/Services/Profiles/ProfileService.cs) | Profile storage and switching |
 | [ProfileSettingsLoader.cs](../../src/VyralBot.UI/Services/ProfileSettingsLoader.cs) | Ordered settings initialization |
-| [WebView2EnvironmentManager.cs](../../src/VyralBot.UI/Services/WebView2EnvironmentManager.cs) | WebView2 prewarm |
 | [CrashReport.cs](../../src/VyralBot.UI/Services/CrashReport.cs) | Crash-report formatting with secret scrubbing (the `Scrub`/`Format` pair behind the crash pipeline) |
 | [ErrorDialog.xaml.cs](../../src/VyralBot.UI/Views/ErrorDialog.xaml.cs) | The reentrancy-safe crash dialog (append-on-second-exception, copy button) |
 

@@ -12,8 +12,9 @@ namespace VyralBot.Workflows.Nodes;
 /// Config: "SoundName" (file name as listed on the Audio &amp; Sounds page,
 /// variable-substituted, e.g. "subscribe.wav"), optional "Volume" (0-100,
 /// default 100 — mapped onto the service's 0..1 float).
-/// Playback honors the streamer/stream sound settings; a missing sound fails
-/// the node so the error branch can route around it (see WorkflowRuntime).
+/// Playback honors the streamer/stream sound settings; a missing sound — or
+/// one that played nowhere because every output is off — fails the node so
+/// the error branch can route around it (see WorkflowRuntime).
 /// </summary>
 public class PlaySoundNode : INode
 {
@@ -39,9 +40,9 @@ public class PlaySoundNode : INode
             ? Math.Clamp(parsed, 0, 100)
             : 100;
 
-        // By-name playback contract: PlaySoundFileAsync logs-and-returns when
-        // the file is missing (it cannot report failure), so existence is
-        // checked here to give flows a real, routable failure.
+        // By-name playback contract: PlaySoundFileAsync returns false when
+        // nothing played, but existence is still checked here first so a
+        // missing file gets its specific not-found failure (#459).
         if (!sounds.SoundFileExists(name))
         {
             ctx.Logger.LogInformation(
@@ -52,7 +53,17 @@ public class PlaySoundNode : INode
 
         try
         {
-            await sounds.PlaySoundFileAsync(name, volumePercent / 100f).ConfigureAwait(false);
+            var played = await sounds.PlaySoundFileAsync(name, volumePercent / 100f).ConfigureAwait(false);
+            if (!played)
+            {
+                // Existing file, but nothing played: both sound outputs are
+                // off, or stream-only playback has no broadcaster available.
+                ctx.Logger.LogInformation(
+                    "[workflow] play_sound: '{SoundName}' did not play (no enabled sound output)", name);
+                return NodeResult.Fail(
+                    $"Playing sound '{name}' failed: no sound output played it (streamer/stream sounds disabled, or the audio broadcast is unavailable)");
+            }
+
             return NodeResult.Success(name);
         }
         catch (Exception ex)

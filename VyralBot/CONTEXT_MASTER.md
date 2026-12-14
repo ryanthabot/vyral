@@ -16,7 +16,7 @@ Before making **ANY** code changes, architecture decisions, or implementations, 
 
 ### 1️⃣ **Architecture & Design** (READ FIRST)
 ```
-📄 app_plan.md
+📄 Context/app_plan.md
 ```
 - **WHY**: Complete architecture blueprint with text diagrams, module responsibilities, folder structure
 - **WHAT TO CHECK**: Module boundaries, dependency rules, interface contracts, implementation status
@@ -24,9 +24,10 @@ Before making **ANY** code changes, architecture decisions, or implementations, 
 
 ### 2️⃣ **Performance Requirements** (CRITICAL)
 ```
-📄 docs/PERFORMANCE.md
-📄 OPTIMIZATIONS.md
-📄 PROCESS_MANAGEMENT.md
+📄 VyralBot/docs/services/performance-monitor.md
+📄 VyralBot/docs/copilot-instructions.md
+📄 Context/OPTIMIZATIONS.md
+📄 Context/PROCESS_MANAGEMENT.md
 ```
 - **WHY**: VyralBot must be the **fastest possible** program with minimal CPU/memory usage and **zero child processes**
 - **WHAT TO CHECK**:
@@ -44,8 +45,8 @@ Before making **ANY** code changes, architecture decisions, or implementations, 
 
 ### 3️⃣ **Implementation Guidelines**
 ```
-📄 IMPLEMENTATION.md
-📄 CONTRIBUTING.md
+📄 Context/IMPLEMENTATION.md
+📄 Context/CONTRIBUTING.md
 ```
 - **WHY**: Code style, security patterns, testing requirements, PR guidelines
 - **WHAT TO CHECK**:
@@ -57,12 +58,12 @@ Before making **ANY** code changes, architecture decisions, or implementations, 
 
 ### 4️⃣ **Build & Environment**
 ```
-📄 BUILD.md
-📄 README.md
+📄 Context/BUILD.md
+📄 VyralBot/README.md
 ```
 - **WHY**: Project setup, dependencies, build commands, troubleshooting
 - **WHAT TO CHECK**:
-  - .NET 9.0 target (net9.0)
+  - .NET 10 target (net10.0-windows)
   - CommunityToolkit.Mvvm for MVVM
   - xUnit + Moq + FluentAssertions for testing
 - **WHEN**: Before adding NuGet packages, changing target frameworks, or modifying project files
@@ -74,9 +75,9 @@ Before making **ANY** code changes, architecture decisions, or implementations, 
 For **EVERY** feature/change, follow this checklist:
 
 ### ✅ Before Starting
-- [ ] Read relevant sections of `app_plan.md` for the module you're modifying
-- [ ] Review `PERFORMANCE.md` for optimization patterns
-- [ ] Check `IMPLEMENTATION.md` for security and coding standards
+- [ ] Read relevant sections of `Context/app_plan.md` for the module you're modifying
+- [ ] Review `VyralBot/docs/services/performance-monitor.md` for optimization patterns
+- [ ] Check `Context/IMPLEMENTATION.md` for security and coding standards
 - [ ] Verify the feature doesn't already exist (search codebase)
 
 ### ✅ During Implementation
@@ -97,13 +98,13 @@ For **EVERY** feature/change, follow this checklist:
 - [ ] Run `dotnet test` and ensure all pass
 - [ ] Check memory usage (should be 40-80 MB)
 - [ ] Update documentation if adding public APIs
-- [ ] Update `app_plan.md` implementation status if completing a module
+- [ ] Update `Context/app_plan.md` implementation status if completing a module
 
 ---
 
 ## 🚫 FORBIDDEN PATTERNS (Never Do This)
 
-Reading `PERFORMANCE.md` and `OPTIMIZATIONS.md` will reveal these **BANNED** patterns:
+Reading `VyralBot/docs/services/performance-monitor.md`, `VyralBot/docs/copilot-instructions.md`, and `Context/OPTIMIZATIONS.md` will reveal these **BANNED** patterns:
 
 ❌ **Memory/Performance Violations**
 ```csharp
@@ -187,29 +188,29 @@ webView.Dispose();
 
 | Task | Must Read | Optional Read |
 |------|-----------|---------------|
-| **Add new integration** (Twitch, YouTube, etc.) | app_plan.md (Module 4), PERFORMANCE.md, IMPLEMENTATION.md | BUILD.md |
-| **Modify EventBus** | app_plan.md (Module 1), PERFORMANCE.md (concurrency), OPTIMIZATIONS.md | CONTRIBUTING.md |
-| **Add UI view/feature** | app_plan.md (Module 2), PERFORMANCE.md (UI optimization), CONTRIBUTING.md | README.md |
-| **Create plugin** | app_plan.md (Module 3), IMPLEMENTATION.md (security), CONTRIBUTING.md | docs/plugin-api.md |
-| **Add scripting engine** | app_plan.md (Module 6), PERFORMANCE.md (pooling), IMPLEMENTATION.md, PROCESS_MANAGEMENT.md | - |
-| **Performance tuning** | PERFORMANCE.md, OPTIMIZATIONS.md, PROCESS_MANAGEMENT.md, app_plan.md | - |
-| **Security review** | IMPLEMENTATION.md (security), CONTRIBUTING.md, app_plan.md | - |
-| **Write tests** | IMPLEMENTATION.md (testing), CONTRIBUTING.md | BUILD.md |
-| **Fix bugs** | IMPLEMENTATION.md, PERFORMANCE.md | app_plan.md, BUILD.md |
-| **Spawn external process** | PROCESS_MANAGEMENT.md (critical), PERFORMANCE.md, IMPLEMENTATION.md | - |
+| **Add new integration** (Twitch, YouTube, etc.) | Context/app_plan.md (Module 4), VyralBot/docs/services/performance-monitor.md, Context/IMPLEMENTATION.md | Context/BUILD.md |
+| **Modify EventBus** | Context/app_plan.md (Module 1), VyralBot/docs/services/performance-monitor.md (concurrency), Context/OPTIMIZATIONS.md | Context/CONTRIBUTING.md |
+| **Add UI view/feature** | Context/app_plan.md (Module 2), VyralBot/docs/services/performance-monitor.md (UI optimization), Context/CONTRIBUTING.md | VyralBot/README.md |
+| **Create plugin** | Context/app_plan.md (Module 3), Context/IMPLEMENTATION.md (security), Context/CONTRIBUTING.md | VyralBot/docs/services/interfaces.md |
+| **Add scripting engine** | Context/app_plan.md (Module 6), VyralBot/docs/services/performance-monitor.md (pooling), Context/IMPLEMENTATION.md, Context/PROCESS_MANAGEMENT.md | - |
+| **Performance tuning** | VyralBot/docs/services/performance-monitor.md, VyralBot/docs/copilot-instructions.md, Context/OPTIMIZATIONS.md, Context/PROCESS_MANAGEMENT.md, Context/app_plan.md | - |
+| **Security review** | Context/IMPLEMENTATION.md (security), Context/CONTRIBUTING.md, Context/app_plan.md | - |
+| **Write tests** | Context/IMPLEMENTATION.md (testing), Context/CONTRIBUTING.md | Context/BUILD.md |
+| **Fix bugs** | Context/IMPLEMENTATION.md, VyralBot/docs/services/performance-monitor.md | Context/app_plan.md, Context/BUILD.md |
+| **Spawn external process** | Context/PROCESS_MANAGEMENT.md (critical), VyralBot/docs/services/performance-monitor.md, Context/IMPLEMENTATION.md | - |
 
 ---
 
 ## 🎯 Critical Rules Summary
 
-### Architecture Rules (from `app_plan.md`)
+### Architecture Rules (from `Context/app_plan.md`)
 1. **Module Boundaries**: Core → Integrations → Plugins → UI (no reverse dependencies)
 2. **EventBus Communication**: All modules communicate via EventBus (no direct calls)
 3. **Plugin Isolation**: AssemblyLoadContext isolation, permission-based security
-4. **Dependency Injection**: Everything registered in Program.cs via IServiceCollection
+4. **Dependency Injection**: Everything registered in `VyralBot/src/VyralBot.UI/App.xaml.cs` via IServiceCollection
 5. **Process Management**: All external processes tracked in ProcessManager service, logged on create/exit, disposed properly
 
-### Performance Rules (from `PERFORMANCE.md`)
+### Performance Rules (from `VyralBot/docs/services/performance-monitor.md` and `VyralBot/docs/copilot-instructions.md`)
 1. **Max 4 concurrent event handlers** (EventBus throttling)
 2. **Use ArrayPool<byte>** for all buffers >= 1KB
 3. **Low-latency GC mode** enabled
@@ -221,14 +222,14 @@ webView.Dispose();
 9. **Lazy process creation** - Only spawn processes when absolutely needed
 10. **Process cleanup** - All child processes must be killed on app shutdown
 
-### Security Rules (from `IMPLEMENTATION.md`)
+### Security Rules (from `Context/IMPLEMENTATION.md`)
 1. **No hardcoded secrets** (use configuration)
 2. **Validate all inputs** (null checks, range checks, sanitization)
 3. **Plugin sandboxing** (limited permissions)
 4. **HTTPS only** for external APIs
 5. **Rate limiting** on all external calls
 
-### Code Style Rules (from `CONTRIBUTING.md`)
+### Code Style Rules (from `Context/CONTRIBUTING.md`)
 1. **PascalCase**: Classes, methods, properties, public fields
 2. **camelCase**: Private fields (with `_` prefix), local variables, parameters
 3. **Async suffix**: All async methods end with "Async"
@@ -240,7 +241,7 @@ webView.Dispose();
 ## 🔄 When to Update This Document
 
 Update `CONTEXT_MASTER.md` when:
-- Adding a new major documentation file (e.g., API_SPEC.md, DEPLOYMENT.md)
+- Adding a new major documentation file
 - Discovering a new critical pattern/anti-pattern
 - Architecture rules change (e.g., new module added)
 - Performance requirements change (e.g., new optimization targets)
@@ -259,34 +260,36 @@ Update `CONTEXT_MASTER.md` when:
 
 **Example:**
 - **Prompt**: "Add Twitch integration"
-- **Read**: app_plan.md (Module 4), PERFORMANCE.md, IMPLEMENTATION.md
+- **Read**: Context/app_plan.md (Module 4), VyralBot/docs/services/performance-monitor.md, Context/IMPLEMENTATION.md
 - **Check**: EventBus usage, ArrayPool buffers, rate limiting, security
 - **Implement**: ITwitchAdapter, TwitchAdapter, TwitchConfig, Events
 - **Test**: Unit tests with Moq, verify no blocking calls
-- **Update**: app_plan.md implementation status
+- **Update**: Context/app_plan.md implementation status
 
 ---
 
 ## 📖 Document Locations
 
-All documents are in the repository root unless specified:
+Core reference documents live in the repo-root `Context/` directory; project docs live under `VyralBot/docs/`:
 
 ```
-📁 VyralBot/
-├── 📄 CONTEXT_MASTER.md          ← YOU ARE HERE
+📁 Context/ (repo root)
 ├── 📄 app_plan.md                ← Architecture blueprint
-├── 📄 PERFORMANCE.md             ← Performance guide (root)
 ├── 📄 OPTIMIZATIONS.md           ← Optimization summary
 ├── 📄 PROCESS_MANAGEMENT.md      ← Process tracking rules (CRITICAL)
 ├── 📄 IMPLEMENTATION.md          ← Security, testing, code style
 ├── 📄 CONTRIBUTING.md            ← Contribution guidelines
-├── 📄 BUILD.md                   ← Build instructions
+└── 📄 BUILD.md                   ← Build instructions
+📁 VyralBot/
+├── 📄 CONTEXT_MASTER.md          ← YOU ARE HERE
 ├── 📄 README.md                  ← Project overview
-├── 📄 LICENSE                    ← MIT License
 ├── 📁 docs/
-│   └── 📄 PERFORMANCE.md         ← Detailed performance guide
+│   ├── 📄 services/performance-monitor.md  ← Performance monitoring
+│   ├── 📄 services/process-management.md   ← Process tracking rules
+│   └── 📄 copilot-instructions.md          ← Coding guidelines
 └── 📁 src/
     └── ...                       ← Source code
+📄 LICENSE                        ← MIT License (repo root)
 ```
 
 ---

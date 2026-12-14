@@ -1155,7 +1155,7 @@
                         </DockPanel>
                         <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="12,0,12,4">
                             <TextBlock Margin="0,0,12,0" TextWrapping="Wrap" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"
-                                       Text="Channels the bot monitors. Tag a channel as Mod or Admin to allow tier-gated bot commands there. Support and Log mark its purpose. When nothing is configured, commands work in every channel (legacy mode)."/>
+                                       Text="Channels the bot monitors. Tag a channel as Mod or Admin to allow tier-gated bot commands there. Support and Log mark its purpose. When nothing is configured, commands work in every channel (legacy mode) — except stream-effect commands (!flashlights / !lightson / !lightsoff / !streamdeck), which always require a configured Mod/Admin channel or the bot's mod channel."/>
                             <TextBlock VerticalAlignment="Center" FontSize="12" FontStyle="Italic"
                                        Foreground="{DynamicResource TextSecondaryBrush}"
                                        Text="Loading…"

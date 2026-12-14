@@ -1,11 +1,14 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Threading.Channels;
 using Discord;
 using Discord.Net;
 using Discord.WebSocket;
 using Microsoft.Extensions.Logging;
 using VyralBot.Core.Models;
+using VyralBot.Core.Services.Chat;
 using VyralBot.Core.Services.EventBus;
+using VyralBot.Core.Services.Security;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
 using VyralBot.Integrations.Discord.Events;
@@ -28,6 +31,31 @@ public class DiscordService : IDiscordService, IDisposable
     private readonly ILogger<DiscordService> _logger;
     private readonly IDataService _dataService;
     private readonly IEventBus _eventBus;
+    private readonly IChatMessageStore? _chatMessageStore;
+
+    /// <summary>
+    /// Bounded chat-store queue (#90, mirroring #54/#61 for Twitch/Kick and
+    /// #63 for YouTube): storing a chat message only enqueues here
+    /// (non-blocking TryWrite); one background consumer drains it serially.
+    /// Under sustained overload the OLDEST pending write is dropped instead
+    /// of stalling the gateway callback / chat UI on SQLite I/O.
+    /// </summary>
+    private const int ChatStoreQueueCapacity = 1024;
+
+    // Fully qualified: mirrors Twitch/YouTube's store-queue declaration.
+    private readonly System.Threading.Channels.Channel<ChatStoreItem> _storeQueue =
+        System.Threading.Channels.Channel.CreateBounded<ChatStoreItem>(new BoundedChannelOptions(ChatStoreQueueCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleWriter = false,
+            SingleReader = true
+        });
+
+    private readonly CancellationTokenSource _storeShutdownCts = new();
+    private readonly Task? _storeConsumerTask;
+
+    private sealed record ChatStoreItem(string Platform, string Channel, IEvent Event);
+
     private readonly SemaphoreSlim _connectionLock = new(1, 1);
     private readonly object _stateSync = new();
 
@@ -249,11 +277,20 @@ public class DiscordService : IDiscordService, IDisposable
     public DiscordService(
         ILogger<DiscordService> logger,
         IDataService dataService,
-        IEventBus eventBus)
+        IEventBus eventBus,
+        IChatMessageStore? chatMessageStore = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _dataService = dataService ?? throw new ArgumentNullException(nameof(dataService));
         _eventBus = eventBus ?? throw new ArgumentNullException(nameof(eventBus));
+        _chatMessageStore = chatMessageStore;
+
+        // Single chat-store consumer (#90): started only when a store is
+        // present; it is the ONLY task that ever calls the store.
+        if (_chatMessageStore != null)
+        {
+            _storeConsumerTask = Task.Run(StoreWritesLoopAsync);
+        }
     }
 
     /// <inheritdoc />
@@ -313,8 +350,11 @@ public class DiscordService : IDiscordService, IDisposable
                 return true;
             }
 
+            // ReasonPhrase is server-supplied free text: scrub it through the
+            // shared helper (issue #189) so a hostile/buggy response cannot
+            // smuggle credential-like material into the log.
             _logger.LogWarning("❌ Discord rejected the bot token: HTTP {Status} {Reason}",
-                (int)response.StatusCode, response.ReasonPhrase);
+                (int)response.StatusCode, ReasonPhraseScrubber.Scrub(response.ReasonPhrase));
             return false;
         }
         catch (Exception ex)
@@ -1727,21 +1767,21 @@ public class DiscordService : IDiscordService, IDisposable
         return Task.CompletedTask;
     }
 
-    private Task OnMessageReceivedAsync(SocketMessage message)
+    private async Task OnMessageReceivedAsync(SocketMessage message)
     {
         try
         {
             var client = _client;
             if (client == null)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             // Skip our own messages and system/bot-spam (system messages, other
             // bots and webhooks all report a non-User MessageSource)
             if (message.Author != null && client.CurrentUser != null && message.Author.Id == client.CurrentUser.Id)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             // Bot detection + reply capture (see the "Bot detection & command
@@ -1758,7 +1798,7 @@ public class DiscordService : IDiscordService, IDisposable
 
             if (message.Source != MessageSource.User)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             // DM channels have no name of their own: Discord.Net reports
@@ -1825,18 +1865,12 @@ public class DiscordService : IDiscordService, IDisposable
                 MessageId = messageId
             };
 
-            // Fire-and-forget so the gateway thread never blocks (matches Kick/Twitch services)
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await _eventBus.PublishAsync(discordEvent).ConfigureAwait(false);
-                }
-                catch (Exception publishEx)
-                {
-                    _logger.LogError(publishEx, "❌ Failed to publish DiscordChatMessageEvent for {Username}", username);
-                }
-            });
+            // Publish inline, in arrival order (typed before generic): the
+            // helper awaits a non-blocking channel write (DropOldest) that
+            // completes synchronously in the normal path, so this never
+            // blocks the gateway thread on handler execution — wrapping it
+            // in Task.Run only lost the enqueue order (#33).
+            await SafePublishAsync(discordEvent, nameof(DiscordChatMessageEvent)).ConfigureAwait(false);
 
             // Platform-agnostic event for unified pipelines (commands, currency, ...)
             var genericEvent = new ChatMessageReceivedEvent
@@ -1847,6 +1881,7 @@ public class DiscordService : IDiscordService, IDisposable
                 ChannelId = channelId,
                 Username = username,
                 UserId = message.Author?.Id.ToString(),
+                RoleNames = ExtractWorkflowRoleNames(message.Author),
                 Message = content,
                 IsModerator = isModerator,
                 IsSubscriber = false,
@@ -1855,24 +1890,21 @@ public class DiscordService : IDiscordService, IDisposable
                 MessageId = messageId
             };
 
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await _eventBus.PublishAsync(genericEvent).ConfigureAwait(false);
-                }
-                catch (Exception publishEx)
-                {
-                    _logger.LogError(publishEx, "❌ Failed to publish ChatMessageReceivedEvent for Discord user {Username}", username);
-                }
-            });
+            await SafePublishAsync(genericEvent, nameof(ChatMessageReceivedEvent)).ConfigureAwait(false);
 
-            return Task.CompletedTask;
+            // Store in database (enqueue only, #90): a non-blocking TryWrite
+            // to the bounded DropOldest store queue. The single consumer
+            // performs the SQLite I/O off the gateway/UI path, so a
+            // slow/locked DB cannot delay the message reaching chat UI
+            // (ChatViewModel no longer awaits the store inline). Display
+            // filtering (DiscordFilterEnabled, auto-mod, stream effects)
+            // lives in ChatViewModel and controls display, not storage —
+            // mirroring Twitch's always-store behaviour.
+            SafeStoreAsync(discordEvent);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "❌ Error handling Discord message received");
-            return Task.CompletedTask;
         }
     }
 
@@ -1887,13 +1919,13 @@ public class DiscordService : IDiscordService, IDisposable
     // CreateClient); the handlers are wired regardless so flipping the intent
     // on needs no further code change.
 
-    private Task OnGuildMemberJoinedAsync(SocketGuildUser user)
+    private async Task OnGuildMemberJoinedAsync(SocketGuildUser user)
     {
         try
         {
             if (user == null)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             var key = (user.Guild.Id, user.Id);
@@ -1905,7 +1937,7 @@ public class DiscordService : IDiscordService, IDisposable
                 && now - lastJoin < MemberJoinDedupWindow)
             {
                 _logger.LogDebug("Skipping duplicate Discord join event for user {UserId} in guild {GuildId}", user.Id, user.Guild.Id);
-                return Task.CompletedTask;
+                return;
             }
 
             _recentMemberJoins[key] = now;
@@ -1925,34 +1957,24 @@ public class DiscordService : IDiscordService, IDisposable
             _logger.LogInformation("👋 {DisplayName} joined {Guild}",
                 joinedEvent.DisplayName ?? joinedEvent.Username, joinedEvent.GuildName);
 
-            // Fire-and-forget so the gateway thread never blocks (matches the chat pipeline)
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await _eventBus.PublishAsync(joinedEvent).ConfigureAwait(false);
-                }
-                catch (Exception publishEx)
-                {
-                    _logger.LogError(publishEx, "❌ Failed to publish DiscordMemberJoinedEvent for {Username}", joinedEvent.Username);
-                }
-            });
+            // Publish inline (see OnMessageReceivedAsync): the channel write is
+            // non-blocking, so arrival order is preserved without stalling the
+            // gateway thread on handlers (#33).
+            await SafePublishAsync(joinedEvent, nameof(DiscordMemberJoinedEvent)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "⚠️ Error handling Discord guild member join");
         }
-
-        return Task.CompletedTask;
     }
 
-    private Task OnGuildMemberUpdatedAsync(Cacheable<SocketGuildUser, ulong> before, SocketGuildUser after)
+    private async Task OnGuildMemberUpdatedAsync(Cacheable<SocketGuildUser, ulong> before, SocketGuildUser after)
     {
         try
         {
             if (after == null)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             var key = (after.Guild.Id, after.Id);
@@ -1982,7 +2004,7 @@ public class DiscordService : IDiscordService, IDisposable
             // which is what keeps reconnect replays silent.
             if (newPremiumSince == null || !priorKnown || priorPremiumSince != null)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             var boostEvent = new DiscordBoostEvent
@@ -2000,24 +2022,12 @@ public class DiscordService : IDiscordService, IDisposable
             _logger.LogInformation("🚀 {DisplayName} boosted {Guild}",
                 boostEvent.DisplayName ?? boostEvent.Username, boostEvent.GuildName);
 
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await _eventBus.PublishAsync(boostEvent).ConfigureAwait(false);
-                }
-                catch (Exception publishEx)
-                {
-                    _logger.LogError(publishEx, "❌ Failed to publish DiscordBoostEvent for {Username}", boostEvent.Username);
-                }
-            });
+            await SafePublishAsync(boostEvent, nameof(DiscordBoostEvent)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "⚠️ Error handling Discord guild member update");
         }
-
-        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -2123,17 +2133,96 @@ public class DiscordService : IDiscordService, IDisposable
             BotUsername = BotUsername
         };
 
-        _ = Task.Run(async () =>
+        // Invoked directly (no Task.Run): PublishAsync is a non-blocking channel
+        // write that completes synchronously in the normal path, so the enqueue
+        // happens here, in order, before the helper's first await (#33).
+        _ = SafePublishAsync(connectionEvent, nameof(PlatformConnectionChangedEvent));
+    }
+
+    /// <summary>
+    /// Publishes an event to the EventBus, swallowing and logging failures so
+    /// a publish can never break the gateway handlers (the same shape as
+    /// Kick's helper). The async gateway handlers await this helper,
+    /// preserving typed-before-generic arrival order (#33); the sync
+    /// connection-changed path above invokes it directly, so its channel
+    /// write still enqueues synchronously on the caller thread before the
+    /// first await that could suspend (#33).
+    /// </summary>
+    private async Task SafePublishAsync<TEvent>(TEvent evt, string eventName) where TEvent : IEvent
+    {
+        try
         {
-            try
+            await _eventBus.PublishAsync(evt).ConfigureAwait(false);
+        }
+        catch (Exception publishEx)
+        {
+            _logger.LogError(publishEx, "❌ Failed to publish {Event} to EventBus", eventName);
+        }
+    }
+
+    /// <summary>
+    /// Enqueues a chat event for persistence without blocking the gateway
+    /// callback (#90, mirroring #54/#61 Twitch/Kick and #63 YouTube). This
+    /// is a non-blocking TryWrite to the bounded DropOldest store queue: it
+    /// never spawns a task per message and never blocks; under sustained
+    /// overload the oldest PENDING write is dropped instead of queueing
+    /// unboundedly. The single background consumer
+    /// (<see cref="StoreWritesLoopAsync"/>) performs the real SQLite I/O
+    /// serially in arrival order and logs failures exactly as the old
+    /// inline ChatViewModel write did (LogWarning, same template), so a
+    /// faulted write is never lost silently and never faults the consumer,
+    /// the caller, or the gateway handler.
+    /// </summary>
+    private void SafeStoreAsync(DiscordChatMessageEvent chatEvent)
+    {
+        if (_chatMessageStore == null || _disposed)
+        {
+            return;
+        }
+
+        // Channel key preserved from the old inline ChatViewModel write:
+        // the event's channel name, falling back to its channel id.
+        var channelName = !string.IsNullOrEmpty(chatEvent.Channel)
+            ? chatEvent.Channel
+            : (chatEvent.ChannelId ?? "Unknown");
+
+        // TryWrite returns false only once the queue is completed (Dispose);
+        // with DropOldest it otherwise always succeeds without blocking.
+        _storeQueue.Writer.TryWrite(new ChatStoreItem(PlatformName, channelName, chatEvent));
+    }
+
+    /// <summary>
+    /// Single-consumer store loop (#90): drains <see cref="_storeQueue"/>
+    /// serially, awaiting each store write in arrival order. A faulting
+    /// write is caught and logged (same LogWarning template as the old
+    /// inline ChatViewModel write) and the loop continues with the next item.
+    /// </summary>
+    private async Task StoreWritesLoopAsync()
+    {
+        var store = _chatMessageStore!;
+
+        try
+        {
+            await foreach (var item in _storeQueue.Reader.ReadAllAsync(_storeShutdownCts.Token).ConfigureAwait(false))
             {
-                await _eventBus.PublishAsync(connectionEvent).ConfigureAwait(false);
+                try
+                {
+                    await store.AddAsync(item.Platform, item.Channel, item.Event).ConfigureAwait(false);
+                }
+                catch (Exception storeEx)
+                {
+                    _logger.LogWarning(storeEx, "Failed to persist Discord chat message from {Username}", (item.Event as DiscordChatMessageEvent)?.Username ?? "unknown");
+                }
             }
-            catch (Exception publishEx)
-            {
-                _logger.LogError(publishEx, "❌ Failed to publish PlatformConnectionChangedEvent for Discord");
-            }
-        });
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown (Dispose cancels the token) - fall through.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Discord chat-store consumer loop terminated unexpectedly");
+        }
     }
 
     #endregion
@@ -4817,7 +4906,10 @@ public class DiscordService : IDiscordService, IDisposable
                 Arguments = ExtractSlashArguments(command),
                 OptionValues = BuildSlashOptionValues(command),
                 Username = command?.User?.Username ?? "Unknown",
+                UserId = command?.User?.Id.ToString() ?? string.Empty,
+                RoleNames = ExtractWorkflowRoleNames(command?.User),
                 ChannelName = ResolveWorkflowChannelName(command?.Channel),
+                ChannelId = command?.Channel?.Id.ToString(),
                 GuildName = guild?.Name,
                 Respond = BuildInteractionResponder(command)
             };
@@ -4866,7 +4958,10 @@ public class DiscordService : IDiscordService, IDisposable
                 BotId = BotId,
                 CustomId = component.Data.CustomId,
                 Username = component.User?.Username ?? "Unknown",
+                UserId = component.User?.Id.ToString() ?? string.Empty,
+                RoleNames = ExtractWorkflowRoleNames(component.User),
                 ChannelName = ResolveWorkflowChannelName(component.Channel),
+                ChannelId = component.Channel?.Id.ToString(),
                 GuildName = guild?.Name,
                 Values = component.Data.Values != null
                     ? component.Data.Values.ToArray()
@@ -4996,6 +5091,86 @@ public class DiscordService : IDiscordService, IDisposable
         catch (Exception)
         {
             return value.ToString() ?? string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// Authoritative workflow role list for a Discord user (issue #87): the
+    /// guild role NAMES the user holds (excluding @everyone, resolved from
+    /// RoleIds against the guild's role table), plus the same synthesized
+    /// badge names the chat pipeline uses — "moderator" for ManageMessages
+    /// and "broadcaster" for guild owner / Administrator — so
+    /// moderator/broadcaster derivations and the AllowedChannels mod bypass
+    /// behave identically on the text, slash and component paths. Non-guild
+    /// users (DMs) seed an EMPTY list: seeded-with-no-roles is authoritative
+    /// and deliberately distinct from an unseeded (null) caller. Best-effort:
+    /// never throws.
+    /// </summary>
+    private string[] ExtractWorkflowRoleNames(IUser? user)
+    {
+        try
+        {
+            if (user is not IGuildUser guildUser)
+            {
+                return Array.Empty<string>();
+            }
+
+            var names = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var guild = guildUser.Guild;
+
+            Dictionary<ulong, string>? namesById = null;
+            try
+            {
+                namesById = guild?.Roles.ToDictionary(role => role.Id, role => role.Name);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Workflow role-name lookup skipped for Discord user {UserId}", user.Id);
+            }
+
+            foreach (var roleId in guildUser.RoleIds)
+            {
+                if (guild != null && roleId == guild.EveryoneRole.Id)
+                {
+                    continue; // @everyone is implicit membership, not a named role
+                }
+
+                if (namesById != null
+                    && namesById.TryGetValue(roleId, out var roleName)
+                    && !string.IsNullOrWhiteSpace(roleName)
+                    && seen.Add(roleName))
+                {
+                    names.Add(roleName);
+                }
+            }
+
+            try
+            {
+                var permissions = guildUser.GuildPermissions;
+                if (permissions.Has(GuildPermission.ManageMessages) && seen.Add("moderator"))
+                {
+                    names.Add("moderator");
+                }
+
+                var isBroadcaster = (guild != null && guildUser.Id == guild.OwnerId)
+                    || permissions.Has(GuildPermission.Administrator);
+                if (isBroadcaster && seen.Add("broadcaster"))
+                {
+                    names.Add("broadcaster");
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Workflow moderator/broadcaster badge synthesis skipped for Discord user {UserId}", user.Id);
+            }
+
+            return names.ToArray();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Workflow role extraction failed for a Discord user — seeding no roles");
+            return Array.Empty<string>();
         }
     }
 
@@ -5268,6 +5443,53 @@ public class DiscordService : IDiscordService, IDisposable
         try
         {
             _disposed = true;
+
+            // Stop the chat-store consumer (#90): complete the queue and
+            // cancel the loop WITHOUT waiting for it (no shutdown hang, even
+            // if a store write is stuck); the discarded consumer task
+            // observes the cancellation and ends on its own. Any
+            // still-queued writes are dropped. Inside the lock-guarded body
+            // (after _disposed is set, so SafeStoreAsync drops late
+            // enqueues) so a lock-timeout early return above can be retried
+            // by a later Dispose call.
+            try
+            {
+                _storeQueue.Writer.TryComplete();
+                _storeShutdownCts.Cancel();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Error stopping Discord chat-store consumer");
+            }
+
+            // Dispose the shutdown CTS (#185, mirroring YouTube #115):
+            // cancel-only leaked it. Disposing while ReadAllAsync is still
+            // registered on its token could surface ObjectDisposedException
+            // in the consumer loop, so when a consumer is running, dispose
+            // on its completion instead — still without waiting for it (a
+            // stuck store write must not hang shutdown; its CTS is then
+            // freed the moment the write unwinds, on success, fault or
+            // cancellation — the default ContinueWith runs for every
+            // completion state). With no consumer task (no store attached)
+            // or an already-completed one, dispose right away. This sits
+            // outside the try/catch above so a failed TryComplete/Cancel
+            // cannot skip it, before the client teardown below so a fault
+            // there cannot skip it either, and inside the lock-guarded body
+            // so a lock-timeout early return can still be retried by a
+            // later Dispose call — exactly once overall, since _disposed
+            // (set above) makes every later Dispose return before this.
+            if (_storeConsumerTask is null || _storeConsumerTask.IsCompleted)
+            {
+                _storeShutdownCts.Dispose();
+            }
+            else
+            {
+                _ = _storeConsumerTask.ContinueWith(
+                    _ => _storeShutdownCts.Dispose(),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
 
             // Unhook the live client's handlers before disposing it so disposal
             // cannot reenter our callbacks

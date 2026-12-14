@@ -41,6 +41,9 @@ public class Wave2TestDataService : IDataService
     /// <summary>(key, value, category) tuples in the order SetConfigValueAsync wrote them.</summary>
     public List<(string Key, string Value, string? Category)> ConfigWrites { get; } = new();
 
+    /// <summary>Last category written per key (issue #368 category-read fake semantics).</summary>
+    public Dictionary<string, string?> ConfigCategories { get; } = new(StringComparer.Ordinal);
+
     public virtual Task<string?> GetConfigValueAsync(string key)
         => Task.FromResult(ConfigValues.TryGetValue(key, out var value) ? value : null);
 
@@ -48,11 +51,36 @@ public class Wave2TestDataService : IDataService
     {
         ConfigValues[key] = value;
         ConfigWrites.Add((key, value, category));
+        ConfigCategories[key] = category;
         return Task.CompletedTask;
     }
 
     public Task<bool> DeleteConfigValueAsync(string key, string? category = null)
-        => Task.FromResult(ConfigValues.Remove(key));
+    {
+        ConfigCategories.Remove(key);
+        return Task.FromResult(ConfigValues.Remove(key));
+    }
+
+    /// <summary>
+    /// Issue #368: real category read (was NotImplemented). Rows seeded
+    /// directly into ConfigValues (the style existing tests use) carry no
+    /// tracked category and are included in any category query; rows
+    /// written via SetConfigValueAsync match only their written category.
+    /// </summary>
+    public virtual Task<IEnumerable<Config>> GetConfigsByCategoryAsync(string category)
+    {
+        var rows = ConfigValues
+            .Where(kv => !ConfigCategories.TryGetValue(kv.Key, out var tracked)
+                || string.Equals(tracked, category, StringComparison.Ordinal))
+            .Select(kv => new Config
+            {
+                Key = kv.Key,
+                Value = kv.Value,
+                Category = ConfigCategories.TryGetValue(kv.Key, out var tracked) ? tracked : category,
+            })
+            .ToList();
+        return Task.FromResult<IEnumerable<Config>>(rows);
+    }
 
     // ----- Mod system (real behavior) -----
 
@@ -146,7 +174,6 @@ public class Wave2TestDataService : IDataService
     public Task DeleteWorkflowAsync(string id) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<WorkflowExecution>> GetWorkflowExecutionsAsync(string? workflowId = null, int limit = 50) => throw new NotImplementedException(NotImplemented);
     public Task SaveWorkflowExecutionAsync(WorkflowExecution execution) => throw new NotImplementedException(NotImplemented);
-    public Task<IEnumerable<Config>> GetConfigsByCategoryAsync(string category) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<Trigger>> GetTriggersAsync(bool? enabledOnly = null) => throw new NotImplementedException(NotImplemented);
     public Task<Trigger?> GetTriggerByIdAsync(Guid id) => throw new NotImplementedException(NotImplemented);
     public Task SaveTriggerAsync(Trigger trigger) => throw new NotImplementedException(NotImplemented);
@@ -173,16 +200,16 @@ public class Wave2TestDataService : IDataService
     public Task<IEnumerable<ChatMessage>> GetChatMessagesAsync(string platform, string channel, int limit = 200) => throw new NotImplementedException(NotImplemented);
     public Task DeleteChatMessagesAsync(string platform, string channel) => throw new NotImplementedException(NotImplemented);
     public Task<ChatEventSetting?> GetChatEventSettingAsync(string platform, string eventType) => throw new NotImplementedException(NotImplemented);
-    public Task<IEnumerable<ChatEventSetting>> GetAllChatEventSettingsAsync(string? platform = null) => throw new NotImplementedException(NotImplemented);
+    public virtual Task<IEnumerable<ChatEventSetting>> GetAllChatEventSettingsAsync(string? platform = null) => throw new NotImplementedException(NotImplemented);
     public Task SaveChatEventSettingAsync(ChatEventSetting setting) => throw new NotImplementedException(NotImplemented);
     public Task DeleteChatEventSettingAsync(Guid id) => throw new NotImplementedException(NotImplemented);
     public Task SaveEventStatisticAsync(EventStatistic statistic) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<EventStatistic>> GetEventStatisticsAsync(string? platform = null, string? eventType = null, int limit = 100, DateTime? startDate = null, DateTime? endDate = null) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<EventStatistic>> GetEventStatisticsByUsernameAsync(string username, string? platform = null) => throw new NotImplementedException(NotImplemented);
     public Task<int> DeleteEventStatisticsAsync() => throw new NotImplementedException(NotImplemented);
-    public Task<CurrencySetting?> GetCurrencySettingsAsync() => throw new NotImplementedException(NotImplemented);
-    public Task SaveCurrencySettingsAsync(CurrencySetting settings) => throw new NotImplementedException(NotImplemented);
-    public Task<UserCurrency?> GetUserCurrencyAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
+    public virtual Task<CurrencySetting?> GetCurrencySettingsAsync() => throw new NotImplementedException(NotImplemented);
+    public virtual Task SaveCurrencySettingsAsync(CurrencySetting settings) => throw new NotImplementedException(NotImplemented);
+    public virtual Task<UserCurrency?> GetUserCurrencyAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserCurrency>> GetUserCurrenciesAsync(string username) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserCurrency>> GetCurrencyLeaderboardAsync(int limit = 10, string? platform = null) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserCurrency>> GetCurrencyUsersPagedAsync(int limit, int offset, string? platform = null) => throw new NotImplementedException(NotImplemented);
@@ -218,7 +245,7 @@ public class Wave2TestDataService : IDataService
     public Task<IEnumerable<UserBankAccount>> GetAllBankAccountsAsync()
         => Task.FromResult<IEnumerable<UserBankAccount>>(BankAccounts.Values.ToList());
 
-    public Task SaveUserBankAccountAsync(UserBankAccount account)
+    public virtual Task SaveUserBankAccountAsync(UserBankAccount account)
     {
         BankAccounts[account.Username + "|" + account.Platform] = account;
         return Task.CompletedTask;
@@ -238,8 +265,8 @@ public class Wave2TestDataService : IDataService
     public Task SaveCurrencyRedemptionAsync(CurrencyRedemption redemption) => throw new NotImplementedException(NotImplemented);
     public Task DeleteCurrencyRedemptionAsync(string id) => throw new NotImplementedException(NotImplemented);
     public Task<LinkedAccount?> GetLinkedAccountAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
-    public Task<IEnumerable<LinkedAccount>> GetLinkedAccountsByViewerIdAsync(string viewerId) => throw new NotImplementedException(NotImplemented);
-    public Task<string?> GetViewerIdAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
+    public virtual Task<IEnumerable<LinkedAccount>> GetLinkedAccountsByViewerIdAsync(string viewerId) => throw new NotImplementedException(NotImplemented);
+    public virtual Task<string?> GetViewerIdAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
     public Task SaveLinkedAccountAsync(LinkedAccount account) => throw new NotImplementedException(NotImplemented);
     public Task DeleteLinkedAccountAsync(string id) => throw new NotImplementedException(NotImplemented);
     public Task<LinkCode?> GetLinkCodeAsync(string code) => throw new NotImplementedException(NotImplemented);
@@ -343,12 +370,12 @@ public class Wave2TestDataService : IDataService
     public Task<PollVote?> GetPollVoteAsync(Guid pollId, string username, string platform) => throw new NotImplementedException(NotImplemented);
     public Task SavePollVoteAsync(PollVote vote) => throw new NotImplementedException(NotImplemented);
     public Task<int> GetPollVoteCountAsync(Guid pollId) => throw new NotImplementedException(NotImplemented);
-    public Task<UserWatchtime?> GetUserWatchtimeAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
+    public virtual Task<UserWatchtime?> GetUserWatchtimeAsync(string username, string platform) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserWatchtime>> GetAllUserWatchtimeAsync() => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserWatchtime>> GetTopWatchtimeUsersAsync(int limit = 10) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<UserWatchtime>> GetActiveViewersAsync() => throw new NotImplementedException(NotImplemented);
     public Task<int> GetTotalActiveViewersCountAsync() => throw new NotImplementedException(NotImplemented);
-    public Task SaveUserWatchtimeAsync(UserWatchtime watchtime) => throw new NotImplementedException(NotImplemented);
+    public virtual Task SaveUserWatchtimeAsync(UserWatchtime watchtime) => throw new NotImplementedException(NotImplemented);
     public Task DeactivateInactiveViewersAsync(DateTime inactiveSince) => throw new NotImplementedException(NotImplemented);
     public Task<int> DeactivateAllViewersAsync() => throw new NotImplementedException(NotImplemented);
     public Task ResetStreamSessionMinutesAsync() => throw new NotImplementedException(NotImplemented);
@@ -372,7 +399,9 @@ public class Wave2TestDataService : IDataService
 /// settings are derived from it), and every add/remove mirrors a
 /// CurrencyTransaction audit row into the backing Wave2TestDataService the
 /// way the real CurrencyService does — the "BankWithdrawal" rows the
-/// cooldown's cross-restart fallback reads.
+/// cooldown's cross-restart fallback reads. Add/Remove reject amount
+/// &lt;= 0 exactly like production (#274; pinned in
+/// CurrencyFakeNonPositiveAmountPinTests).
 /// </summary>
 public class Wave2TestCurrencyService : ICurrencyService
 {
@@ -403,8 +432,13 @@ public class Wave2TestCurrencyService : ICurrencyService
 
     public Task<CurrencySetting?> GetSettingsAsync() => Task.FromResult<CurrencySetting?>(Settings);
 
-    public Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
+    public virtual Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
     {
+        // #274: mirror production CurrencyService.cs:513-517 — amount <= 0 is
+        // false with no credit, no record and no audit row (pinned in
+        // CurrencyFakeNonPositiveAmountPinTests).
+        if (amount <= 0)
+            return Task.FromResult(false);
         Adds.Add((username, platform, amount, transactionType));
         var before = GetSync(username, platform);
         Balances[Key(username, platform)] = before + amount;
@@ -424,6 +458,9 @@ public class Wave2TestCurrencyService : ICurrencyService
 
     public Task<bool> RemoveCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Spend")
     {
+        // #274: mirror production CurrencyService.cs:610-614 (see Add above).
+        if (amount <= 0)
+            return Task.FromResult(false);
         if (GetSync(username, platform) < amount)
         {
             return Task.FromResult(false);

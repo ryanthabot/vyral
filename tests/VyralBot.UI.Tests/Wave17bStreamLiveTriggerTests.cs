@@ -29,7 +29,11 @@ namespace VyralBot.UI.Tests;
 ///    publishes <see cref="StreamLiveChangedEvent"/> on ACTUAL transitions only
 ///    (repeat pings with the same value, and a first-ever not-live report, stay
 ///    silent). Uses <see cref="Wave15DispatchingEventBus"/> so handler dispatch
-///    is inline and observable instead of background-fanned.
+///    is inline and observable instead of background-fanned. Each registry-feed
+///    test finishes with a sentinel transition back to live (#397) awaited via
+///    the bounded poll, then asserts the exact full sequence — a late
+///    duplicate landing after the count first reaches its expected value is
+///    caught instead of slipping past the assertions.
 ///
 ///  • DISPATCH — <see cref="WorkflowTriggerService"/>'s StreamLiveChangedEvent
 ///    subscription: IsLive selects the "streamlive"/"streamoffline" key, aliases
@@ -113,17 +117,25 @@ public class Wave17bStreamLiveTriggerTests
             await bus.PublishAsync(new TwitchStreamStatusEvent { Source = "Twitch", IsLive = true }); // repeat ping
             await bus.PublishAsync(new TwitchStreamStatusEvent { Source = "Twitch", IsLive = false });
 
+            // Sentinel (#397): toggle back to live and await that transition
+            // through the bounded poll, then assert the exact full sequence.
+            // Waiting only for Count==2 and asserting [0]/[1] immediately let a
+            // late duplicate transition land after the assertions uncaught.
+            await bus.PublishAsync(new TwitchStreamStatusEvent { Source = "Twitch", IsLive = true });
+
             await WaitUntilAsync(
-                () => Transitions(bus).Count == 2,
+                () => Transitions(bus).Count >= 3,
                 TimeSpan.FromSeconds(10),
-                "exactly two Twitch transition events (live + offline; repeat pings silent)",
+                "three Twitch transition events (live + offline + sentinel live; repeat pings silent)",
                 () => $"{Transitions(bus).Count} transitions, IsLive(Twitch)={registry.IsLive("Twitch")}");
 
-            Assert.False(registry.IsLive("Twitch")); // final state is offline
-            Assert.Equal("Twitch", Transitions(bus)[0].Platform);
-            Assert.True(Transitions(bus)[0].IsLive);
-            Assert.Equal("Twitch", Transitions(bus)[1].Platform);
-            Assert.False(Transitions(bus)[1].IsLive);
+            Assert.True(registry.IsLive("Twitch")); // sentinel state is live
+            var transitions = Transitions(bus);
+            Assert.Equal(3, transitions.Count);
+            Assert.All(transitions, e => Assert.Equal("Twitch", e.Platform));
+            Assert.True(transitions[0].IsLive);
+            Assert.False(transitions[1].IsLive);
+            Assert.True(transitions[2].IsLive); // sentinel
         }
         finally
         {
@@ -151,16 +163,26 @@ public class Wave17bStreamLiveTriggerTests
                 Source = "Kick", IsLive = false, Title = "Wave 17b test over (repeat)"
             });
 
+            // Sentinel (#397): toggle back to live and await it via the bounded
+            // poll before asserting the exact full sequence (see Twitch test).
+            await bus.PublishAsync(new KickStreamStatusEvent
+            {
+                Source = "Kick", IsLive = true, Title = "Wave 17b sentinel live"
+            });
+
             await WaitUntilAsync(
-                () => Transitions(bus).Count == 2,
+                () => Transitions(bus).Count >= 3,
                 TimeSpan.FromSeconds(10),
-                "exactly two Kick transition events (live + offline; offline repeat silent)",
+                "three Kick transition events (live + offline + sentinel live; offline repeat silent)",
                 () => $"{Transitions(bus).Count} transitions, IsLive(Kick)={registry.IsLive("Kick")}");
 
-            Assert.False(registry.IsLive("Kick"));
-            Assert.All(Transitions(bus), e => Assert.Equal("Kick", e.Platform));
-            Assert.True(Transitions(bus)[0].IsLive);
-            Assert.False(Transitions(bus)[1].IsLive);
+            Assert.True(registry.IsLive("Kick")); // sentinel state is live
+            var transitions = Transitions(bus);
+            Assert.Equal(3, transitions.Count);
+            Assert.All(transitions, e => Assert.Equal("Kick", e.Platform));
+            Assert.True(transitions[0].IsLive);
+            Assert.False(transitions[1].IsLive);
+            Assert.True(transitions[2].IsLive); // sentinel
         }
         finally
         {
@@ -194,7 +216,7 @@ public class Wave17bStreamLiveTriggerTests
                 Source = "YouTube", State = "Listening", Message = "still polling"
             });
             await WaitUntilAsync(
-                () => Transitions(bus).Count == 1,
+                () => Transitions(bus).Count >= 1,
                 TimeSpan.FromSeconds(10),
                 "one YouTube transition (Listening => live); the repeat Listening ping stays silent",
                 () => $"{Transitions(bus).Count} transitions, IsLive(YouTube)={registry.IsLive("YouTube")}");
@@ -211,15 +233,30 @@ public class Wave17bStreamLiveTriggerTests
                 Source = "YouTube", State = "ReauthRequired", Message = "sign-in needed"
             });
             await WaitUntilAsync(
-                () => Transitions(bus).Count == 2,
+                () => Transitions(bus).Count >= 2,
                 TimeSpan.FromSeconds(10),
                 "a second YouTube transition (non-Listening => offline); ReauthRequired repeat stays silent",
                 () => $"{Transitions(bus).Count} transitions, IsLive(YouTube)={registry.IsLive("YouTube")}");
 
-            Assert.False(registry.IsLive("YouTube"));
-            Assert.All(Transitions(bus), e => Assert.Equal("YouTube", e.Platform));
-            Assert.True(Transitions(bus)[0].IsLive);
-            Assert.False(Transitions(bus)[1].IsLive);
+            // Sentinel (#397): toggle back to Listening (live) and await it via
+            // the bounded poll, then assert the exact full sequence (see Twitch).
+            await bus.PublishAsync(new YouTubeLiveChatStateEvent
+            {
+                Source = "YouTube", State = "Listening", Message = "sentinel: polling again"
+            });
+            await WaitUntilAsync(
+                () => Transitions(bus).Count >= 3,
+                TimeSpan.FromSeconds(10),
+                "the sentinel YouTube transition (Listening => live again)",
+                () => $"{Transitions(bus).Count} transitions, IsLive(YouTube)={registry.IsLive("YouTube")}");
+
+            Assert.True(registry.IsLive("YouTube")); // sentinel state is live
+            var transitions = Transitions(bus);
+            Assert.Equal(3, transitions.Count);
+            Assert.All(transitions, e => Assert.Equal("YouTube", e.Platform));
+            Assert.True(transitions[0].IsLive);
+            Assert.False(transitions[1].IsLive);
+            Assert.True(transitions[2].IsLive); // sentinel
         }
         finally
         {
@@ -316,16 +353,36 @@ public class Wave17bStreamLiveTriggerTests
             IsLive = false
         });
         await WaitUntilAsync(
-            () => h.Twitch.SentMessages.Count == 2,
+            () => h.Twitch.SentMessages.Count >= 2,
             TimeSpan.FromSeconds(10),
             "the streamend-aliased workflow to fire after the offline transition",
             () => $"twitch sends={h.Twitch.SentMessages.Count}, executions={h.Data.WorkflowExecutions.Count}");
         Assert.Equal("done: streamoffline/False", h.Twitch.SentMessages[1]);
 
-        // Only the two Twitch sends happened — the Kick sender never saw a
-        // Twitch-context workflow, and each direction fired exactly once.
+        // Sentinel (#397): a second go-live transition must produce exactly
+        // one more Twitch send; awaiting it via the bounded poll before the
+        // exact-sequence assertion proves no late duplicate send from the
+        // offline transition lands after the Count==2 assertions above.
+        await h.Bus.PublishAsync(new StreamLiveChangedEvent
+        {
+            Source = "Twitch",
+            Platform = "Twitch",
+            IsLive = true
+        });
+        await WaitUntilAsync(
+            () => h.Twitch.SentMessages.Count >= 3 && h.Data.WorkflowExecutions.Count >= 3,
+            TimeSpan.FromSeconds(10),
+            "the sentinel go-live workflow to fire after the offline transition",
+            () => $"twitch sends={h.Twitch.SentMessages.Count}, executions={h.Data.WorkflowExecutions.Count}");
+
+        // Exactly the live/offline/sentinel-live sends happened, in order —
+        // the Kick sender never saw a Twitch-context workflow, and each
+        // direction fired exactly as many times as transitions were published.
+        Assert.Equal(
+            new[] { "live: streamlive/True", "done: streamoffline/False", "live: streamlive/True" },
+            h.Twitch.SentMessages);
         Assert.Empty(h.Kick.SentMessages);
-        Assert.Equal(2, h.Data.WorkflowExecutions.Count);
+        Assert.Equal(3, h.Data.WorkflowExecutions.Count);
     }
 
     // ==================================================================

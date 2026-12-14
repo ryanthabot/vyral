@@ -1,7 +1,6 @@
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
-using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -31,53 +30,6 @@ public class ObsWebSocketClientTests
         Assert.Equal(32, Convert.FromBase64String(actual).Length);
     }
 
-    // ---------- ObsWebSocketConfigReader ----------
-
-    [Fact]
-    public void ConfigReader_ReadsDocumentedKeys()
-    {
-        using var dir = new TempConfigDir();
-        File.WriteAllText(Path.Combine(dir.FullPath, "config.json"),
-            """{"server_enabled": true, "server_port": 4456, "server_password": "stream-secret", "alert_unknown_key": 1}""");
-
-        var config = ObsWebSocketConfigReader.Read(dir.FullPath);
-
-        Assert.NotNull(config);
-        Assert.Equal("stream-secret", config.Password);
-        Assert.Equal(4456, config.Port);
-        Assert.True(config.ServerEnabled);
-    }
-
-    [Fact]
-    public void ConfigReader_NoPassword_StillParsesWithDefaults()
-    {
-        using var dir = new TempConfigDir();
-        File.WriteAllText(Path.Combine(dir.FullPath, "config.json"), """{"server_enabled": false}""");
-
-        var config = ObsWebSocketConfigReader.Read(dir.FullPath);
-
-        Assert.NotNull(config);
-        Assert.Null(config.Password);
-        Assert.Equal(4455, config.Port);
-        Assert.False(config.ServerEnabled);
-    }
-
-    [Fact]
-    public void ConfigReader_MissingFile_ReturnsNull()
-    {
-        Assert.Null(ObsWebSocketConfigReader.Read(
-            Path.Combine(Path.GetTempPath(), "vyralbot-missing-" + Guid.NewGuid().ToString("N"))));
-    }
-
-    [Fact]
-    public void ConfigReader_CorruptJson_ReturnsNull()
-    {
-        using var dir = new TempConfigDir();
-        File.WriteAllText(Path.Combine(dir.FullPath, "config.json"), """{ "server_password": "x", """);
-
-        Assert.Null(ObsWebSocketConfigReader.Read(dir.FullPath));
-    }
-
     // ---------- ObsWebSocketClient (no network) ----------
 
     [Fact]
@@ -96,12 +48,17 @@ public class ObsWebSocketClientTests
     [Fact]
     public async Task Client_ConnectRefused_ThrowsFriendly()
     {
-        var deadPort = FreePort();
-        using var client = new ObsWebSocketClient("pw", deadPort);
+        // Issue #266: never probe-and-release a guessed port (another parallel
+        // test/server could claim it in the gap). Hold a port-0 listener for
+        // the whole test and reset every accepted connection — the client's
+        // upgrade fails immediately with the same WebSocketException a refused
+        // connect produces, on a real listener-assigned port.
+        using var deadEnd = new ConnectionResetListener();
+        using var client = new ObsWebSocketClient("pw", deadEnd.Port);
 
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => client.ConnectAsync());
         Assert.Contains("Could not reach OBS", ex.Message, StringComparison.Ordinal);
-        Assert.Contains(deadPort.ToString(), ex.Message, StringComparison.Ordinal);
+        Assert.Contains(deadEnd.Port.ToString(), ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -207,7 +164,7 @@ public class ObsWebSocketClientTests
     [Fact]
     public async Task Client_AutoReconnect_RetriesUntilFreshPasswordAccepted()
     {
-        using var server = new ResilientFakeObsServer("fresh-password", FreePort());
+        using var server = new ResilientFakeObsServer("fresh-password");
         server.Start();
 
         // The "stored token": stale at first, edited (in OBS settings) right
@@ -230,7 +187,7 @@ public class ObsWebSocketClientTests
     [Fact]
     public async Task Client_AutoReconnect_UserDisconnect_CancelsRetryLoop()
     {
-        using var server = new ResilientFakeObsServer("right-password", FreePort());
+        using var server = new ResilientFakeObsServer("right-password");
         server.Start();
         using var client = new ObsWebSocketClient("right-password", server.Port, autoReconnect: true);
         await client.ConnectAsync();
@@ -264,7 +221,7 @@ public class ObsWebSocketClientTests
     [Fact]
     public async Task Client_OversizedInboundMessage_Dropped_ConnectionSurvives()
     {
-        using var server = new ResilientFakeObsServer("right-password", FreePort());
+        using var server = new ResilientFakeObsServer("right-password");
         server.Start();
         using var client = new ObsWebSocketClient("right-password", server.Port);
         var statuses = new List<ObsRemoteStatus>();
@@ -303,24 +260,318 @@ public class ObsWebSocketClientTests
         return condition();
     }
 
-    private static int FreePort()
+    // ---------- loopback WebSocket wire helpers ----------
+    // The fake servers below bind a TcpListener on port 0 (issue #266: no
+    // probe-and-release — HttpListener cannot report an ephemeral port, so
+    // the upgrade + framing is done directly). TcpListener.Start() binds and
+    // listens synchronously before the constructor returns, so Port is the
+    // started signal: the OS is already accepting into the backlog while the
+    // accept loop runs. Frame format is RFC 6455: client frames are masked,
+    // server frames are not; fragmentation (FIN/opcode 0) is supported both
+    // ways because the huge-message test sends one message in 64 KiB pieces.
+
+    private const string WebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    private const int WireTextOpcode = 0x1;
+    private const int WireBinaryOpcode = 0x2;
+    private const int WireCloseOpcode = 0x8;
+    private const int WirePingOpcode = 0x9;
+    private const int WirePongOpcode = 0xA;
+
+    private static async Task<(TcpClient Client, NetworkStream Stream)> AcceptWebSocketConnectionAsync(TcpListener listener)
     {
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        try { return ((IPEndPoint)probe.LocalEndpoint).Port; }
-        finally { probe.Stop(); }
+        var client = await listener.AcceptTcpClientAsync();
+        var stream = client.GetStream();
+
+        // Read the HTTP upgrade request up to the blank line. The client sends
+        // no frames before the 101 response, so nothing past the headers can
+        // be over-read here.
+        var headerBytes = new List<byte>(4096);
+        var one = new byte[1];
+        while (headerBytes.Count <= 16384)
+        {
+            var read = await stream.ReadAsync(one);
+            if (read == 0)
+            {
+                throw new IOException("WebSocket upgrade request closed before the headers completed.");
+            }
+            headerBytes.Add(one[0]);
+            var n = headerBytes.Count;
+            if (n >= 4
+                && headerBytes[n - 4] == (byte)'\r' && headerBytes[n - 3] == (byte)'\n'
+                && headerBytes[n - 2] == (byte)'\r' && headerBytes[n - 1] == (byte)'\n')
+            {
+                break;
+            }
+        }
+
+        string? key = null;
+        foreach (var line in Encoding.ASCII.GetString(headerBytes.ToArray()).Split("\r\n"))
+        {
+            if (line.StartsWith("Sec-WebSocket-Key:", StringComparison.OrdinalIgnoreCase))
+            {
+                key = line["Sec-WebSocket-Key:".Length..].Trim();
+            }
+        }
+        if (string.IsNullOrEmpty(key))
+        {
+            throw new IOException("WebSocket upgrade request carried no Sec-WebSocket-Key.");
+        }
+
+        var accept = Convert.ToBase64String(
+            SHA1.HashData(Encoding.ASCII.GetBytes(key + WebSocketGuid)));
+        var response = Encoding.ASCII.GetBytes(
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            + "Upgrade: websocket\r\n"
+            + "Connection: Upgrade\r\n"
+            + $"Sec-WebSocket-Accept: {accept}\r\n"
+            + "\r\n");
+        await stream.WriteAsync(response);
+        await stream.FlushAsync();
+        return (client, stream);
     }
 
-    private sealed class TempConfigDir : IDisposable
+    private static async Task<bool> ReadExactAsync(NetworkStream stream, Memory<byte> buffer)
     {
-        public string FullPath { get; } = Directory.CreateTempSubdirectory("vyralbot-obs-ws-").FullName;
+        var offset = 0;
+        while (offset < buffer.Length)
+        {
+            var read = await stream.ReadAsync(buffer[offset..]);
+            if (read == 0)
+            {
+                return false;
+            }
+            offset += read;
+        }
+        return true;
+    }
 
-        public void Dispose() => Directory.Delete(FullPath, recursive: true);
+    /// <summary>Caller must hold <paramref name="sendLock"/> — frames must never interleave on the wire.</summary>
+    private static async Task WriteWireFrameAsync(NetworkStream stream, int opcode, ReadOnlyMemory<byte> payload, bool fin)
+    {
+        Span<byte> header = stackalloc byte[10];
+        var headerLength = 2;
+        header[0] = (byte)((fin ? 0x80 : 0x00) | opcode);
+        if (payload.Length < 126)
+        {
+            header[1] = (byte)payload.Length;
+        }
+        else if (payload.Length <= 65_535)
+        {
+            header[1] = 126;
+            header[2] = (byte)(payload.Length >> 8);
+            header[3] = (byte)payload.Length;
+            headerLength = 4;
+        }
+        else
+        {
+            header[1] = 127;
+            var length = (long)payload.Length;
+            for (var i = 0; i < 8; i++)
+            {
+                header[2 + i] = (byte)(length >> (56 - 8 * i));
+            }
+            headerLength = 10;
+        }
+
+        await stream.WriteAsync(header[..headerLength].ToArray());
+        if (payload.Length > 0)
+        {
+            await stream.WriteAsync(payload);
+        }
+        await stream.FlushAsync();
+    }
+
+    private static async Task SendWireTextAsync(NetworkStream stream, SemaphoreSlim sendLock, string json)
+    {
+        await sendLock.WaitAsync();
+        try
+        {
+            await WriteWireFrameAsync(stream, WireTextOpcode, Encoding.UTF8.GetBytes(json), fin: true);
+        }
+        catch (Exception)
+        {
+            // test double — client already gone
+        }
+        finally
+        {
+            sendLock.Release();
+        }
+    }
+
+    private static async Task SendWireCloseAsync(NetworkStream stream, SemaphoreSlim sendLock, int statusCode, string reason)
+    {
+        var reasonBytes = Encoding.UTF8.GetBytes(reason);
+        var payload = new byte[2 + reasonBytes.Length];
+        payload[0] = (byte)(statusCode >> 8);
+        payload[1] = (byte)statusCode;
+        reasonBytes.CopyTo(payload, 2);
+
+        await sendLock.WaitAsync();
+        try
+        {
+            await WriteWireFrameAsync(stream, WireCloseOpcode, payload, fin: true);
+        }
+        catch (Exception)
+        {
+            // test double — client already gone
+        }
+        finally
+        {
+            sendLock.Release();
+        }
     }
 
     /// <summary>
-    /// Minimal obs-websocket 5 lookalike over HttpListener: Hello with fixed
-    /// salt/challenge, Identified (or a 4009 close), and pluggable request answers.
+    /// Reads one complete data message (reassembling fragments), answering
+    /// pings with pongs. Returns null when the peer closes or the stream ends.
+    /// </summary>
+    private static async Task<string?> ReadWireMessageAsync(NetworkStream stream, SemaphoreSlim sendLock)
+    {
+        using var message = new MemoryStream();
+        var header = new byte[2];
+        while (true)
+        {
+            if (!await ReadExactAsync(stream, header))
+            {
+                return null;
+            }
+
+            var fin = (header[0] & 0x80) != 0;
+            var opcode = header[0] & 0x0F;
+            var masked = (header[1] & 0x80) != 0;
+            long length = header[1] & 0x7F;
+            if (length == 126)
+            {
+                var ext = new byte[2];
+                if (!await ReadExactAsync(stream, ext)) return null;
+                length = (ext[0] << 8) | ext[1];
+            }
+            else if (length == 127)
+            {
+                var ext = new byte[8];
+                if (!await ReadExactAsync(stream, ext)) return null;
+                length = 0;
+                foreach (var b in ext)
+                {
+                    length = (length << 8) | b;
+                }
+            }
+
+            byte[]? maskKey = null;
+            if (masked)
+            {
+                maskKey = new byte[4];
+                if (!await ReadExactAsync(stream, maskKey)) return null;
+            }
+
+            if (length > 64 * 1024 * 1024)
+            {
+                return null; // test double — refuse an absurd frame rather than allocate for it
+            }
+
+            var payload = new byte[length];
+            if (length > 0 && !await ReadExactAsync(stream, payload))
+            {
+                return null;
+            }
+            if (maskKey is not null)
+            {
+                for (var i = 0; i < payload.Length; i++)
+                {
+                    payload[i] ^= maskKey[i % 4];
+                }
+            }
+
+            switch (opcode)
+            {
+                case WireCloseOpcode:
+                    return null;
+                case WirePingOpcode:
+                    await sendLock.WaitAsync();
+                    try
+                    {
+                        await WriteWireFrameAsync(stream, WirePongOpcode, payload, fin: true);
+                    }
+                    catch (Exception)
+                    {
+                        return null; // test double — client already gone
+                    }
+                    finally
+                    {
+                        sendLock.Release();
+                    }
+                    continue;
+                case WirePongOpcode:
+                    continue;
+                case 0x0: // continuation
+                case WireTextOpcode:
+                case WireBinaryOpcode:
+                    message.Write(payload, 0, payload.Length);
+                    if (fin)
+                    {
+                        return Encoding.UTF8.GetString(message.ToArray());
+                    }
+                    continue;
+                default:
+                    return null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Held port-0 listener that resets every accepted connection. Stands in
+    /// for "nothing useful listening on this port" without ever releasing the
+    /// port: the listener owns it from construction to disposal, so a parallel
+    /// test can never claim it in a probe-and-release gap.
+    /// </summary>
+    private sealed class ConnectionResetListener : IDisposable
+    {
+        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+
+        public ConnectionResetListener()
+        {
+            listener.Start();
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            _ = Task.Run(AcceptLoopAsync);
+        }
+
+        public int Port { get; }
+
+        private async Task AcceptLoopAsync()
+        {
+            while (true)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await listener.AcceptTcpClientAsync();
+                }
+                catch (Exception)
+                {
+                    return; // listener stopped — test teardown
+                }
+
+                try
+                {
+                    // Linger disabled + close = RST: the client's upgrade fails
+                    // immediately instead of hanging on a silent socket.
+                    client.Client.LingerState = new LingerOption(false, 0);
+                }
+                catch (Exception)
+                {
+                    // already gone — close below still applies
+                }
+                client.Close();
+            }
+        }
+
+        public void Dispose() => listener.Stop();
+    }
+
+    /// <summary>
+    /// Minimal obs-websocket 5 lookalike over a port-0 TcpListener: Hello with
+    /// fixed salt/challenge, Identified (or a 4009 close), and pluggable
+    /// request answers.
     /// </summary>
     private sealed class FakeObsServer : IDisposable
     {
@@ -328,29 +579,18 @@ public class ObsWebSocketClientTests
         public const string Challenge = "+IxJeJTabZvYTVp6HmLNfqQ0uYqKT3V4y5ZBcUjq1Mw=";
 
         private readonly SemaphoreSlim sendLock = new(1, 1);
-        private readonly HttpListener listener = new();
-        private WebSocket? socket;
+        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+        private TcpClient? client;
+        private NetworkStream? stream;
 
         public FakeObsServer(bool rejectIdentify = false)
         {
             RejectIdentify = rejectIdentify;
-            for (var attempt = 0; attempt < 5; attempt++)
-            {
-                var candidate = FreePort();
-                try
-                {
-                    listener.Prefixes.Add($"http://localhost:{candidate}/");
-                    listener.Start();
-                    Port = candidate;
-                    return;
-                }
-                catch (HttpListenerException)
-                {
-                    listener.Close();
-                    listener = new HttpListener();
-                }
-            }
-            throw new InvalidOperationException("Could not start the loopback OBS test listener.");
+            // Port 0: the OS assigns a free ephemeral port atomically at bind
+            // time and Start() returns only once listening — no
+            // probe-and-release window, no retry loop.
+            listener.Start();
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
         }
 
         public bool RejectIdentify { get; }
@@ -390,16 +630,16 @@ public class ObsWebSocketClientTests
         {
             try
             {
-                var http = await listener.GetContextAsync();
-                socket = (await http.AcceptWebSocketAsync(null)).WebSocket;
+                (client, stream) = await AcceptWebSocketConnectionAsync(listener);
+                var wire = stream;
 
                 // obs-websocket always opens with Hello carrying the auth challenge.
-                await SendAsync("{\"op\":0,\"d\":{\"obsWebSocketVersion\":\"5.4.2-test\",\"rpcVersion\":1,\"authentication\":{\"challenge\":\""
+                await SendWireTextAsync(wire, sendLock, "{\"op\":0,\"d\":{\"obsWebSocketVersion\":\"5.4.2-test\",\"rpcVersion\":1,\"authentication\":{\"challenge\":\""
                     + Challenge + "\",\"salt\":\"" + Salt + "\"}}}");
 
-                while (socket.State == WebSocketState.Open)
+                while (true)
                 {
-                    var message = await ReceiveAsync(socket);
+                    var message = await ReadWireMessageAsync(wire, sendLock);
                     if (message is null) break;
                     lock (received) received.Add(message);
 
@@ -409,16 +649,16 @@ public class ObsWebSocketClientTests
                     {
                         if (RejectIdentify)
                         {
-                            await socket.CloseOutputAsync((WebSocketCloseStatus)4009, "Invalid authentication", CancellationToken.None);
+                            await SendWireCloseAsync(wire, sendLock, 4009, "Invalid authentication");
                             break;
                         }
-                        await SendAsync("""{"op":2,"d":{"negotiatedRpcVersion":1}}""");
+                        await SendWireTextAsync(wire, sendLock, """{"op":2,"d":{"negotiatedRpcVersion":1}}""");
                     }
                     else if (op == 6)
                     {
                         var d = doc.RootElement.GetProperty("d");
                         var response = Responder(d.GetProperty("requestType").GetString()!, d.GetProperty("requestId").GetString()!);
-                        if (response is not null) await SendAsync(response);
+                        if (response is not null) await SendWireTextAsync(wire, sendLock, response);
                     }
                 }
             }
@@ -430,41 +670,16 @@ public class ObsWebSocketClientTests
 
         private async Task SendAsync(string json)
         {
-            var ws = socket;
-            if (ws is null) return;
-            var bytes = Encoding.UTF8.GetBytes(json);
-            await sendLock.WaitAsync();
-            try
-            {
-                await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
-            }
-            catch
-            {
-                // test double — client already gone
-            }
-            finally
-            {
-                sendLock.Release();
-            }
-        }
-
-        private static async Task<string?> ReceiveAsync(WebSocket ws)
-        {
-            var buffer = new byte[16 * 1024];
-            using var message = new MemoryStream();
-            while (true)
-            {
-                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
-                if (result.MessageType == WebSocketMessageType.Close) return null;
-                message.Write(buffer, 0, result.Count);
-                if (result.EndOfMessage) return Encoding.UTF8.GetString(message.ToArray());
-            }
+            var wire = stream;
+            if (wire is null) return;
+            await SendWireTextAsync(wire, sendLock, json);
         }
 
         public void Dispose()
         {
-            try { socket?.Abort(); } catch { /* already gone */ }
-            try { listener.Close(); } catch { /* already gone */ }
+            try { stream?.Dispose(); } catch { /* already gone */ }
+            try { client?.Close(); } catch { /* already gone */ }
+            try { listener.Stop(); } catch { /* already gone */ }
         }
     }
 
@@ -476,17 +691,18 @@ public class ObsWebSocketClientTests
     /// </summary>
     private sealed class ResilientFakeObsServer : IDisposable
     {
-        private readonly HttpListener listener = new();
+        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
         private readonly SemaphoreSlim sendLock = new(1, 1);
-        private WebSocket? socket;
+        private TcpClient? client;
+        private NetworkStream? stream;
         private int connectionCount;
 
-        public ResilientFakeObsServer(string expectedPassword, int port)
+        public ResilientFakeObsServer(string expectedPassword)
         {
             ExpectedPassword = expectedPassword;
-            listener.Prefixes.Add($"http://localhost:{port}/");
+            // Port 0: listener-assigned ephemeral port, held until Dispose.
             listener.Start();
-            Port = port;
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
         }
 
         public string ExpectedPassword { get; set; }
@@ -499,7 +715,7 @@ public class ObsWebSocketClientTests
 
         public void KillCurrentConnection()
         {
-            try { socket?.Abort(); } catch { /* already gone */ }
+            try { client?.Close(); } catch { /* already gone */ }
         }
 
         public void SendEvent(string json) => _ = SendAsync(json);
@@ -507,8 +723,9 @@ public class ObsWebSocketClientTests
         /// <summary>One huge invalid-JSON message of <paramref name="totalBytes"/>, split into 64 KiB frames.</summary>
         public async Task SendHugeMessageAsync(int totalBytes)
         {
-            var ws = socket;
-            if (ws is null || ws.State != WebSocketState.Open)
+            var wire = stream;
+            var current = client;
+            if (wire is null || current is null || !current.Connected)
             {
                 throw new InvalidOperationException("No connection to flood.");
             }
@@ -524,7 +741,8 @@ public class ObsWebSocketClientTests
                 {
                     var n = Math.Min(chunk.Length, totalBytes - sent);
                     var last = sent + n >= totalBytes;
-                    await ws.SendAsync(new ArraySegment<byte>(chunk, 0, n), WebSocketMessageType.Text, last, CancellationToken.None);
+                    var opcode = sent == 0 ? WireTextOpcode : 0x0; // continuation after the first fragment
+                    await WriteWireFrameAsync(wire, opcode, new ReadOnlyMemory<byte>(chunk, 0, n), fin: last);
                     sent += n;
                 }
             }
@@ -538,10 +756,11 @@ public class ObsWebSocketClientTests
         {
             while (true)
             {
-                HttpListenerContext http;
+                TcpClient accepted;
+                NetworkStream wire;
                 try
                 {
-                    http = await listener.GetContextAsync();
+                    (accepted, wire) = await AcceptWebSocketConnectionAsync(listener);
                 }
                 catch (Exception)
                 {
@@ -550,9 +769,8 @@ public class ObsWebSocketClientTests
 
                 try
                 {
-                    var ws = (await http.AcceptWebSocketAsync(null)).WebSocket;
                     Interlocked.Increment(ref connectionCount);
-                    await ServeConnectionAsync(ws);
+                    await ServeConnectionAsync(accepted, wire);
                 }
                 catch (Exception)
                 {
@@ -561,101 +779,86 @@ public class ObsWebSocketClientTests
             }
         }
 
-        private async Task ServeConnectionAsync(WebSocket ws)
+        private async Task ServeConnectionAsync(TcpClient accepted, NetworkStream wire)
         {
-            socket = ws;
-            var hello = "{\"op\":0,\"d\":{\"obsWebSocketVersion\":\"5.4.2-test\",\"rpcVersion\":1,\"authentication\":{\"challenge\":\""
-                + FakeObsServer.Challenge + "\",\"salt\":\"" + FakeObsServer.Salt + "\"}}}";
-            await SendAsync(hello);
-
-            var buffer = new byte[16 * 1024];
-            while (ws.State == WebSocketState.Open)
+            client = accepted;
+            stream = wire;
+            try
             {
-                string? message;
-                try
-                {
-                    message = await ReceiveAsync(ws, buffer);
-                }
-                catch (Exception)
-                {
-                    return; // aborted mid-read
-                }
+                var hello = "{\"op\":0,\"d\":{\"obsWebSocketVersion\":\"5.4.2-test\",\"rpcVersion\":1,\"authentication\":{\"challenge\":\""
+                    + FakeObsServer.Challenge + "\",\"salt\":\"" + FakeObsServer.Salt + "\"}}}";
+                await SendWireTextAsync(wire, sendLock, hello);
 
-                if (message is null)
+                while (true)
                 {
-                    return;
-                }
-
-                using var doc = JsonDocument.Parse(message);
-                var op = doc.RootElement.GetProperty("op").GetInt32();
-                if (op == 1)
-                {
-                    var auth = doc.RootElement.GetProperty("d").GetProperty("authentication").GetString();
-                    var expected = ObsWebSocketAuth.ComputeAuthentication(ExpectedPassword, FakeObsServer.Salt, FakeObsServer.Challenge);
-                    if (!string.Equals(auth, expected, StringComparison.Ordinal))
+                    string? message;
+                    try
                     {
-                        await ws.CloseOutputAsync((WebSocketCloseStatus)4009, "Invalid authentication", CancellationToken.None);
+                        message = await ReadWireMessageAsync(wire, sendLock);
+                    }
+                    catch (Exception)
+                    {
+                        return; // aborted mid-read
+                    }
+
+                    if (message is null)
+                    {
                         return;
                     }
 
-                    await SendAsync("{\"op\":2,\"d\":{\"negotiatedRpcVersion\":1}}");
-                }
-                else if (op == 6)
-                {
-                    var d = doc.RootElement.GetProperty("d");
-                    var requestType = d.GetProperty("requestType").GetString()!;
-                    var requestId = d.GetProperty("requestId").GetString()!;
-                    var responseData = requestType switch
+                    using var doc = JsonDocument.Parse(message);
+                    var op = doc.RootElement.GetProperty("op").GetInt32();
+                    if (op == 1)
                     {
-                        "GetCurrentProgramScene" => "{\"currentProgramSceneName\":\"Game\"}",
-                        "GetStreamStatus" => "{\"outputActive\":true}",
-                        _ => "{}",
-                    };
-                    await SendAsync(FakeObsServer.Success(requestId, responseData));
+                        var auth = doc.RootElement.GetProperty("d").GetProperty("authentication").GetString();
+                        var expected = ObsWebSocketAuth.ComputeAuthentication(ExpectedPassword, FakeObsServer.Salt, FakeObsServer.Challenge);
+                        if (!string.Equals(auth, expected, StringComparison.Ordinal))
+                        {
+                            await SendWireCloseAsync(wire, sendLock, 4009, "Invalid authentication");
+                            return;
+                        }
+
+                        await SendWireTextAsync(wire, sendLock, "{\"op\":2,\"d\":{\"negotiatedRpcVersion\":1}}");
+                    }
+                    else if (op == 6)
+                    {
+                        var d = doc.RootElement.GetProperty("d");
+                        var requestType = d.GetProperty("requestType").GetString()!;
+                        var requestId = d.GetProperty("requestId").GetString()!;
+                        var responseData = requestType switch
+                        {
+                            "GetCurrentProgramScene" => "{\"currentProgramSceneName\":\"Game\"}",
+                            "GetStreamStatus" => "{\"outputActive\":true}",
+                            _ => "{}",
+                        };
+                        await SendWireTextAsync(wire, sendLock, FakeObsServer.Success(requestId, responseData));
+                    }
+                }
+            }
+            finally
+            {
+                try { wire.Dispose(); } catch { /* already gone */ }
+                try { accepted.Close(); } catch { /* already gone */ }
+                if (ReferenceEquals(client, accepted))
+                {
+                    client = null;
+                    stream = null;
                 }
             }
         }
 
         private async Task SendAsync(string json)
         {
-            var ws = socket;
-            if (ws is null || ws.State != WebSocketState.Open)
-            {
-                return;
-            }
-
-            var bytes = Encoding.UTF8.GetBytes(json);
-            await sendLock.WaitAsync();
-            try
-            {
-                await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
-            }
-            catch (Exception)
-            {
-                // client already gone
-            }
-            finally
-            {
-                sendLock.Release();
-            }
-        }
-
-        private static async Task<string?> ReceiveAsync(WebSocket ws, byte[] buffer)
-        {
-            using var message = new MemoryStream();
-            while (true)
-            {
-                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
-                if (result.MessageType == WebSocketMessageType.Close) return null;
-                message.Write(buffer, 0, result.Count);
-                if (result.EndOfMessage) return Encoding.UTF8.GetString(message.ToArray());
-            }
+            var wire = stream;
+            if (wire is null) return;
+            await SendWireTextAsync(wire, sendLock, json);
         }
 
         public void Dispose()
         {
-            try { socket?.Abort(); } catch { /* already gone */ }
-            try { listener.Close(); } catch { /* already gone */ }
+            try { stream?.Dispose(); } catch { /* already gone */ }
+            try { client?.Close(); } catch { /* already gone */ }
+            try { listener.Stop(); } catch { /* already gone */ }
         }
     }
 }

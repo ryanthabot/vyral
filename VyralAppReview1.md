@@ -15,7 +15,7 @@ All paths relative to `C:\Users\user\OneDrive\Desktop\VyralBot\VyralBot\`.
   - Single-instance guard via named `Mutex` `"VyralBot_SingleInstance_Mutex"` (App.xaml.cs:59) — second instance shows a MessageBox and exits.
   - Serilog configured: console + rolling daily file `logs/vyralbot-.txt` under the exe dir, 7 days retained (App.xaml.cs:72-79).
   - `GCSettings.LatencyMode = SustainedLowLatency` (perf "TIER 4" optimization, App.xaml.cs:85).
-  - `WebView2EnvironmentManager.Instance.PreWarmAsync()` pre-warms WebView2 on a background thread ("TIER 2" optimization, App.xaml.cs:91).
+  - WebView2 is not prewarmed at startup: the former background prewarm call was removed (#46, PR #50) because no view consumed the prewarmed environment — each WebView2 view creates its own `CoreWebView2Environment` on demand.
   - Generic Host built with full DI: all services (EventBus, TriggerEngine, currency, giveaways, polls, watchtime, Twitch/Kick/YouTube integrations, WebhookCoordinatorService, NgrokService, etc.) + all ViewModels registered as SINGLETONS "to prevent memory leaks from duplicate instances" (App.xaml.cs:185-224). Views registered transient. `MainWindow` singleton.
 - `OnStartup` (App.xaml.cs:254-383), in order:
   1. Kills leftover `msedgewebview2` processes (~135 MB claimed) and deletes `%TEMP%\VyralBot_WebView2_Temp` cache (App.xaml.cs:258-294).

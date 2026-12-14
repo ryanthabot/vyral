@@ -19,7 +19,9 @@ consumed by an `await foreach` worker loop (same pattern as `EventBus`):
   unavailable and requests are skipped without retry spam.
 - `StopSpeaking()` drains the queue and calls `SpeechSynthesizer.Stop()` on the
   in-flight prompt. `Dispose()` (app shutdown) does the same and completes the
-  channel; nothing is awaited/blocking on shutdown.
+  channel; nothing is awaited/blocking on shutdown. It also disposes the
+  shutdown CTS (`_shutdownCts`) on worker completion without waiting, exactly
+  once (#156, mirroring the #115 YouTube fix).
 - No `.Result`/`.Wait()`, no unbounded thread spawn.
 
 ## Settings (IDataService Configs keys, category `Tts`)

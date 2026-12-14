@@ -35,6 +35,7 @@ public partial class MainViewModel : ViewModelBase
     private readonly IEventBus _eventBus;
     private Guid? _navigateToPageSubscriptionId;
     private Guid? _platformConnectionSubscriptionId;
+    private Guid? _profileSwitchedSubscriptionId;
     private IServiceScope? _platformsScope;
     private PlatformsViewModel? _platformsViewModel;
     private IServiceScope? _chatScope;
@@ -199,15 +200,16 @@ public partial class MainViewModel : ViewModelBase
         _logger.LogInformation("MainViewModel initialized");
 
         // Subscribe to embedded-surface navigation requests (chat quick-actions, etc.)
-        // SubscribeAsync completes synchronously, so the id can be captured for Cleanup.
-        _navigateToPageSubscriptionId = eventBus.SubscribeAsync<NavigateToPageEvent>(OnNavigateToPageEventAsync).GetAwaiter().GetResult();
+        // Synchronous Subscribe: the id is captured directly for Cleanup without
+        // blocking this constructor on SubscribeAsync (sync-over-async).
+        _navigateToPageSubscriptionId = eventBus.Subscribe<NavigateToPageEvent>(OnNavigateToPageEventAsync);
 
         // Sidebar platform-connection flags must track connects/disconnects no matter
         // which page is visible (previously they only refreshed when visiting Connections).
-        _platformConnectionSubscriptionId = eventBus.SubscribeAsync<PlatformConnectionChangedEvent>(OnPlatformConnectionChangedAsync).GetAwaiter().GetResult();
+        _platformConnectionSubscriptionId = eventBus.Subscribe<PlatformConnectionChangedEvent>(OnPlatformConnectionChangedAsync);
 
         // Subscribe to profile switched events
-        eventBus.SubscribeAsync<ProfileSwitchedEvent>(async e =>
+        _profileSwitchedSubscriptionId = eventBus.Subscribe<ProfileSwitchedEvent>(async e =>
         {
             _logger.LogInformation("Profile switched event received: {OldProfile} -> {NewProfile}", e.OldProfileName, e.NewProfileName);
 
@@ -340,6 +342,12 @@ public partial class MainViewModel : ViewModelBase
         {
             _eventBus.Unsubscribe(connectionId);
             _platformConnectionSubscriptionId = null;
+        }
+
+        if (_profileSwitchedSubscriptionId is { } profileSwitchedId)
+        {
+            _eventBus.Unsubscribe(profileSwitchedId);
+            _profileSwitchedSubscriptionId = null;
         }
     }
 
@@ -1167,21 +1175,6 @@ public partial class MainViewModel : ViewModelBase
     }
 
     [RelayCommand]
-    private void NavigateToTriggers()
-    {
-        _logger.LogInformation("User clicked: Navigate to Triggers");
-
-        // Check if setup is in progress and prompt user
-        if (!CheckSetupInProgress(out _))
-        {
-            return; // User cancelled navigation
-        }
-
-        // TODO: Navigate to triggers
-        Title = "Vyral - Triggers";
-    }
-
-    [RelayCommand]
     private async Task NavigateToChatAsync()
     {
         _logger.LogInformation("User clicked: Navigate to Chat");
@@ -1322,21 +1315,6 @@ public partial class MainViewModel : ViewModelBase
             _logger.LogError(ex, "Error navigating to automation");
             System.Diagnostics.Debug.WriteLine($"Error navigating to automation: {ex}");
         }
-    }
-
-    [RelayCommand]
-    private void NavigateToActions()
-    {
-        _logger.LogInformation("User clicked: Navigate to Actions");
-
-        // Check if setup is in progress and prompt user
-        if (!CheckSetupInProgress(out _))
-        {
-            return; // User cancelled navigation
-        }
-
-        // TODO: Navigate to actions
-        Title = "Vyral - Actions";
     }
 
     [RelayCommand]
@@ -2668,6 +2646,11 @@ public partial class MainViewModel : ViewModelBase
         // Dispose Chat Hub (hub page, re-initializes each time)
         if (_chatHubViewModel != null && _chatHubViewModel != excludeViewModel)
         {
+            // Singleton trap as with OBS/Restream below: the scope holds a
+            // singleton, so its Dispose never runs the VM's — dispose
+            // explicitly or the PlatformConnectionChangedEvent handler
+            // (#171) stays subscribed after navigating away.
+            _chatHubViewModel.Dispose();
             _chatHubScope?.Dispose();
             _chatHubScope = null;
             _chatHubViewModel = null;

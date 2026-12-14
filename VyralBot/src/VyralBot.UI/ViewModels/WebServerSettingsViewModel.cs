@@ -3,6 +3,7 @@ using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
+using System.IO;
 using System.Net.Http;
 using System.Windows;
 using VyralBot.Api.Services;
@@ -170,34 +171,28 @@ public partial class WebServerSettingsViewModel : ViewModelBase
     {
         try
         {
-            var process = await _processManager.StartProcessAsync(new ProcessStartInfo
-            {
-                FileName = "ngrok",
-                Arguments = "version",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true
-            });
-
-            // Same bounded 5s budget the previous WaitForExit(5000) gave us;
-            // a timed-out check reports "not installed" and the (tracked)
-            // process cleans itself up when ngrok eventually exits.
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            try
-            {
-                await process.WaitForExitAsync(timeout.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                return false;
-            }
-
-            return process.ExitCode == 0;
+            var stdout = await ProbeNgrokVersionAsync().ConfigureAwait(false);
+            return NgrokVersionProbe.ContainsVersionSignal(stdout);
         }
         catch
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Runs `ngrok version` through the tracked ProcessManager via the
+    /// single shared <see cref="NgrokVersionProbe"/> (issue #152: the probe
+    /// implementation is no longer duplicated here) and returns the
+    /// captured stdout, or null when ngrok is missing or the probe itself
+    /// hangs past its 5s budget. Installed detection by callers is the
+    /// stdout version line — the same signal the shared helper uses —
+    /// never a post-exit read on the disposed Process (issue #104).
+    /// </summary>
+    private async Task<string?> ProbeNgrokVersionAsync()
+    {
+        var result = await NgrokVersionProbe.ProbeAsync(_processManager).ConfigureAwait(false);
+        return result.Stdout;
     }
 
     [RelayCommand]
@@ -367,23 +362,13 @@ public partial class WebServerSettingsViewModel : ViewModelBase
         {
             _logger.LogInformation("Testing ngrok installation");
 
-            var processInfo = new System.Diagnostics.ProcessStartInfo
+            // ProbeNgrokVersionAsync captures stdout before the wait and
+            // bounds the whole probe at 5s; the ProcessManager disposes the
+            // Process on exit, so no state is read from it afterwards (#104).
+            var stdout = await ProbeNgrokVersionAsync();
+            if (NgrokVersionProbe.ContainsVersionSignal(stdout))
             {
-                FileName = "ngrok",
-                Arguments = "version",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-
-            // ProcessManager tracks the process and disposes it once it exits.
-            var process = await _processManager.StartProcessAsync(processInfo);
-            await process.WaitForExitAsync();
-            if (process.ExitCode == 0)
-            {
-                var version = await process.StandardOutput.ReadToEndAsync();
-                Status = $"✓ Ngrok installed: {version.Trim()}";
+                Status = $"✓ Ngrok installed: {stdout.Trim()}";
             }
             else
             {
@@ -422,13 +407,23 @@ public partial class WebServerSettingsViewModel : ViewModelBase
     [RelayCommand]
     private async Task OpenPublicUrlAsync()
     {
-        if (!string.IsNullOrEmpty(PublicUrl))
+        // Gated on the local server running, not on a tunnel URL existing
+        // (issue #166): the health check below targets the loopback URL
+        // directly, so it works with no tunnel up — and with the server
+        // stopped it must not fire a doomed navigation.
+        if (IsRunning)
         {
             try
             {
+                // TEST HEALTH targets the loopback health endpoint directly:
+                // /webhooks/health is loopback-only since the tunnel host gate
+                // (issue #86) — the public tunnel hostname may only reach
+                // /webhooks/kick and /api, so opening it via the tunnel would
+                // just show the gate's 403.
+                var healthPort = Port > 0 ? Port : 5000;
                 var psi = new System.Diagnostics.ProcessStartInfo
                 {
-                    FileName = $"{PublicUrl}/webhooks/health",
+                    FileName = $"http://localhost:{healthPort}/webhooks/health",
                     UseShellExecute = true
                 };
                 await _processManager.StartProcessAsync(psi);

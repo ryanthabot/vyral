@@ -210,14 +210,15 @@
                                 </Style>
                             </Ellipse.Style>
                         </Ellipse>
-                        <TextBlock VerticalAlignment="Center" FontSize="12">
+                        <!-- Live status text (Connected / Configured — not connected /
+                             Error — not connected / Not connected / Coming Soon),
+                             resolved in ChatHubViewModel from live service state -->
+                        <TextBlock Text="{Binding CurrentPlatformStatus}" VerticalAlignment="Center" FontSize="12">
                             <TextBlock.Style>
                                 <Style TargetType="TextBlock">
-                                    <Setter Property="Text" Value="Not Connected"/>
                                     <Setter Property="Foreground" Value="{DynamicResource ErrorBrush}"/>
                                     <Style.Triggers>
                                         <DataTrigger Binding="{Binding IsCurrentPlatformConnected}" Value="True">
-                                            <Setter Property="Text" Value="Connected"/>
                                             <Setter Property="Foreground" Value="{DynamicResource SuccessBrush}"/>
                                         </DataTrigger>
                                     </Style.Triggers>

@@ -78,7 +78,7 @@ Both support-row commands read their URL from the `Configs` table at click time;
 
 ### DashboardViewModel owns the strip + Quick actions state
 
-[DashboardViewModel.cs](../../src/VyralBot.UI/ViewModels/DashboardViewModel.cs) carries the old counter placeholders (`ActiveTriggerCount` / `TotalActionCount` / `ConnectedPlatformCount` / `Status` — still unbound) plus everything the strip and bar need:
+[DashboardViewModel.cs](../../src/VyralBot.UI/ViewModels/DashboardViewModel.cs) carries everything the strip and bar need (plus the unbound `Status` label):
 
 - **Get started state** — `IsGettingStartedDismissed`, loaded from `ui-settings.json` in the constructor and persisted by `DismissGettingStartedCommand` (which reloads preferences fresh before saving so a dismiss never clobbers theme prefs saved elsewhere in the session).
 - **Quick-action availability** — `CanQuickTwitch`, `CanQuickReplay`, `CanQuickRestream`, `CanQuickTts`. Every quick-action service dependency is **nullable in the constructor**: a missing DI registration disables the matching button instead of breaking Home. `CanQuickReplay` needs *both* `ObsOutputService` and `ObsEngine`; `CanQuickRestream` needs *all four* of `RestreamEngine` + `RestreamFfmpegLocator` + `IDataService` + `IProfileService`; clip/ad-break ride `CanQuickTwitch`; the TTS toggle rides `CanQuickTts`.
@@ -147,6 +147,5 @@ The page itself persists **one thing**: the Get started strip's dismissal (`Home
 
 **Dead or stubbed** — full list in the [known issues ledger](../reference/known-issues.md):
 
-- **The old counter placeholders remain unbound** — `ActiveTriggerCount`/`TotalActionCount`/`ConnectedPlatformCount`/`Status` are still zeroed placeholders; a future overview widget would bind them.
 - **Integrations page is a placeholder** — every third-party bot listed is "Coming soon".
 - The "Chat" card goes to the **Chat Hub** (settings), not the chat feed — arguably surprising naming, though the behavior is intentional.

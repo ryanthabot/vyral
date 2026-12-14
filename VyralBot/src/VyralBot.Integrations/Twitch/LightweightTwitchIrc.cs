@@ -78,39 +78,80 @@ public sealed class LightweightTwitchIrc : IDisposable
         }
     }
 
+    /// <summary>
+    /// Sends one IRC line and SURFACES failure (#458): throws
+    /// <see cref="InvalidOperationException"/> when the socket is not open
+    /// (rechecked here, so a socket that dies between a caller's connected
+    /// check and this send still fails loudly) and propagates any fault from
+    /// the underlying WebSocket send. Callers that must not fail — the
+    /// keep-alive PING and the PONG reply — use
+    /// <see cref="SendRawBestEffortAsync"/> instead; the connect handshake
+    /// uses this throwing path so a dead socket mid-auth fails the connect
+    /// rather than silently skipping PASS/NICK/JOIN.
+    /// </summary>
     private async Task SendRawAsync(string message)
     {
-        if (_webSocket?.State != WebSocketState.Open)
+        // Snapshot the socket: Dispose() nulls the field, and reading it
+        // twice (check, then send) races that teardown.
+        var webSocket = _webSocket;
+        if (webSocket?.State != WebSocketState.Open)
         {
-            return;
+            throw new InvalidOperationException("Not connected to Twitch IRC.");
         }
 
+        var bytes = Encoding.UTF8.GetBytes(message + "\r\n");
+        await webSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
+        _lastMessageTime = DateTime.UtcNow;
+    }
+
+    /// <summary>
+    /// Best-effort variant of <see cref="SendRawAsync"/> for internal
+    /// protocol traffic (keep-alive PING, PONG replies): a failed send is
+    /// logged and swallowed so it can never kill the keep-alive or receive
+    /// loops. Chat sends must NOT use this path — see
+    /// <see cref="SendMessageAsync"/>.
+    /// </summary>
+    private async Task SendRawBestEffortAsync(string message)
+    {
         try
         {
-            var bytes = Encoding.UTF8.GetBytes(message + "\r\n");
-            await _webSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
-            _lastMessageTime = DateTime.UtcNow;
+            await SendRawAsync(message);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to send IRC command");
+            _logger.LogWarning(ex, "Failed to send IRC command (best-effort)");
         }
     }
 
+    /// <summary>
+    /// Sends a chat message. Throws <see cref="InvalidOperationException"/>
+    /// when not connected, when the socket is no longer open by send time,
+    /// or (wrapping the underlying fault as the inner exception) when the
+    /// WebSocket send faults — #458: callers must never be told a message
+    /// was sent when it never left the socket. The exception messages are
+    /// generic (no URLs, paths or credentials) so callers may surface them.
+    /// </summary>
     public async Task SendMessageAsync(string message)
     {
         if (!IsConnected)
         {
-            return;
+            throw new InvalidOperationException("Not connected to Twitch IRC.");
         }
 
         try
         {
             await SendRawAsync($"PRIVMSG #{Channel} :{message}");
         }
+        catch (InvalidOperationException)
+        {
+            // Socket died between the check above and the send; SendRawAsync
+            // rechecked the state and threw. Already a generic message.
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to send message");
+            throw new InvalidOperationException("Failed to send message to Twitch chat.", ex);
         }
     }
 
@@ -125,7 +166,8 @@ public sealed class LightweightTwitchIrc : IDisposable
                 // Send PING if no activity in last 60 seconds
                 if ((DateTime.UtcNow - _lastMessageTime).TotalSeconds >= 60)
                 {
-                    await SendRawAsync("PING :tmi.twitch.tv");
+                    // Best-effort: a failed PING must not kill the keep-alive loop.
+                    await SendRawBestEffortAsync("PING :tmi.twitch.tv");
                 }
             }
         }
@@ -211,7 +253,9 @@ public sealed class LightweightTwitchIrc : IDisposable
         if (line.StartsWith("PING"))
         {
             var server = line.Split(' ')[1];
-            _ = SendRawAsync($"PONG {server}");
+            // Best-effort fire-and-forget: a failed PONG must not fault the
+            // receive loop (the wrapper logs and swallows).
+            _ = SendRawBestEffortAsync($"PONG {server}");
             _logger.LogDebug("Sent PONG response to {Server}", server);
             return;
         }

@@ -7,7 +7,7 @@ FlowCanvasPalette) plus the canvas plumbing of
 
 ## Block palette coverage
 
-`BlockCatalog.Blocks` (29 actions + 11 conditions) is the single source of
+`BlockCatalog.Blocks` (32 actions + 11 conditions) is the single source of
 truth. The editor builds every palette entry from it
 (`FlowEditorViewModel` ctor), the canvas renders icon/color/title from the
 same definition (`FlowNodeVisual`, `FlowCanvasControl.CreateNode`), and every
@@ -73,7 +73,19 @@ ConditionBuilder / ComparisonBuilder view models instead of plain rows.
   `FlowEditorView.OnPreviewKeyDown`; undo snapshots are debounced 400 ms.
 - Zoom clamps 25%–200%; wheel zooms at the cursor, Shift+wheel scrolls.
 - Dirty state (`IsDirty`, title dot) is driven by `MarkDirty()` from every
-  graph/config/trigger mutation, reset on save.
+  graph/config/trigger mutation, reset on save. Save captures the snapshot,
+  per-platform replies and component sub-chains before its first await
+  (issue #349): edits made while a save is in flight are excluded from that
+  save's rows, stay dirty (with a fresh draft written), and the final status
+  composes the platform-response note, the component-sync note and the
+  changed-during-save warning instead of overwriting any of them. Component
+  capture is best-effort (issue #361): a node whose sub-chain capture throws
+  is skipped (children captured for other nodes still sync), the save
+  completes with a "could not be captured in full" status note, and the
+  orphan sweep is skipped until a complete capture succeeds again. Sub-persist outcomes gate the dirty clear as well (issue #372): an incomplete capture, a failed component sync, or per-platform replies that were never loaded / could not be written keep the editor dirty with a fresh draft instead of being presented as saved, and the materialized Command row's identity is deterministic from the workflow id (`FlowCommandRowBuilder`), so a rebuild on re-save upserts the same row instead of duplicating it — a
+  shutdown during an in-flight save flushes the live (edited) state to the
+  draft while the captured snapshot is what gets persisted. Regression
+  coverage: `tests/VyralBot.UI.Tests/FlowEditorSaveDuringSaveEditTests.cs`.
 
 ## Connection rules
 

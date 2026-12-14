@@ -14,5 +14,17 @@ public interface IConnectedChannelService
     /// until the user configures the Connected Channels tab.
     /// </summary>
     Task<bool> AcceptsCommandsAsync(string botId, string channelId);
+    /// <summary>
+    /// Strict variant for stream-effect commands (!flashlights / !lightson /
+    /// !lightsoff / !streamdeck), which can drive physical devices: true only
+    /// when the channel is configured for this bot, is monitored, and is
+    /// tagged Moderation or Admin. NO legacy allow-all — when nothing is
+    /// configured (zero rows) this is false, unlike
+    /// <see cref="AcceptsCommandsAsync"/> which keeps its legacy rule for the
+    /// general tier-gated bot commands. Callers may additionally allow the
+    /// bot's configured mod channel (see
+    /// ModCommandEngine.ResolveModChannelIdAsync).
+    /// </summary>
+    Task<bool> AcceptsStreamEffectCommandsAsync(string botId, string channelId);
     Task<IReadOnlyList<VyralBot.Data.Entities.ConnectedChannel>> GetByPurposeAsync(string botId, string purpose);
 }

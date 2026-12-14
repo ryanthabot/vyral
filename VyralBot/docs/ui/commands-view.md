@@ -51,6 +51,30 @@ SAVE, and load from the row on EDIT (both the seeded-row path and the
 adopted-flow path). No new grid columns — the grids stay lean; the edit flow
 (flow editor) shows them.
 
+Draft/undo/export handling (issue #98): the boxes travel in
+`FlowEditorSnapshotDto.PlatformResponses` (all four keys verbatim; a
+non-null field is authoritative snapshot state), so autosave drafts,
+undo/redo snapshots and `FlowSnapshotService` exports/imports carry them.
+A legacy draft without the field falls back to loading the linked Command
+row in the draft-restore branch. `PersistPlatformResponsesAsync` has a
+never-loaded guard: if the boxes were never loaded (e.g. the row read
+failed), SAVE skips the persist step entirely instead of writing init
+blanks over the row; clearing every box after a successful load is
+intentional and still persists as NULL. The persist step reports its
+outcome (`PlatformResponsePersistOutcome`: NoOp / Persisted / NeverLoaded /
+Failed) and SAVE appends a visible warning to the success status when the
+replies were not saved — the never-loaded skip (issue #223: "Note:
+per-platform replies were not loaded, so they were not saved") or a
+swallowed row read/write failure (issue #304: "Note: per-platform replies
+could not be saved") — instead of claiming full success while this
+session's reply edits were silently dropped. Either way the workflow save
+itself still completes, and the persisted / unchanged / no-row /
+not-a-command paths keep the plain success text. Regression coverage:
+`tests/VyralBot.UI.Tests/FlowEditorDraftPlatformResponsesTests.cs`,
+`tests/VyralBot.UI.Tests/FlowEditorSaveNeverLoadedWarningTests.cs` and
+`tests/VyralBot.UI.Tests/FlowEditorSavePersistFailureWarningTests.cs`
+(plus `PlatformResponsesRoundTripTests.cs` below).
+
 Resolution precedence, everywhere the row's reply text is picked for the
 ORIGINATING platform: a non-blank `PlatformResponsesJson` entry wins, else
 random `ResponsesJson` replies, else the single `Response`. Pick sites:

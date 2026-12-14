@@ -30,7 +30,7 @@ KickLib-based Kick chat integration. Uses the KickLib NuGet package for WebSocke
 | `OnChatMessage` | `KickChatMessageEvent` | Also stores in IChatMessageStore |
 | `OnSubscription` | `KickSubscribeEvent` | Also publishes chat message |
 | `OnGiftedSubscription` | `KickGiftSubEvent` | Also publishes chat message |
-| `OnFollowersUpdated` | `KickFollowEvent` | Updates `kick-followercount` variable |
+| `OnFollowersUpdated` | `KickFollowEvent` | Updates `kick-followercount` variable (serialised latest-wins via one consumer since #64) |
 | `OnRewardRedeemed` | `KickRewardRedeemedEvent` | |
 | `OnKicksGifted` | `KickKicksGiftedEvent` | |
 | `OnStreamStatusChanged` | (chat message only) | On go-live |

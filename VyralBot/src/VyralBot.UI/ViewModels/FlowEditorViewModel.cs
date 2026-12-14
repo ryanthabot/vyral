@@ -1482,6 +1482,16 @@ public class FlowEditorSnapshotDto
 
     /// <summary>Pinned error-handler node (null = error port routing only).</summary>
     public string? ErrorHandlerEntryId { get; set; }
+
+    /// <summary>
+    /// Per-platform reply boxes (Twitch/Kick/YouTube/Discord) at snapshot
+    /// time, so drafts, undo/redo and exports carry them instead of dropping
+    /// them (issue #98). Non-null — even with blank values — is authoritative
+    /// snapshot state. Null means a legacy snapshot written before this field
+    /// existed: restore then falls back to loading the linked Command row
+    /// (draft branch) or leaves the boxes untouched (undo), never blanks them.
+    /// </summary>
+    public Dictionary<string, string>? PlatformResponses { get; set; }
 }
 
 // =====================================================================================
@@ -2105,6 +2115,18 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     [ObservableProperty]
     private string _platformResponseDiscord = string.Empty;
 
+    /// <summary>
+    /// True when the four boxes are authoritative for the linked Command row:
+    /// loaded from the row, restored from a snapshot that carries them, or
+    /// knowingly blank for a flow with no linked row yet (fresh/imported/new
+    /// row created on SAVE). False only when a load that should have happened
+    /// never completed (e.g. the row read failed) — the persist step then
+    /// refuses to overwrite the row with blanks from that unloaded state
+    /// (issue #98 never-loaded guard). An intentional clear after a
+    /// successful load stays loaded and still persists as null.
+    /// </summary>
+    private bool _platformResponsesLoaded;
+
     // ======================================================================
     // Toolbar popups (open-state is VM-owned; the view dismisses them)
     // ======================================================================
@@ -2437,6 +2459,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
         bool draftEnabled = true;
         string? draftEntryNodeId = null;
         string? draftErrorNodeId = null;
+        Dictionary<string, string>? draftPlatformResponses = null;
         bool restoredDraft = false;
 
         // Draft restore: existing flows restore {Id}.json; brand-new flows
@@ -2461,6 +2484,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 draftNodes = draft.Nodes;
                 draftEntryNodeId = draft.EntryNodeId;
                 draftErrorNodeId = draft.ErrorHandlerEntryId;
+                draftPlatformResponses = draft.PlatformResponses;
                 restoredDraft = true;
                 break;
             }
@@ -2477,6 +2501,30 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             _entryNodeId = draftEntryNodeId;
             _errorHandlerEntryId = draftErrorNodeId;
             LoadNodesIntoCanvas(draftNodes ?? new List<FlowNodeDto>());
+
+            // Per-platform replies (issue #98): a draft written after the
+            // snapshot carried them is authoritative wins. A legacy draft
+            // (null field) must fall back to the linked Command row exactly
+            // like the adopted branch below — ResetPlatformResponses blanked
+            // the boxes at init, and without this reload the next SAVE would
+            // persist those blanks over the row and wipe its overrides.
+            if (draftPlatformResponses != null)
+            {
+                LoadPlatformResponses(draftPlatformResponses);
+            }
+            else if (!string.IsNullOrWhiteSpace(existingWorkflow?.SourceCommandId)
+                && string.Equals(draftTrigger?.Type ?? existingWorkflow?.Trigger?.Type,
+                    WorkflowTriggerTypes.Command, StringComparison.OrdinalIgnoreCase))
+            {
+                await LoadPlatformResponsesAsync(existingWorkflow!.SourceCommandId!);
+            }
+            else
+            {
+                // No linked row to load from (new/unsaved flow): the blank
+                // boxes are authoritative for the row SAVE creates.
+                _platformResponsesLoaded = true;
+            }
+
             IsDirty = true; // restored work is by definition unsaved
             StatusText = "Restored your unsaved draft — SAVE to keep it.";
             _logger.LogInformation("Restored flow editor draft for workflow {WorkflowId}", _workflowId);
@@ -2508,6 +2556,12 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             {
                 await LoadPlatformResponsesAsync(existingWorkflow.SourceCommandId);
             }
+            else
+            {
+                // No linked Command row: blank boxes are authoritative for
+                // the row a SAVE of this command trigger creates.
+                _platformResponsesLoaded = true;
+            }
         }
         else
         {
@@ -2518,6 +2572,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             LoadOptionsIntoForm(null);
             LoadParametersIntoForm(null);
             LoadNodesIntoCanvas(new List<FlowNodeDto>());
+            _platformResponsesLoaded = true; // brand-new flow: blank boxes are authoritative
             IsDirty = false;
             StatusText = "New flow — drag a block from the left palette to get started.";
         }
@@ -2600,15 +2655,67 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
         PlatformResponseKick = map.GetValueOrDefault("Kick", string.Empty);
         PlatformResponseYouTube = map.GetValueOrDefault("YouTube", string.Empty);
         PlatformResponseDiscord = map.GetValueOrDefault("Discord", string.Empty);
+        _platformResponsesLoaded = true;
     }
 
-    /// <summary>Clears every per-platform box (a fresh/foreign flow starts blank).</summary>
+    /// <summary>
+    /// Maps snapshot-carried per-platform replies onto the four boxes
+    /// (missing/blank entries become blank; keys match case-insensitively).
+    /// Marks the boxes loaded: a snapshot that carries the field is
+    /// authoritative state, including an intentional all-blank clear.
+    /// </summary>
+    private void LoadPlatformResponses(IDictionary<string, string> perPlatform)
+    {
+        var map = new Dictionary<string, string>(perPlatform.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var (platform, reply) in perPlatform)
+        {
+            var key = platform?.Trim();
+            if (!string.IsNullOrWhiteSpace(key))
+            {
+                map[key] = reply?.Trim() ?? string.Empty;
+            }
+        }
+
+        PlatformResponseTwitch = map.GetValueOrDefault("Twitch", string.Empty);
+        PlatformResponseKick = map.GetValueOrDefault("Kick", string.Empty);
+        PlatformResponseYouTube = map.GetValueOrDefault("YouTube", string.Empty);
+        PlatformResponseDiscord = map.GetValueOrDefault("Discord", string.Empty);
+        _platformResponsesLoaded = true;
+    }
+
+    /// <summary>The four boxes as a snapshot map (all four keys, values verbatim).</summary>
+    private Dictionary<string, string> CurrentPlatformResponses() => new(StringComparer.Ordinal)
+    {
+        ["Twitch"] = PlatformResponseTwitch ?? string.Empty,
+        ["Kick"] = PlatformResponseKick ?? string.Empty,
+        ["YouTube"] = PlatformResponseYouTube ?? string.Empty,
+        ["Discord"] = PlatformResponseDiscord ?? string.Empty
+    };
+
+    /// <summary>
+    /// Ordinal equality of two platform-response captures (issue #349): used
+    /// to detect a reply edit made while a save was in flight, including in
+    /// the never-loaded state where the snapshot carries no box values.
+    /// </summary>
+    private static bool PlatformResponsesEqual(
+        IReadOnlyDictionary<string, string> left,
+        IReadOnlyDictionary<string, string> right) =>
+        left.Count == right.Count
+        && left.All(kv => right.TryGetValue(kv.Key, out string? value)
+                          && string.Equals(kv.Value, value, StringComparison.Ordinal));
+
+    /// <summary>
+    /// Clears every per-platform box and marks them NOT loaded (a
+    /// fresh/foreign flow starts blank until its own load path runs — the
+    /// persist guard then refuses to write those blanks over a real row).
+    /// </summary>
     private void ResetPlatformResponses()
     {
         PlatformResponseTwitch = string.Empty;
         PlatformResponseKick = string.Empty;
         PlatformResponseYouTube = string.Empty;
         PlatformResponseDiscord = string.Empty;
+        _platformResponsesLoaded = false;
     }
 
     /// <summary>Row-id variant of <see cref="LoadPlatformResponses"/> (best-effort; never throws).</summary>
@@ -2621,11 +2728,36 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             {
                 LoadPlatformResponses(row);
             }
+            else
+            {
+                // No linked row exists yet — blank boxes are authoritative
+                // for the row SAVE creates, so loaded stays true.
+                _platformResponsesLoaded = true;
+            }
         }
         catch (Exception ex)
         {
+            // Load never completed: keep the guard closed so SAVE cannot
+            // overwrite the row's existing replies with these blanks.
+            _platformResponsesLoaded = false;
             _logger.LogWarning(ex, "Could not load per-platform responses for command row {CommandId}", commandId);
         }
+    }
+
+    /// <summary>Outcome of <see cref="PersistPlatformResponsesAsync"/>.</summary>
+    private enum PlatformResponsePersistOutcome
+    {
+        /// <summary>Nothing to persist (not a command trigger, no linked row, or unchanged) — plain success status.</summary>
+        NoOp,
+
+        /// <summary>The replies were written to the linked Command row — plain success status.</summary>
+        Persisted,
+
+        /// <summary>The never-loaded guard skipped the persist (issue #223) — the save status warns the replies were not saved.</summary>
+        NeverLoaded,
+
+        /// <summary>The row read or write threw; the failure is swallowed so the save still succeeds, but the save status warns the replies could not be saved (issue #304).</summary>
+        Failed
     }
 
     /// <summary>
@@ -2634,34 +2766,81 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     /// <see cref="EnsureCommandRowAsync"/> guaranteed the linkage. Only
     /// prefix-command triggers carry overrides; every failure is logged and
     /// swallowed — never fails the save.
+    /// <para>
+    /// Never-loaded guard (issue #98): when the boxes were never loaded from
+    /// the row, a snapshot or an authoritative blank start, they still hold
+    /// init blanks that must not overwrite the row's existing
+    /// PlatformResponsesJson (BuildPlatformResponsesJson(null-able blanks)
+    /// would otherwise silently clear it). Clearing every box AFTER a
+    /// successful load is intentional and still persists as null.
+    /// </para>
+    /// <para>
+    /// Returns the persist outcome so the caller can warn visibly in the
+    /// save status instead of claiming full success while this session's
+    /// reply edits were not saved: <see cref="PlatformResponsePersistOutcome.NeverLoaded"/>
+    /// when the never-loaded guard skipped the persist (issue #223), or
+    /// <see cref="PlatformResponsePersistOutcome.Failed"/> when the row
+    /// read/write threw and the failure was swallowed (issue #304). Every
+    /// other path — not a command trigger, no linked row, unchanged, or
+    /// persisted — returns <see cref="PlatformResponsePersistOutcome.NoOp"/>
+    /// or <see cref="PlatformResponsePersistOutcome.Persisted"/>, and the
+    /// save keeps the plain success status.
+    /// </para>
+    /// <para>
+    /// Live-state entry point (kept for the draft-restore regression tests):
+    /// captures the CURRENT box values and delegates to
+    /// <see cref="PersistPlatformResponsesCapturedAsync"/>. SaveAsync itself
+    /// calls the captured variant with the values frozen at save start
+    /// (issue #349) so a reply edited while the save is in flight is not
+    /// persisted half-way — ahead of the graph it belongs to.
+    /// </para>
     /// </summary>
-    private async Task PersistPlatformResponsesAsync(Workflow workflow)
+    private Task<PlatformResponsePersistOutcome> PersistPlatformResponsesAsync(Workflow workflow) =>
+        PersistPlatformResponsesCapturedAsync(workflow, CurrentPlatformResponses(), _platformResponsesLoaded);
+
+    /// <summary>
+    /// Captured-values variant of the persist step: identical semantics, but
+    /// the never-loaded guard and the JSON both read the save-start capture
+    /// instead of the live boxes (issue #349).
+    /// </summary>
+    private async Task<PlatformResponsePersistOutcome> PersistPlatformResponsesCapturedAsync(
+        Workflow workflow,
+        IReadOnlyDictionary<string, string> capturedResponses,
+        bool capturedLoaded)
     {
         try
         {
             if (!string.Equals(workflow.Trigger?.Type, WorkflowTriggerTypes.Command, StringComparison.OrdinalIgnoreCase)
                 || string.IsNullOrWhiteSpace(workflow.SourceCommandId))
             {
-                return;
+                return PlatformResponsePersistOutcome.NoOp;
+            }
+
+            if (!capturedLoaded)
+            {
+                _logger.LogWarning(
+                    "Skipping per-platform response persist for command row {CommandId}: the boxes were never loaded, so blanks must not overwrite the saved replies",
+                    workflow.SourceCommandId);
+                return PlatformResponsePersistOutcome.NeverLoaded;
             }
 
             var row = await _dataService.GetCommandAsync(workflow.SourceCommandId);
             if (row == null)
             {
-                return;
+                return PlatformResponsePersistOutcome.NoOp;
             }
 
             var json = Command.BuildPlatformResponsesJson(new Dictionary<string, string?>
             {
-                ["Twitch"] = PlatformResponseTwitch,
-                ["Kick"] = PlatformResponseKick,
-                ["YouTube"] = PlatformResponseYouTube,
-                ["Discord"] = PlatformResponseDiscord
+                ["Twitch"] = capturedResponses.GetValueOrDefault("Twitch"),
+                ["Kick"] = capturedResponses.GetValueOrDefault("Kick"),
+                ["YouTube"] = capturedResponses.GetValueOrDefault("YouTube"),
+                ["Discord"] = capturedResponses.GetValueOrDefault("Discord")
             });
 
             if (string.Equals(row.PlatformResponsesJson, json, StringComparison.Ordinal))
             {
-                return; // unchanged — skip the write
+                return PlatformResponsePersistOutcome.NoOp; // unchanged — skip the write
             }
 
             row.PlatformResponsesJson = json;
@@ -2669,12 +2848,14 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             await _dataService.SaveCommandAsync(row);
             _logger.LogInformation("Flow {WorkflowId} saved per-platform responses for command {CommandName} ({CommandId})",
                 workflow.Id, row.Name, row.Id);
+            return PlatformResponsePersistOutcome.Persisted;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex,
                 "Could not persist per-platform responses for command row {CommandId} — save continues",
                 workflow.SourceCommandId);
+            return PlatformResponsePersistOutcome.Failed;
         }
     }
 
@@ -5007,6 +5188,10 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             }).ToList(),
             EntryNodeId = _entryNodeId,
             ErrorHandlerEntryId = _errorHandlerEntryId,
+            // Only a loaded/authoritative box state may enter a snapshot:
+            // writing init blanks here would make a later draft restore
+            // treat them as an intentional clear and wipe the row (#98).
+            PlatformResponses = _platformResponsesLoaded ? CurrentPlatformResponses() : null,
             Nodes = Nodes.Select(ToNodeDto).ToList()
         };
     }
@@ -5064,6 +5249,12 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             _entryNodeId = dto.EntryNodeId;
             _errorHandlerEntryId = dto.ErrorHandlerEntryId;
             LoadNodesIntoCanvas(dto.Nodes ?? new List<FlowNodeDto>());
+            // Undo/redo carries the boxes with the rest of the snapshot; a
+            // legacy snapshot without the field leaves them untouched.
+            if (dto.PlatformResponses != null)
+            {
+                LoadPlatformResponses(dto.PlatformResponses);
+            }
             SelectedNode = null;
             IsDirty = true;
             OnPropertyChanged(nameof(TriggerSummaryText));
@@ -5082,7 +5273,38 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     private static string DraftDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Vyral", "FlowDrafts");
 
-    private static string DraftPathFor(string id) => Path.Combine(DraftDirectory, $"{id}.json");
+    /// <summary>
+    /// Draft file path for an id, always directly inside <see cref="DraftDirectory"/>.
+    /// Defense in depth (issue #85): ids reaching here are normally fresh
+    /// GUID-N values (imports regenerate theirs — see
+    /// <c>FlowSnapshotService.SanitizeImportedSnapshot</c>), but a hostile or
+    /// corrupt id (e.g. a legacy row id) must never escape via <c>../</c>,
+    /// separators or a rooted path — autosave writes, draft restore reads and
+    /// <see cref="DeleteDrafts"/> deletes whatever this returns. Plain ids
+    /// (letters/digits/'-'/'_'/'.') keep their historic <c>{id}.json</c> name
+    /// verbatim so existing drafts still restore; anything else is flattened
+    /// to '_'s, and a final full-path containment check falls back to the
+    /// unsaved slot. Internal (not private) so the regression tests can pin
+    /// the containment contract directly.
+    /// </summary>
+    internal static string DraftPathFor(string? id)
+    {
+        string safe = string.IsNullOrWhiteSpace(id)
+            ? "unsaved"
+            : new string(id.Select(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_').ToArray());
+        if (safe.Length > 128)
+        {
+            safe = safe[..128];
+        }
+
+        string fullDirectory = Path.GetFullPath(DraftDirectory);
+        string candidate = Path.GetFullPath(Path.Combine(fullDirectory, $"{safe}.json"));
+        string directoryPrefix = fullDirectory.TrimEnd(
+            Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return candidate.StartsWith(directoryPrefix, StringComparison.OrdinalIgnoreCase)
+            ? candidate
+            : Path.Combine(fullDirectory, "unsaved.json");
+    }
 
     private async Task SaveDraftAsync()
     {
@@ -5411,7 +5633,50 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
         try
         {
             IsBusy = true;
+
+            // Freeze every editable input the later save steps need BEFORE the
+            // first await (#349): the editor stays editable while the awaits
+            // below are in flight, so anything read live after this point may
+            // already be a mid-save edit the saved graph does not contain.
+            // The snapshot also serves as the changed-during-save baseline:
+            // success may only clear dirty/drafts/undo when the live snapshot
+            // still equals it at the end.
+            string savedSnapshot = SerializeSnapshot();
+            Dictionary<string, string> savedPlatformResponses = CurrentPlatformResponses();
+            bool savedPlatformResponsesLoaded = _platformResponsesLoaded;
+
             var workflow = AssembleWorkflow();
+
+            // Component capture is best-effort (#361): a throwing sub-chain
+            // capture must not kill the whole save — the snapshot/platform
+            // captures above are checkpointed regardless. The capture itself
+            // isolates per-node failures (partial captures survive, flagged
+            // via componentCaptureFailed); this catch is the last-resort net
+            // for failures outside a node body (e.g. the canvas changing
+            // under enumeration).
+            IReadOnlyList<ComponentChildSpec> capturedComponentChildren;
+            bool componentCaptureFailed;
+            string? componentCaptureNote = null;
+            try
+            {
+                capturedComponentChildren =
+                    CaptureComponentChildren(workflow, out componentCaptureFailed);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "Component sub-flow capture failed for workflow {WorkflowId} — saving the captured main flow without synced sub-flows",
+                    _workflowId);
+                capturedComponentChildren = Array.Empty<ComponentChildSpec>();
+                componentCaptureFailed = true;
+            }
+
+            if (componentCaptureFailed)
+            {
+                componentCaptureNote =
+                    " (Note: component sub-flows could not be captured in full — SAVE again later.)";
+            }
+
             await _dataService.SaveWorkflowAsync(WorkflowJson.ToRow(workflow));
 
             // A command-triggered flow IS a custom command: make sure it has a
@@ -5419,21 +5684,66 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             await EnsureCommandRowAsync(workflow);
 
             // Per-platform reply overrides persist onto the linked Command row
-            // (the linkage above is guaranteed before this runs).
-            await PersistPlatformResponsesAsync(workflow);
+            // (the linkage above is guaranteed before this runs). NeverLoaded
+            // means the guard skipped the persist (issue #223) and Failed
+            // means the row read/write threw and was swallowed (issue #304)
+            // — the save still succeeds either way, but the status text
+            // below must say the per-platform replies were not saved.
+            PlatformResponsePersistOutcome platformResponseOutcome =
+                await PersistPlatformResponsesCapturedAsync(workflow, savedPlatformResponses, savedPlatformResponsesLoaded);
 
             // Component child workflows (button / select sub-flows) sync after
             // the parent row exists so the parent id in their component keys is
             // stable. Best-effort — a child-sync failure never fails the save.
-            await SyncComponentChildrenAsync(workflow);
+            // Sync runs from the save-start capture and RETURNS its status note
+            // (#349) so the final StatusText assignment below composes it
+            // instead of overwriting it. An incomplete capture (#361) still
+            // syncs the children that were captured, but must not run the
+            // orphan sweep — a missing key there is capture loss, not a
+            // removal in the editor.
+            var (componentSyncNote, componentSyncFailed) = await SyncComponentChildrenAsync(
+                workflow, capturedComponentChildren, captureComplete: !componentCaptureFailed);
 
             await _triggerService.ReloadAsync();
 
+            // #349: only re-baseline dirty/drafts/undo when nothing changed
+            // during the save. A mid-save edit was never written to the saved
+            // rows, so it must stay dirty (and get a fresh draft of the live
+            // state) instead of being silently cleared; undo history is left
+            // exactly as the edit paths left it.
+            bool changedDuringSave =
+                !string.Equals(savedSnapshot, SerializeSnapshot(), StringComparison.Ordinal)
+                || !PlatformResponsesEqual(savedPlatformResponses, CurrentPlatformResponses());
+
+            // Sub-persist outcomes gate the dirty clear too (issue #372):
+            // the main snapshot matching says nothing about the
+            // best-effort sub-persists that ran after it. A component
+            // capture that was incomplete, a component sync that failed,
+            // or per-platform replies that were never loaded / could not
+            // be written were NOT saved by this save — clearing
+            // dirty/drafts/undo would present them as saved and delete
+            // the draft that could resurrect them. Staying dirty (with a
+            // fresh draft of the live state) keeps the status notes'
+            // "SAVE again later" honest.
+            bool subPersistIncomplete =
+                componentCaptureFailed
+                || componentSyncFailed
+                || platformResponseOutcome is PlatformResponsePersistOutcome.Failed
+                    or PlatformResponsePersistOutcome.NeverLoaded;
+
             _savedOnce = true;
-            IsDirty = false;
-            DeleteDrafts();
-            ClearHistory();
-            PushUndoSnapshot();
+            if (!changedDuringSave && !subPersistIncomplete)
+            {
+                IsDirty = false;
+                DeleteDrafts();
+                ClearHistory();
+                PushUndoSnapshot();
+            }
+            else
+            {
+                IsDirty = true;
+                await SaveDraftAsync();
+            }
 
             // Side panels: the saved flow may now appear in Commands / Events /
             // Timed Events, and its graph may have gained set_variable blocks.
@@ -5441,7 +5751,22 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             _ = LoadSidePanelWorkflowsAsync();
             _ = LoadErrorLogsAsync();
 
-            StatusText = $"\"{workflow.Name}\" saved and live — triggers reloaded.";
+            // Compose, never overwrite (#349): the component-sync note (and the
+            // changed-during-save warning) append to the platform-response
+            // success text instead of being destroyed by this assignment.
+            // AdoptCommandOwnershipAsync below still appends its own note after.
+            StatusText = (platformResponseOutcome switch
+            {
+                PlatformResponsePersistOutcome.NeverLoaded =>
+                    $"\"{workflow.Name}\" saved and live — triggers reloaded. Note: per-platform replies were not loaded, so they were not saved.",
+                PlatformResponsePersistOutcome.Failed =>
+                    $"\"{workflow.Name}\" saved and live — triggers reloaded. Note: per-platform replies could not be saved.",
+                _ => $"\"{workflow.Name}\" saved and live — triggers reloaded."
+            }) + (componentSyncNote ?? string.Empty)
+              + (componentCaptureNote ?? string.Empty)
+              + (changedDuringSave
+                    ? " Note: edits made while saving were not saved — press SAVE again."
+                    : string.Empty);
             _logger.LogInformation("Flow editor saved workflow '{Name}' ({WorkflowId}, {NodeCount} nodes)",
                 workflow.Name, workflow.Id, workflow.Nodes.Count);
 
@@ -5491,12 +5816,108 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
     }
 
     /// <summary>
-    /// Persists one child workflow per message-node component that has a wired
-    /// sub-chain, and deletes the rows whose key no longer exists in this save
-    /// (chain removed). Runs after the parent row was saved; every failure is
-    /// swallowed into the status text — never fails the save.
+    /// One component child workflow frozen at save start (issue #349): the
+    /// custom key, the copied sub-chain and the trigger/name the sync step
+    /// persists — all detached from the live canvas nodes.
     /// </summary>
-    private async Task SyncComponentChildrenAsync(Workflow parent)
+    private sealed record ComponentChildSpec(
+        string Key,
+        List<WorkflowNode> Chain,
+        string TriggerType,
+        string Name);
+
+    /// <summary>
+    /// Captures, synchronously at save start, every component child this save
+    /// must persist: one per message-node button whose sub-node has a chain,
+    /// plus one for a configured select menu with a chain. Chains are the
+    /// detached <see cref="WorkflowNode"/> copies CollectComponentChain
+    /// already builds, so a mid-save canvas edit cannot leak into (or vanish
+    /// from) this save's child rows (issue #349).
+    ///
+    /// Best-effort per node (issue #361): a node whose capture throws is
+    /// skipped and flagged via <paramref name="captureFailed"/>; children
+    /// captured for earlier nodes survive. <paramref name="captureFailed"/>
+    /// is false only when every node's sub-chains were captured, which is
+    /// what licenses the sync step's orphan sweep.
+    /// </summary>
+    private List<ComponentChildSpec> CaptureComponentChildren(Workflow parent, out bool captureFailed)
+    {
+        var captured = new List<ComponentChildSpec>();
+        captureFailed = false;
+
+        foreach (FlowCanvasNode node in Nodes)
+        {
+            try
+            {
+                if (!IsMessageBlock(node.BlockType))
+                {
+                    continue;
+                }
+
+                // Buttons: one child per button whose sub-node has a chain.
+                var buttons = ParseButtonsConfig(node);
+                for (int i = 0; i < Math.Min(buttons.Count, 5); i++)
+                {
+                    string label = buttons[i].TryGetValue("label", out var l) && l is string ls && !string.IsNullOrWhiteSpace(ls)
+                        ? ls.Trim()
+                        : $"Button {i + 1}";
+                    string key = ButtonComponentKey(node.Id, i);
+                    List<WorkflowNode> chain = CollectComponentChain(node, "button", i);
+                    if (chain.Count == 0)
+                    {
+                        continue; // empty chain → orphan sweep deletes any stale row
+                    }
+
+                    captured.Add(new ComponentChildSpec(
+                        key, chain, WorkflowTriggerTypes.ButtonClick, $"{parent.Name} ▸ {label}"));
+                }
+
+                // Select menu: one child for the whole menu.
+                if (node.Config.TryGetValue("Menu", out string? menuJson) && !string.IsNullOrWhiteSpace(menuJson))
+                {
+                    string key = MenuComponentKey(node.Id);
+                    List<WorkflowNode> chain = CollectComponentChain(node, "menu", 0);
+                    if (chain.Count > 0)
+                    {
+                        captured.Add(new ComponentChildSpec(
+                            key, chain, WorkflowTriggerTypes.SelectMenu, $"{parent.Name} ▸ Menu"));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // One bad node's sub-chain capture must not lose the rest of
+                // the save (#361): skip this node, keep everything captured
+                // so far, and let SaveAsync say so in its status text.
+                captureFailed = true;
+                _logger.LogWarning(ex,
+                    "Could not capture component sub-flows for node {NodeId} of workflow {WorkflowId} — continuing the save without them",
+                    node.Id, _workflowId);
+            }
+        }
+
+        return captured;
+    }
+
+    /// <summary>
+    /// Persists the captured component children, and deletes the rows whose
+    /// key no longer exists in this save (chain removed). Runs after the
+    /// parent row was saved; every failure is swallowed into the returned
+    /// status note — never fails the save. The note is RETURNED (leading
+    /// space included, or null when nothing synced) instead of appended to
+    /// StatusText directly: SaveAsync assigns StatusText for its final
+    /// success message, and that assignment used to destroy this note
+    /// (issue #349). The returned tuple also carries whether the sync
+    /// FAILED (issue #372): SaveAsync's dirty clear must account for the
+    /// sub-persist outcome, not only the main snapshot — a failed sync
+    /// leaves the editor dirty with its draft intact. When
+    /// <paramref name="captureComplete"/> is false the
+    /// capture was incomplete (#361), so the orphan sweep is skipped: a key
+    /// missing from a partial capture is capture loss, not evidence the
+    /// child was removed in the editor — the next complete SAVE sweeps again.
+    /// </summary>
+    private async Task<(string? Note, bool Failed)> SyncComponentChildrenAsync(
+        Workflow parent, IReadOnlyList<ComponentChildSpec> capturedChildren, bool captureComplete)
     {
         try
         {
@@ -5526,53 +5947,20 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             var presentKeys = new HashSet<string>(StringComparer.Ordinal);
             int savedChildren = 0;
 
-            foreach (FlowCanvasNode node in Nodes)
+            foreach (ComponentChildSpec child in capturedChildren)
             {
-                if (!IsMessageBlock(node.BlockType))
-                {
-                    continue;
-                }
-
-                // Buttons: one child per button whose sub-node has a chain.
-                var buttons = ParseButtonsConfig(node);
-                for (int i = 0; i < Math.Min(buttons.Count, 5); i++)
-                {
-                    string label = buttons[i].TryGetValue("label", out var l) && l is string ls && !string.IsNullOrWhiteSpace(ls)
-                        ? ls.Trim()
-                        : $"Button {i + 1}";
-                    string key = ButtonComponentKey(node.Id, i);
-                    List<WorkflowNode> chain = CollectComponentChain(node, "button", i);
-                    if (chain.Count == 0)
-                    {
-                        continue; // empty chain → orphan sweep deletes any stale row
-                    }
-
-                    presentKeys.Add(key);
-                    await SaveComponentChildAsync(
-                        parent, key, chain, WorkflowTriggerTypes.ButtonClick,
-                        $"{parent.Name} ▸ {label}", existingRows);
-                    savedChildren++;
-                }
-
-                // Select menu: one child for the whole menu.
-                if (node.Config.TryGetValue("Menu", out string? menuJson) && !string.IsNullOrWhiteSpace(menuJson))
-                {
-                    string key = MenuComponentKey(node.Id);
-                    List<WorkflowNode> chain = CollectComponentChain(node, "menu", 0);
-                    if (chain.Count > 0)
-                    {
-                        presentKeys.Add(key);
-                        await SaveComponentChildAsync(
-                            parent, key, chain, WorkflowTriggerTypes.SelectMenu,
-                            $"{parent.Name} ▸ Menu", existingRows);
-                        savedChildren++;
-                    }
-                }
+                presentKeys.Add(child.Key);
+                await SaveComponentChildAsync(
+                    parent, child.Key, child.Chain, child.TriggerType, child.Name, existingRows);
+                savedChildren++;
             }
 
             // Orphan sweep: children of this parent whose key vanished.
+            // Skipped on an incomplete capture (#361) — see the summary.
             int deleted = 0;
-            foreach (string key in existingKeys.Where(k => k.StartsWith(ComponentKeyPrefix, StringComparison.Ordinal)))
+            foreach (string key in captureComplete
+                         ? existingKeys.Where(k => k.StartsWith(ComponentKeyPrefix, StringComparison.Ordinal))
+                         : Enumerable.Empty<string>())
             {
                 if (presentKeys.Contains(key))
                 {
@@ -5589,19 +5977,21 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
 
             if (savedChildren > 0 || deleted > 0)
             {
-                StatusText += $" ({savedChildren} component sub-flow{(savedChildren == 1 ? "" : "s")} saved" +
-                              (deleted > 0 ? $", {deleted} removed)." : ")");
                 _logger.LogInformation(
                     "Flow {WorkflowId} synced {Saved} component child workflows ({Deleted} removed)",
                     _workflowId, savedChildren, deleted);
+                return ($" ({savedChildren} component sub-flow{(savedChildren == 1 ? "" : "s")} saved" +
+                       (deleted > 0 ? $", {deleted} removed)." : ")"), false);
             }
+
+            return (null, false);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex,
                 "Component child-workflow sync failed for workflow {WorkflowId} — the main flow is saved",
                 _workflowId);
-            StatusText += " (Note: component sub-flows could not be fully synced — SAVE again later.)";
+            return (" (Note: component sub-flows could not be fully synced — SAVE again later.)", true);
         }
     }
 
@@ -6218,19 +6608,32 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             _suppressSnapshot = true;
             try
             {
-                // Imports keep their own ids — but never collide with the flow
-                // currently open (the import becomes the working copy).
+                // Imports never keep the document's id (issue #85): it keys
+                // the autosave draft path, the row SAVE overwrites and the
+                // Discord component-child prefix, so a hostile "../" or
+                // colliding GUID id must not survive import. ParseDocument's
+                // sanitizer already regenerates it; force a fresh GUID-N
+                // here too so every caller of the import path is covered
+                // regardless of how the snapshot was produced (same pattern
+                // as FlowEnabled=false below). The import becomes the working
+                // copy, so it also never collides with the flow being replaced.
                 _existingWorkflow = null;
                 _savedOnce = false;
                 _loadedFromImport = true;
-                _workflowId = string.IsNullOrWhiteSpace(dto.Id) ? Guid.NewGuid().ToString("N") : dto.Id;
+                _workflowId = Guid.NewGuid().ToString("N");
                 _existingCategory = null;
                 _existingCreatedAt = DateTime.UtcNow;
                 _sourceCommandId = null; // an import is a fresh working copy
                 _componentSubNodes.Clear();
 
                 FlowName = dto.Name ?? string.Empty;
-                FlowEnabled = dto.Enabled;
+                // Imports always arrive disabled — a shared/imported document
+                // must never gain execution authority just because it claims
+                // enabled=true. ParseDocument already strips the flag; force
+                // it here too so every caller of the import path is covered
+                // regardless of how the snapshot was produced. (Opening an
+                // existing workflow and undo restore keep their stored flag.)
+                FlowEnabled = false;
                 TriggerDescription = dto.Description ?? string.Empty;
                 LoadTriggerIntoForm(dto.Trigger ?? new FlowTriggerDto { Type = WorkflowTriggerTypes.Manual });
                 LoadOptionsIntoForm(dto.Options?.Select(o => new WorkflowOption { Type = o.Type, Value = o.Value }));
@@ -6238,6 +6641,20 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
                 ResetParameterEditor();
                 _entryNodeId = string.IsNullOrWhiteSpace(dto.EntryNodeId) ? null : dto.EntryNodeId;
                 _errorHandlerEntryId = string.IsNullOrWhiteSpace(dto.ErrorHandlerEntryId) ? null : dto.ErrorHandlerEntryId;
+
+                // Per-platform replies travel with the document (issue #98).
+                // Reset first so a legacy document (no field) cannot inherit
+                // the previous flow's boxes; an import is a fresh working
+                // copy with no linked row, so blank is authoritative then.
+                ResetPlatformResponses();
+                if (dto.PlatformResponses != null)
+                {
+                    LoadPlatformResponses(dto.PlatformResponses);
+                }
+                else
+                {
+                    _platformResponsesLoaded = true;
+                }
 
                 var nodes = dto.Nodes ?? new List<FlowNodeDto>();
                 LoadNodesIntoCanvas(nodes);
@@ -6256,7 +6673,7 @@ public partial class FlowEditorViewModel : CommunityToolkit.Mvvm.ComponentModel.
             FitCanvasAfterLayout();
             UpdateTriggerCard();
             RefreshParameterCards();
-            StatusText = $"Imported {sourceLabel} — review and SAVE to persist it.";
+            StatusText = $"Imported {sourceLabel} — imported disabled; review it, enable it deliberately if you trust it, then SAVE to persist it.";
             return true;
         }
         catch (Exception ex)

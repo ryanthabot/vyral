@@ -325,17 +325,26 @@ public class ProfileSelectorViewModel : INotifyPropertyChanged
         return profile != null && Profiles.Count > 1;
     }
 
+    /// <summary>
+    /// Test seam (issue #470): replaces the modal <see cref="MessageBox"/>
+    /// confirmation when set — receives the profile display name and returns
+    /// true when the user confirmed. Null (production) keeps the MessageBox.
+    /// The UI project grants InternalsVisibleTo to the test project.
+    /// </summary>
+    internal Func<string, bool>? ConfirmDeleteOverride { get; set; }
+
     private async Task DeleteProfileAsync(Profile? profile)
     {
         if (profile == null) return;
 
-        var result = MessageBox.Show(
-            $"This will permanently delete all data for profile '{profile.DisplayName}'.\n\nAre you sure?",
-            "Confirm Delete",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Warning);
+        var confirmed = ConfirmDeleteOverride?.Invoke(profile.DisplayName)
+            ?? MessageBox.Show(
+                $"This will permanently delete all data for profile '{profile.DisplayName}'.\n\nAre you sure?",
+                "Confirm Delete",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning) == MessageBoxResult.Yes;
 
-        if (result != MessageBoxResult.Yes) return;
+        if (!confirmed) return;
 
         // PIN-protected profiles must be unlocked before deletion — same masked
         // entry + hash validation as the profile unlock flow.

@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using VyralBot.Core.Models;
 using VyralBot.Core.Services.Chat;
 using VyralBot.Core.Services.Commands;
@@ -21,6 +22,34 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     private readonly IEventBus _eventBus;
     private readonly TwitchOAuthService _oAuthService;
     private readonly IChatMessageStore? _chatMessageStore;
+
+    /// <summary>
+    /// Bounded chat-store queue (#54): SafeStoreAsync only enqueues here
+    /// (non-blocking TryWrite); one background consumer drains it serially.
+    /// Under sustained overload the OLDEST pending write is dropped instead
+    /// of queueing unbounded thread-pool work.
+    /// </summary>
+    private const int ChatStoreQueueCapacity = 1024;
+
+    // Fully qualified: this class has a string `Channel` property.
+    private readonly System.Threading.Channels.Channel<ChatStoreItem> _storeQueue =
+        System.Threading.Channels.Channel.CreateBounded<ChatStoreItem>(new BoundedChannelOptions(ChatStoreQueueCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleWriter = false,
+            SingleReader = true
+        });
+
+    private readonly CancellationTokenSource _storeShutdownCts = new();
+    private readonly Task? _storeConsumerTask;
+
+    // Exactly-once guard for disposing _storeShutdownCts (#156): 0 = not yet
+    // scheduled, 1 = scheduled/performed. Interlocked so a re-entered or
+    // concurrent Dispose cannot schedule the disposal twice.
+    private int _storeShutdownCtsDisposalScheduled;
+
+    private sealed record ChatStoreItem(string Platform, string Channel, IEvent Event);
+
     private readonly IDataService? _dataService;
     private readonly ITwitchEventSubService? _eventSubService;
     private LightweightTwitchIrc? _client;
@@ -31,6 +60,14 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     private bool _disposed;
     private bool _intentionalDisconnect;
     private CancellationTokenSource? _reconnectCts;
+
+    // Single-flight guard (#107): 0 = no reconnect/refresh loop active,
+    // 1 = one loop (ReconnectAsync or RefreshAndReconnectAsync) is running.
+    // Acquired via Interlocked.CompareExchange in TryBeginReconnectLoop and
+    // cleared in EndReconnectLoop (the loop wrapper's finally) so repeated
+    // disconnect/auth-failure signals cannot stack concurrent loops that
+    // dispose and replace each other's _client.
+    private int _reconnectLoopRunning;
     private Platform? _platform;
 
     public bool IsConnected => _client?.IsConnected ?? false;
@@ -53,6 +90,13 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
         _chatMessageStore = chatMessageStore;
         _dataService = dataService;
         _eventSubService = eventSubService;
+
+        // Single chat-store consumer (#54): started only when a store is
+        // present; it is the ONLY task that ever calls the store.
+        if (_chatMessageStore != null)
+        {
+            _storeConsumerTask = Task.Run(StoreWritesLoopAsync);
+        }
     }
 
     /// <summary>
@@ -174,7 +218,7 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     public async Task DisconnectAsync()
     {
         _intentionalDisconnect = true;
-        _reconnectCts?.Cancel();
+        CancelReconnectLoop();
 
         if (_eventSubService != null)
         {
@@ -196,7 +240,11 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     }
 
     /// <summary>
-    /// Sends a chat message.
+    /// Sends a chat message. Throws <see cref="InvalidOperationException"/>
+    /// when not connected or when the IRC send fails (#458): the entry check
+    /// alone cannot cover a socket that dies between it and the send, so the
+    /// failure from <see cref="LightweightTwitchIrc.SendMessageAsync"/>
+    /// propagates to the caller instead of being swallowed.
     /// </summary>
     public async Task SendMessageAsync(string message)
     {
@@ -1451,6 +1499,105 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
 
 #endregion
 
+    /// <summary>
+    /// Claims the single reconnect/refresh slot (#107). Returns the new loop's
+    /// <see cref="CancellationTokenSource"/> together with its
+    /// <see cref="CancellationToken"/> — the source is installed as
+    /// <see cref="_reconnectCts"/>, cancelling AND disposing any previous
+    /// source so disconnects cannot leak undisposed sources — or <c>null</c>
+    /// when a loop is already running (or the service is disposed, or an
+    /// intentional disconnect landed after the claim — #235), in which
+    /// case the caller must not spawn another loop. The slot is held for the
+    /// loop's whole life and released by <see cref="EndReconnectLoop"/> from
+    /// the loop wrapper's <c>finally</c>.
+    /// </summary>
+    private (CancellationTokenSource Cts, CancellationToken Token)? TryBeginReconnectLoop()
+    {
+        if (_disposed)
+        {
+            return null;
+        }
+
+        if (Interlocked.CompareExchange(ref _reconnectLoopRunning, 1, 0) != 0)
+        {
+            return null;
+        }
+
+        var cts = new CancellationTokenSource();
+
+        // Capture the token BEFORE publishing the source (#208): until the
+        // exchange below, no other thread can obtain the source, so a
+        // racing Dispose/replace can never dispose it before its token is
+        // copied. Callers run the loop on this captured token — never a
+        // deferred token read on the thread-pool thread.
+        var token = cts.Token;
+
+        var previous = Interlocked.Exchange(ref _reconnectCts, cts);
+        if (previous != null)
+        {
+            try { previous.Cancel(); } catch (ObjectDisposedException) { }
+            previous.Dispose();
+        }
+
+        // Dispose or an intentional disconnect may have raced the claim
+        // above (Dispose flips _disposed first, then takes _reconnectCts;
+        // DisconnectAsync sets _intentionalDisconnect, then cancels
+        // whatever _reconnectCts currently holds — which, before the
+        // publish above, was not this fresh source): if either landed,
+        // hand the slot straight back instead of running a loop on a dead
+        // or deliberately disconnected service. The fresh source is
+        // cancelled first (a racing Dispose may already have cancelled
+        // AND disposed it, hence the ObjectDisposedException guard), then
+        // EndReconnectLoop detaches/disposes it and releases the slot.
+        // An intentional disconnect landing AFTER this recheck still
+        // finds the fresh source published in _reconnectCts and cancels
+        // its token via CancelReconnectLoop, so the dispatched loop
+        // observes cancellation at its first token check (#235) — and the
+        // loops recheck again immediately before and after their
+        // token-less ConnectAsync, covering a disconnect landing during
+        // teardown or during the connect itself (#303).
+        if (_disposed || _intentionalDisconnect)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+            EndReconnectLoop(cts);
+            return null;
+        }
+
+        return (cts, token);
+    }
+
+    /// <summary>
+    /// Releases the single-flight slot held by <paramref name="loopCts"/> and
+    /// disposes that source. Order matters: the field is detached (only if it
+    /// still points at this loop's source) and the source disposed BEFORE the
+    /// flag is cleared, and the flag clear is the final step — a new loop can
+    /// only be claimed afterwards, so this method can never clear a successor
+    /// loop's flag. Dispose may already have taken and disposed the source;
+    /// <see cref="CancellationTokenSource.Dispose"/> is idempotent, so the
+    /// double dispose here is safe.
+    /// </summary>
+    private void EndReconnectLoop(CancellationTokenSource loopCts)
+    {
+        Interlocked.CompareExchange(ref _reconnectCts, null, loopCts);
+        loopCts.Dispose();
+        Interlocked.Exchange(ref _reconnectLoopRunning, 0);
+    }
+
+    /// <summary>
+    /// Cancels the current loop's token without disposing the source (the
+    /// loop wrapper's finally owns disposal via <see cref="EndReconnectLoop"/>,
+    /// and <see cref="Dispose"/> takes ownership while tearing down). Never
+    /// waits on the single-flight guard, so shutdown stays prompt.
+    /// </summary>
+    private void CancelReconnectLoop()
+    {
+        var cts = _reconnectCts;
+        if (cts == null) return;
+
+        try { cts.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
     private void OnConnected(object? sender, EventArgs e)
     {
         _logger.LogInformation("Twitch client connected");
@@ -1460,21 +1607,57 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     {
         _logger.LogWarning("Twitch authentication failed - attempting token refresh");
 
-        // Attempt token refresh if we have a refresh token
-        if (!string.IsNullOrEmpty(_refreshToken))
+        // Intentional-disconnect early-out (#208): mirrors OnDisconnected.
+        // A stale auth failure arriving after the streamer deliberately
+        // disconnected (or during teardown) must not start a refresh loop
+        // that resurrects the client — no reconnect storm against a socket
+        // that was closed on purpose.
+        if (_intentionalDisconnect || _disposed)
         {
-            _ = Task.Run(async () => await RefreshAndReconnectAsync());
+            _logger.LogInformation("Twitch authentication failed after intentional disconnect - not attempting token refresh");
+            return;
         }
-        else
+
+        // Attempt token refresh if we have a refresh token
+        if (string.IsNullOrEmpty(_refreshToken))
         {
             _logger.LogError("No refresh token available - cannot refresh Twitch token");
+            return;
         }
+
+        // Single-flight (#107): never stack a second refresh/reconnect loop.
+        // The token comes back captured before publish (#208), so the
+        // dispatched loop runs on it even if Dispose lands first.
+        var begin = TryBeginReconnectLoop();
+        if (begin == null)
+        {
+            _logger.LogInformation("Twitch reconnect/refresh already in progress - ignoring authentication failure");
+            return;
+        }
+
+        var (reconnectCts, reconnectToken) = begin.Value;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RefreshAndReconnectAsync(reconnectToken);
+            }
+            finally
+            {
+                EndReconnectLoop(reconnectCts);
+            }
+        });
     }
 
-    private async Task RefreshAndReconnectAsync()
+    private async Task RefreshAndReconnectAsync(CancellationToken cancellationToken = default)
     {
         try
         {
+            // Cancelled (Dispose / intentional disconnect) while this loop was
+            // queued behind the single-flight guard: do not resurrect a client.
+            if (cancellationToken.IsCancellationRequested) return;
+
             _logger.LogInformation("Refreshing Twitch access token...");
             // Ensure OAuth client credentials are loaded before attempting a refresh
             try
@@ -1497,6 +1680,14 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
 
                 _logger.LogInformation("Successfully refreshed Twitch access token, reconnecting...");
 
+                // Cancelled during the refresh round-trips: tokens are saved
+                // above, but do not tear down/recreate the client anymore.
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    _logger.LogInformation("Twitch token refresh cancelled before reconnect - not reconnecting");
+                    return;
+                }
+
                 // Disconnect old client
                 if (_client != null)
                 {
@@ -1516,7 +1707,56 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
                 _client.Disconnected += OnDisconnected;
                 _client.AuthenticationFailed += OnAuthenticationFailed;
 
+                // Cancelled (#303) during the teardown/create above, after
+                // the last token check: ConnectAsync takes no token, so
+                // observe the deliberate disconnect/dispose here — immediately
+                // before opening the socket — and tear down the never-connected
+                // replacement instead of resurrecting the client.
+                if (cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed)
+                {
+                    _logger.LogInformation("Twitch token refresh cancelled before reconnect - not reconnecting");
+                    var cancelledClient = _client;
+                    if (cancelledClient != null)
+                    {
+                        cancelledClient.Connected -= OnConnected;
+                        cancelledClient.MessageReceived -= OnMessageReceived;
+                        cancelledClient.Disconnected -= OnDisconnected;
+                        cancelledClient.AuthenticationFailed -= OnAuthenticationFailed;
+                        cancelledClient.Dispose();
+                        if (ReferenceEquals(_client, cancelledClient))
+                        {
+                            _client = null;
+                        }
+                    }
+
+                    return;
+                }
+
                 await _client.ConnectAsync(_botUsername!, _accessToken, _channel!);
+
+                // Cancelled (#303) during the token-less ConnectAsync await:
+                // only observable now. Tear down the just-connected client
+                // and skip the success path instead of ending JOINed after
+                // a deliberate disconnect.
+                if (cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed)
+                {
+                    _logger.LogInformation("Twitch reconnect cancelled after connect - disconnecting replacement client");
+                    var cancelledClient = _client;
+                    if (cancelledClient != null)
+                    {
+                        cancelledClient.Connected -= OnConnected;
+                        cancelledClient.MessageReceived -= OnMessageReceived;
+                        cancelledClient.Disconnected -= OnDisconnected;
+                        cancelledClient.AuthenticationFailed -= OnAuthenticationFailed;
+                        cancelledClient.Dispose();
+                        if (ReferenceEquals(_client, cancelledClient))
+                        {
+                            _client = null;
+                        }
+                    }
+
+                    return;
+                }
 
                 _logger.LogInformation("Successfully reconnected to Twitch with refreshed token");
             }
@@ -1541,9 +1781,33 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
             !string.IsNullOrEmpty(_accessToken) &&
             !string.IsNullOrEmpty(_channel))
         {
+            // Single-flight (#107): the read loop can raise Disconnected
+            // repeatedly; only the first signal starts a loop. The token
+            // is captured before the source is published (#208) and handed
+            // to the loop directly — never re-read on the thread-pool
+            // thread, where a racing Dispose/replace may already have
+            // cancelled and disposed the source.
+            var begin = TryBeginReconnectLoop();
+            if (begin == null)
+            {
+                _logger.LogInformation("Twitch reconnect/refresh already in progress - ignoring disconnect");
+                return;
+            }
+
+            var (reconnectCts, reconnectToken) = begin.Value;
+
             _logger.LogInformation("Attempting to reconnect to Twitch...");
-            _reconnectCts = new CancellationTokenSource();
-            _ = Task.Run(async () => await ReconnectAsync(_reconnectCts.Token));
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await ReconnectAsync(reconnectToken);
+                }
+                finally
+                {
+                    EndReconnectLoop(reconnectCts);
+                }
+            });
         }
     }
 
@@ -1585,10 +1849,67 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
                 _client.Disconnected += OnDisconnected;
                 _client.AuthenticationFailed += OnAuthenticationFailed;
 
+                // Cancelled (#303) during the teardown/create above, after
+                // the post-delay token check: ConnectAsync takes no token,
+                // so observe the deliberate disconnect/dispose here —
+                // immediately before opening the socket — and tear down the
+                // never-connected replacement instead of resurrecting it.
+                if (cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed)
+                {
+                    _logger.LogInformation("Twitch reconnection cancelled before reconnect - not reconnecting");
+                    var cancelledClient = _client;
+                    if (cancelledClient != null)
+                    {
+                        cancelledClient.Connected -= OnConnected;
+                        cancelledClient.MessageReceived -= OnMessageReceived;
+                        cancelledClient.Disconnected -= OnDisconnected;
+                        cancelledClient.AuthenticationFailed -= OnAuthenticationFailed;
+                        cancelledClient.Dispose();
+                        if (ReferenceEquals(_client, cancelledClient))
+                        {
+                            _client = null;
+                        }
+                    }
+
+                    break;
+                }
+
                 await _client.ConnectAsync(_botUsername!, _accessToken!, _channel!);
+
+                // Cancelled (#303) during the token-less ConnectAsync
+                // await: only observable now. Tear down the just-connected
+                // client and stop instead of returning success and ending
+                // JOINed after a deliberate disconnect.
+                if (cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed)
+                {
+                    _logger.LogInformation("Twitch reconnection cancelled after connect - disconnecting replacement client");
+                    var cancelledClient = _client;
+                    if (cancelledClient != null)
+                    {
+                        cancelledClient.Connected -= OnConnected;
+                        cancelledClient.MessageReceived -= OnMessageReceived;
+                        cancelledClient.Disconnected -= OnDisconnected;
+                        cancelledClient.AuthenticationFailed -= OnAuthenticationFailed;
+                        cancelledClient.Dispose();
+                        if (ReferenceEquals(_client, cancelledClient))
+                        {
+                            _client = null;
+                        }
+                    }
+
+                    break;
+                }
 
                 _logger.LogInformation("Successfully reconnected to Twitch");
                 return; // Success
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Deliberate disconnect/Dispose during the backoff delay
+                // (#303): cancellation, not a failed attempt — stop quietly
+                // instead of logging an attempt failure and retrying.
+                _logger.LogInformation("Twitch reconnection cancelled");
+                break;
             }
             catch (Exception ex)
             {
@@ -1596,15 +1917,120 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
             }
         }
 
-        if (retryCount >= maxRetries)
+        // #323: a final attempt cancelled by an intentional disconnect /
+        // dispose is a cancellation, not a failure — route it to the
+        // cancelled outcome instead of the misleading "failed after
+        // 5 attempts" error. The recheck covers every cancellation exit
+        // (delay, before-connect and after-connect guards) plus a
+        // disconnect landing after the last failed attempt's catch.
+        LogReconnectOutcome(retryCount, maxRetries,
+            cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed);
+    }
+
+    /// <summary>
+    /// Logs the reconnect loop's terminal outcome (#323). A cancelled
+    /// final attempt logs a cancelled outcome, never the failure error;
+    /// a genuine failure on the final attempt keeps the error. Attempts
+    /// before the final one log nothing here — their cancellation exits
+    /// already logged at the exit path (#303).
+    /// </summary>
+    private void LogReconnectOutcome(int retryCount, int maxRetries, bool cancelled)
+    {
+        if (retryCount < maxRetries) return;
+
+        if (cancelled)
         {
-            _logger.LogError("Failed to reconnect to Twitch after {MaxRetries} attempts", maxRetries);
+            _logger.LogInformation("Twitch reconnection cancelled on final attempt {Attempt}/{MaxRetries} - not reporting reconnect failure", retryCount, maxRetries);
+            return;
+        }
+
+        _logger.LogError("Failed to reconnect to Twitch after {MaxRetries} attempts", maxRetries);
+    }
+
+    /// <summary>
+    /// Publishes an event without blocking the IRC read thread on handler
+    /// execution. Invoked directly from the sync callback (no Task.Run):
+    /// PublishAsync is a non-blocking channel write that completes
+    /// synchronously in the normal path, so the enqueue happens on the
+    /// callback thread, in arrival order, before the helper's first await
+    /// that could suspend (#33). Failures are swallowed and logged so a
+    /// publish can never break the read loop.
+    /// </summary>
+    private async Task SafePublishAsync<TEvent>(TEvent evt, string eventName, string username)
+        where TEvent : IEvent
+    {
+        try
+        {
+            await _eventBus.PublishAsync(evt).ConfigureAwait(false);
+            _logger.LogDebug("Published {Event} from {Username}", eventName, username);
+        }
+        catch (Exception pubEx)
+        {
+            _logger.LogError(pubEx, "Failed to publish {Event} to EventBus", eventName);
+        }
+    }
+
+    /// <summary>
+    /// Enqueues a chat event for persistence without blocking the IRC read
+    /// thread (#54). This is a non-blocking TryWrite to the bounded
+    /// DropOldest store queue: it never spawns a task per message and never
+    /// blocks; under sustained overload the oldest PENDING write is dropped
+    /// instead of queueing unboundedly. The single background consumer
+    /// (<see cref="StoreWritesLoopAsync"/>) performs the real SQLite I/O
+    /// serially in arrival order — no per-message Task.Run racing the other
+    /// writes (the pre-#54 behaviour) — and logs failures exactly as the old
+    /// per-message task did (#44), so a faulted write is never lost silently
+    /// and never faults the consumer or the caller.
+    /// </summary>
+    private void SafeStoreAsync(TwitchChatMessageEvent chatEvent)
+    {
+        if (_chatMessageStore == null || _disposed)
+        {
+            return;
+        }
+
+        // TryWrite returns false only once the queue is completed (Dispose);
+        // with DropOldest it otherwise always succeeds without blocking.
+        _storeQueue.Writer.TryWrite(new ChatStoreItem("Twitch", _channel ?? "Unknown", chatEvent));
+    }
+
+    /// <summary>
+    /// Single-consumer store loop (#54): drains <see cref="_storeQueue"/>
+    /// serially, awaiting each store write in arrival order. A faulting
+    /// write is caught and logged (same message as the old per-message
+    /// Task.Run) and the loop continues with the next item.
+    /// </summary>
+    private async Task StoreWritesLoopAsync()
+    {
+        var store = _chatMessageStore!;
+
+        try
+        {
+            await foreach (var item in _storeQueue.Reader.ReadAllAsync(_storeShutdownCts.Token).ConfigureAwait(false))
+            {
+                try
+                {
+                    await store.AddAsync(item.Platform, item.Channel, item.Event).ConfigureAwait(false);
+                }
+                catch (Exception storeEx)
+                {
+                    _logger.LogError(storeEx, "Failed to store Twitch chat message from {Username} in the message store", (item.Event as TwitchChatMessageEvent)?.Username ?? "unknown");
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown (Dispose cancels the token) - fall through.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Twitch chat-store consumer loop terminated unexpectedly");
         }
     }
 
     private void OnMessageReceived(object? sender, TwitchMessageEventArgs e)
     {
-        _logger.LogInformation("Received Twitch message from {Username}: {Message}",
+        _logger.LogDebug("Received Twitch message from {Username}: {Message}",
             e.Username, e.Message);
 
         try
@@ -1627,20 +2053,12 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
                 Emotes = new List<string>()
             };
 
-            // Publish to EventBus using fire-and-forget to avoid blocking the WebSocket read thread
-            // CRITICAL: .GetAwaiter().GetResult() was blocking the IRC read loop and preventing message delivery
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await _eventBus.PublishAsync(chatEvent);
-                    _logger.LogDebug("Published TwitchChatMessageEvent from {Username}", e.Username);
-                }
-                catch (Exception pubEx)
-                {
-                    _logger.LogError(pubEx, "Failed to publish TwitchChatMessageEvent to EventBus");
-                }
-            });
+            // Publish directly (no Task.Run): the channel write is non-blocking
+            // and synchronous in the normal path, so arrival order is preserved
+            // without blocking the WebSocket read thread on handlers (#33).
+            // (Blocking on it with .GetAwaiter().GetResult() was the original
+            // IRC-loop stall — invoking the async helper direct is not that.)
+            _ = SafePublishAsync(chatEvent, nameof(TwitchChatMessageEvent), e.Username);
 
             // Also publish the platform-agnostic chat message event so unified
             // pipelines (commands, currency, giveaways, polls, watchtime) run for
@@ -1659,33 +2077,22 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
                 IsBroadcaster = e.IsBroadcaster
             };
 
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await _eventBus.PublishAsync(genericEvent);
-                    _logger.LogDebug("Published ChatMessageReceivedEvent from Twitch user {Username}", e.Username);
-                }
-                catch (Exception pubEx)
-                {
-                    _logger.LogError(pubEx, "Failed to publish ChatMessageReceivedEvent to EventBus");
-                }
-            });
+            _ = SafePublishAsync(genericEvent, nameof(ChatMessageReceivedEvent), e.Username);
 
             // Store to database (always store - TwitchChatEnabled controls display, not storage)
             if (_platform?.TwitchChatEnabled ?? true)
             {
                 _logger.LogDebug("💾 Storing Twitch message in database for channel: {Channel}", _channel ?? "Unknown");
-                _chatMessageStore?.AddAsync("Twitch", _channel ?? "Unknown", chatEvent);
+                SafeStoreAsync(chatEvent);
             }
             else
             {
                 // Still store even when disabled - user may want to load history later
                 _logger.LogDebug("💾 Storing Twitch message (TwitchChatEnabled=false): {Username}", e.Username);
-                _chatMessageStore?.AddAsync("Twitch", _channel ?? "Unknown", chatEvent);
+                SafeStoreAsync(chatEvent);
             }
 
-            _logger.LogInformation("✅ Twitch chat message processed: {Username}: {Message}", e.Username, e.Message);
+            _logger.LogDebug("✅ Twitch chat message processed: {Username}: {Message}", e.Username, e.Message);
         }
         catch (Exception ex)
         {
@@ -1693,13 +2100,89 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
         }
     }
 
+    /// <summary>
+    /// Disposes <see cref="_storeShutdownCts"/> exactly once (#156, mirroring
+    /// the #115 YouTube fix): immediately when no consumer is running,
+    /// otherwise on consumer completion — without waiting for it, so a stuck
+    /// store write cannot hang shutdown and the consumer's
+    /// <c>ReadAllAsync</c> never observes a disposed token source (which
+    /// could surface ObjectDisposedException in the loop). The Interlocked
+    /// guard keeps re-entered/concurrent Dispose calls from scheduling the
+    /// disposal twice; <see cref="CancellationTokenSource.Dispose"/> is
+    /// idempotent as a backstop.
+    /// </summary>
+    private void DisposeStoreShutdownCtsWhenConsumerEnds()
+    {
+        if (Interlocked.Exchange(ref _storeShutdownCtsDisposalScheduled, 1) != 0)
+        {
+            return;
+        }
+
+        if (_storeConsumerTask is null || _storeConsumerTask.IsCompleted)
+        {
+            _storeShutdownCts.Dispose();
+        }
+        else
+        {
+            _ = _storeConsumerTask.ContinueWith(
+                _ => _storeShutdownCts.Dispose(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
 
+        // Flip _disposed FIRST (#107): TryBeginReconnectLoop re-checks it after
+        // claiming the single-flight slot, so a disconnect racing Dispose can
+        // never install a fresh loop on this dead service. Taking the source
+        // via Exchange (instead of field-read + Cancel + Dispose) makes the
+        // cancel race-free against the loop wrapper's EndReconnectLoop, and
+        // nothing here waits on the loop or the guard — cancellation is
+        // prompt and Dispose cannot hang on a running loop.
+        _disposed = true;
         _intentionalDisconnect = true;
-        _reconnectCts?.Cancel();
-        _reconnectCts?.Dispose();
+        var reconnectCts = Interlocked.Exchange(ref _reconnectCts, null);
+        if (reconnectCts != null)
+        {
+            try
+            {
+                reconnectCts.Cancel();
+            }
+            catch (Exception ex)
+            {
+                // A previous partial Dispose may already have disposed the
+                // reconnect CTS: cancelling it again throws
+                // ObjectDisposedException, which must neither surface to
+                // callers nor skip the shutdown handling below (#156).
+                _logger.LogWarning(ex, "Error cancelling Twitch reconnect");
+            }
+
+            reconnectCts.Dispose();
+        }
+
+        // Stop the chat-store consumer (#54): complete the queue and cancel
+        // the loop WITHOUT waiting for it (no shutdown hang); the discarded
+        // consumer task observes the cancellation and ends on its own. Any
+        // still-queued writes are dropped, as with TextToSpeechService.
+        try
+        {
+            _storeQueue.Writer.TryComplete();
+            _storeShutdownCts.Cancel();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Error stopping Twitch chat-store consumer");
+        }
+
+        // Dispose the shutdown CTS (#156): cancel-only leaked it. Outside
+        // the try/catch above so a failed TryComplete/Cancel cannot skip
+        // it, and scheduled before the EventSub/client disposal below so
+        // a fault there cannot skip it either.
+        DisposeStoreShutdownCtsWhenConsumerEnds();
 
         // Dispose EventSub
         if (_eventSubService != null)
@@ -1725,8 +2208,6 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
             _client.Dispose();
             _client = null;
         }
-
-        _disposed = true;
 
         _logger.LogInformation("TwitchService disposed");
     }

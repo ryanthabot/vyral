@@ -65,7 +65,7 @@ public class ModCommandEngineTests
     [Fact]
     public async Task Ignores_Messages_When_No_ModChannel_Configured()
     {
-        var t = MakeEngine(modChannel: () => null);
+        var t = MakeEngine(modChannel: _ => Task.FromResult<string?>(null));
 
         await t.Engine.HandleMessageAsync(Msg("!mod kick @spammer"));
 
@@ -76,7 +76,7 @@ public class ModCommandEngineTests
     [Fact]
     public async Task Ignores_Messages_When_ModChannel_Id_Is_Empty()
     {
-        var t = MakeEngine(modChannel: () => "  ");
+        var t = MakeEngine(modChannel: _ => Task.FromResult<string?>("  "));
 
         await t.Engine.HandleMessageAsync(Msg("!mod kick @spammer"));
 
@@ -549,10 +549,15 @@ public class ModCommandEngineTests
 
         var reply = Assert.Single(t.Bot.SentMessages);
         Assert.Contains("✨", reply.Content);
+        // Canonical streamfx audit written by the shared StreamEffectPayloads
+        // helper BEFORE publishing (same shape as the router path) — exactly
+        // one row, not the engine's generic post-execution audit.
         var audit = Assert.Single(t.Data.ModActions);
-        Assert.Equal("flashlights", audit.Action);
+        Assert.Equal("streamfx:flashlights", audit.Action);
         Assert.Equal("lamps", audit.ModUsername);
         Assert.Equal(ModSender, audit.ModUserId);
+        Assert.Equal(ModChannelId, audit.TargetUsername);
+        Assert.Equal("", audit.TargetUserId);
     }
 
     // ------------------------------------------------------------------
@@ -638,7 +643,7 @@ public class ModCommandEngineTests
 
     private sealed class Harness
     {
-        public Harness(Func<string?>? modChannel = null, IEventBus? bus = null)
+        public Harness(Func<string?, Task<string?>>? modChannel = null, IEventBus? bus = null)
         {
             Data = new FakeDataService();
             Currency = new FakeCurrencyService();
@@ -653,7 +658,7 @@ public class ModCommandEngineTests
                 Roles, new ModTierResolver(Roles, Bot), Data, Currency, Giveaways, Polls, Bus,
                 NullLogger<ModCommandEngine>.Instance)
             {
-                ModChannelIdProvider = modChannel ?? (() => ModChannelId),
+                ModChannelIdProvider = modChannel ?? (_ => Task.FromResult<string?>(ModChannelId)),
                 BotResolver = _ => Bot,
             };
         }
@@ -668,7 +673,7 @@ public class ModCommandEngineTests
         public ModCommandEngine Engine { get; }
     }
 
-    private static Harness MakeEngine(Func<string?>? modChannel = null, IEventBus? bus = null)
+    private static Harness MakeEngine(Func<string?, Task<string?>>? modChannel = null, IEventBus? bus = null)
         => new(modChannel, bus);
 
     private static void PromoteAdmin(Harness t) => t.Roles.Store[AdminSender] = "Admin";
@@ -710,13 +715,23 @@ public class FakeDataService : IDataService
     public Dictionary<string, ModRoleAssignment> ModRoleAssignments { get; } = new(StringComparer.Ordinal);
     public Dictionary<Guid, Giveaway> Giveaways { get; } = new();
     public Dictionary<Guid, Poll> Polls { get; } = new();
+    public Dictionary<string, string?> ConfigValues { get; } = new(StringComparer.Ordinal);
+    public List<DiscordBot> DiscordBots { get; } = new();
 
     private const string NotImplemented = "Not needed for mod engine tests.";
 
     // ----- Mod system (real behavior) -----
 
+    /// <summary>When set, SaveModActionAsync throws (audit-outage simulation).</summary>
+    public bool ThrowOnSaveModAction { get; set; }
+
     public Task SaveModActionAsync(ModAction action)
     {
+        if (ThrowOnSaveModAction)
+        {
+            throw new InvalidOperationException("Audit store unavailable (test).");
+        }
+
         ModActions.Add(action);
         return Task.CompletedTask;
     }
@@ -795,7 +810,8 @@ public class FakeDataService : IDataService
     public Task<Platform?> GetPlatformByIdAsync(Guid id) => throw new NotImplementedException(NotImplemented);
     public Task SavePlatformAsync(Platform platform) => throw new NotImplementedException(NotImplemented);
     public Task DeletePlatformAsync(Guid id) => throw new NotImplementedException(NotImplemented);
-    public Task<IEnumerable<DiscordBot>> GetDiscordBotsAsync() => throw new NotImplementedException(NotImplemented);
+    public Task<IEnumerable<DiscordBot>> GetDiscordBotsAsync()
+        => Task.FromResult<IEnumerable<DiscordBot>>(DiscordBots.ToList());
     public Task SaveDiscordBotAsync(DiscordBot bot) => throw new NotImplementedException(NotImplemented);
     public Task DeleteDiscordBotAsync(string id) => throw new NotImplementedException(NotImplemented);
     public Task<string?> GetAssignedChannelIdsAsync(string botId) => throw new NotImplementedException(NotImplemented);
@@ -805,7 +821,8 @@ public class FakeDataService : IDataService
     public Task DeleteWorkflowAsync(string id) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<WorkflowExecution>> GetWorkflowExecutionsAsync(string? workflowId = null, int limit = 50) => throw new NotImplementedException(NotImplemented);
     public Task SaveWorkflowExecutionAsync(WorkflowExecution execution) => throw new NotImplementedException(NotImplemented);
-    public Task<string?> GetConfigValueAsync(string key) => throw new NotImplementedException(NotImplemented);
+    public Task<string?> GetConfigValueAsync(string key)
+        => Task.FromResult(ConfigValues.TryGetValue(key, out var value) ? value : null);
     public Task SetConfigValueAsync(string key, string value, string? category = null) => throw new NotImplementedException(NotImplemented);
     public Task<bool> DeleteConfigValueAsync(string key, string? category = null) => throw new NotImplementedException(NotImplemented);
     public Task<IEnumerable<Config>> GetConfigsByCategoryAsync(string category) => throw new NotImplementedException(NotImplemented);
@@ -997,7 +1014,9 @@ public class FakeDataService : IDataService
     public Task UpdateVariableValueAsync(string name, string? value) => throw new NotImplementedException(NotImplemented);
 }
 
-/// <summary>Records currency operations against an in-memory balance table.</summary>
+/// <summary>Records currency operations against an in-memory balance table.
+/// Add/Remove reject amount &lt;= 0 exactly like production (#274; pinned in
+/// CurrencyFakeNonPositiveAmountPinTests).</summary>
 public class FakeCurrencyService : ICurrencyService
 {
     public Dictionary<string, int> Balances { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -1016,6 +1035,10 @@ public class FakeCurrencyService : ICurrencyService
 
     public Task<bool> AddCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Earn")
     {
+        // #274: mirror production CurrencyService amount<=0 guard (false, no
+        // credit/record) — see CurrencyFakeNonPositiveAmountPinTests.
+        if (amount <= 0)
+            return Task.FromResult(false);
         Adds.Add((username, platform, amount, transactionType));
         Balances[Key(username, platform)] = GetSync(username, platform) + amount;
         return Task.FromResult(true);
@@ -1023,6 +1046,8 @@ public class FakeCurrencyService : ICurrencyService
 
     public Task<bool> RemoveCurrencyAsync(string username, string platform, int amount, string reason, string transactionType = "Spend")
     {
+        if (amount <= 0)
+            return Task.FromResult(false);
         if (GetSync(username, platform) < amount)
         {
             return Task.FromResult(false);

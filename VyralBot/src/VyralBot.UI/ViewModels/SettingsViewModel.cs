@@ -46,6 +46,7 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
     private readonly ObsEngine _obsEngine;
     private readonly ObsStudioService _obsStudioService;
     private readonly IProcessManager _processManager;
+    private readonly PlatformConnectionService _connectionService;
     private bool _categorySettingsLoaded;
 
     public WebServerSettingsViewModel WebServerSettingsViewModel => _webServerSettingsViewModel;
@@ -379,7 +380,8 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
         ObsEngine obsEngine,
         ObsStudioService obsStudioService,
         IProcessManager processManager,
-        IServiceProvider serviceProvider)
+        IServiceProvider serviceProvider,
+        PlatformConnectionService connectionService)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _profileService = profileService ?? throw new ArgumentNullException(nameof(profileService));
@@ -402,6 +404,7 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
         _obsStudioService = obsStudioService ?? throw new ArgumentNullException(nameof(obsStudioService));
         _processManager = processManager ?? throw new ArgumentNullException(nameof(processManager));
         _serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
+        _connectionService = connectionService ?? throw new ArgumentNullException(nameof(connectionService));
     }
 
     public async Task InitializeAsync()
@@ -445,32 +448,31 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
         }
     }
 
-    private async Task LoadPlatformConnectionStatusAsync()
+    private Task LoadPlatformConnectionStatusAsync()
     {
         try
         {
-            var twitchPlatform = await _dataService.GetPlatformByNameAsync("Twitch");
-            IsTwitchConnected = twitchPlatform?.Status == "Connected";
+            // LIVE service state, not the persisted DB row: a stale "Connected"
+            // row (expired token, service never started) must not read as
+            // connected here either. TikTok has no live service, so
+            // IsPlatformConnected always returns false for it.
+            IsTwitchConnected = _connectionService.IsPlatformConnected("Twitch");
+            IsKickConnected = _connectionService.IsPlatformConnected("Kick");
+            IsYouTubeConnected = _connectionService.IsPlatformConnected("YouTube");
+            IsTikTokConnected = _connectionService.IsPlatformConnected("TikTok");
+            IsDiscordConnected = _connectionService.IsPlatformConnected("Discord");
 
-            var kickPlatform = await _dataService.GetPlatformByNameAsync("Kick");
-            IsKickConnected = kickPlatform?.Status == "Connected";
-
-            var youtubePlatform = await _dataService.GetPlatformByNameAsync("YouTube");
-            IsYouTubeConnected = youtubePlatform?.Status == "Connected";
-
-            var tiktokPlatform = await _dataService.GetPlatformByNameAsync("TikTok");
-            IsTikTokConnected = tiktokPlatform?.Status == "Connected";
-
-            var discordPlatform = await _dataService.GetPlatformByNameAsync("Discord");
-            IsDiscordConnected = discordPlatform?.Status == "Connected";
-
-            var obsPlatform = await _dataService.GetPlatformByNameAsync("OBS");
-            IsOBSConnected = obsPlatform?.Status == "Connected";
+            // Embedded OBS has no Platform row/live flag here — its readiness
+            // is MainViewModel.IsObsEngineReady. The Settings OBS card simply
+            // routes to the OBS page, so nothing is claimed from this flag.
+            IsOBSConnected = false;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error loading platform connection status");
         }
+
+        return Task.CompletedTask;
     }
 
     [RelayCommand]
@@ -673,7 +675,11 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
     {
         _logger.LogInformation("User clicked: Delete Profile '{DisplayName}' ({Name})", profile.DisplayName, profile.Name);
         
-        if (profile == CurrentProfile)
+        // Compare by NAME, not reference (issue #470): LoadProfilesAsync
+        // normally hands the view the same instance held in CurrentProfile,
+        // but a refreshed list with a stale CurrentProfile reference would
+        // make a reference-equality guard wave the delete through.
+        if (CurrentProfile is not null && profile.Name == CurrentProfile.Name)
         {
             _logger.LogWarning("Cannot delete currently active profile");
             StatusMessage = "Cannot delete the currently active profile.";
@@ -873,21 +879,34 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
 
         try
         {
-            _logger.LogInformation("Deleting profile: {ProfileName}", _profileToDelete.Name);
-            
+            var deletedProfile = _profileToDelete;
+            _logger.LogInformation("Deleting profile: {ProfileName}", deletedProfile.Name);
+
             // Clear database connection to release file locks
             if (_dataService is UI.Services.ProfileAwareDataService profileAwareService)
             {
                 profileAwareService.ClearConnection();
             }
-            
+
             // Give the system time to release file handles
             await Task.Delay(200);
-            
-            await _profileService.DeleteProfileAsync(_profileToDelete.Name);
-            
-            Profiles.Remove(_profileToDelete);
-            StatusMessage = $"Profile '{_profileToDelete.DisplayName}' deleted successfully.";
+
+            await _profileService.DeleteProfileAsync(deletedProfile.Name);
+
+            Profiles.Remove(deletedProfile);
+
+            // Issue #470: if the deleted profile was the current one (the
+            // confirm path can be reached even though RequestDeleteProfile
+            // refuses the active profile), the VM must not keep presenting
+            // the deleted profile as current — MainViewModel's
+            // ProfileSwitchedEvent teardown replaces this VM, but its
+            // handler can lag while this stale state is on screen.
+            if (CurrentProfile is not null && CurrentProfile.Name == deletedProfile.Name)
+            {
+                CurrentProfile = null;
+            }
+
+            StatusMessage = $"Profile '{deletedProfile.DisplayName}' deleted successfully.";
             
             _profileToDelete = null;
             ShowDeleteConfirmation = false;
@@ -928,15 +947,10 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
         }
     }
 
-    [RelayCommand]
-    private async Task NavigateToTwitchSettings()
-    {
-        _logger.LogInformation("User clicked: Navigate to Twitch Settings from Platforms panel");
-        var twitchSettingsViewModel = _serviceProvider.GetRequiredService<TwitchSettingsViewModel>();
-        SelectedPlatformViewModel = twitchSettingsViewModel;
-        ShowPlatformGrid = false;
-        await twitchSettingsViewModel.InitializeAsync();
-    }
+    // Twitch has no dedicated settings page here: its card routes to the
+    // Connections page (Window-level NavigateToPlatformsCommand), where the
+    // real Twitch connection/reconnect/disconnect surface lives. The old
+    // TwitchSettingsViewModel stub page is relabeled, not routed to.
 
     [RelayCommand]
     private async Task NavigateToKickSettings()
@@ -957,24 +971,10 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
     }
 
     // ===== Coming-soon platform cards (Facebook Gaming / Rumble) =====
-    // Bound by SettingsView's platform grid; account linking already supports
-    // both platforms, so only the full integration settings pages are pending.
-
-    [RelayCommand]
-    private async Task SelectFacebookAsync()
-    {
-        _logger.LogInformation("User selected the Facebook Gaming (coming soon) platform card");
-        StatusMessage = "Facebook Gaming support is coming soon — account linking is already compatible.";
-        await ClearStatusAfterDelayAsync();
-    }
-
-    [RelayCommand]
-    private async Task SelectRumbleAsync()
-    {
-        _logger.LogInformation("User selected the Rumble (coming soon) platform card");
-        StatusMessage = "Rumble support is coming soon — account linking is already compatible.";
-        await ClearStatusAfterDelayAsync();
-    }
+    // Disabled "Coming Soon" cards in SettingsView (TikTok pattern), with no
+    // command — an enabled button that only set a status message was the
+    // fake-configure dishonesty in issue #97. Account linking compatibility
+    // does not make these integrations configurable.
 
     // ======================================================================
     // Notifications / Commands / Timers / Automation / Security / Advanced
@@ -1387,6 +1387,14 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
     [ObservableProperty]
     private string _selectedLightProvider = StreamEffectsConfigService.DefaultProvider;
 
+    /// <summary>PM #89 default (streamer-editable): flash cooldown seconds between admitted gated flashes. The kill switch is the provider itself — Provider=None blocks all paths (see LightsManager).</summary>
+    [ObservableProperty]
+    private int _flashCooldownSeconds = StreamEffectsConfigService.DefaultFlashCooldownSeconds;
+
+    /// <summary>PM #89 default (streamer-editable): SetPower debounce milliseconds between admitted gated power changes.</summary>
+    [ObservableProperty]
+    private int _powerDebounceMs = StreamEffectsConfigService.DefaultPowerDebounceMs;
+
     [ObservableProperty]
     private string _hueBridgeIp = string.Empty;
 
@@ -1435,6 +1443,8 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
             _streamFxSnapshot = snapshot;
 
             SelectedLightProvider = snapshot.Provider;
+            FlashCooldownSeconds = snapshot.FlashCooldownSeconds;
+            PowerDebounceMs = snapshot.PowerDebounceMs;
             HueBridgeIp = snapshot.BridgeIp ?? string.Empty;
             HueAppKey = snapshot.AppKey ?? string.Empty;
             WebhookUrl = snapshot.WebhookUrl;
@@ -1483,7 +1493,9 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
                 string.IsNullOrWhiteSpace(FlashColor) ? StreamEffectsConfigService.DefaultFlashColor : FlashColor.Trim(),
                 JsonSerializer.Serialize(
                     DeckActions.Select(d => new StreamDeckAction(d.Id, d.Name, d.Uri)).ToList(),
-                    StreamFxJsonOpts));
+                    StreamFxJsonOpts),
+                FlashCooldownSeconds,
+                PowerDebounceMs);
 
             await _streamEffectsConfigService.SaveSnapshotCoreSettingsAsync(toSave);
             _streamFxSnapshot = toSave;
@@ -1695,7 +1707,10 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
     {
         try
         {
-            StreamFxStatus = await _lightsClient.FlashAsync(FlashColor?.Trim(), FlashTimes, FlashIntervalMs);
+            // Streamer's own local test button: exempt from the offline gate
+            // and the empty-selection refusal (issue #89 PM defaults). The
+            // provider check still applies — Provider=None blocks this too.
+            StreamFxStatus = await _lightsClient.FlashAsync(FlashColor?.Trim(), FlashTimes, FlashIntervalMs, settingsManualTest: true);
         }
         catch (Exception ex)
         {

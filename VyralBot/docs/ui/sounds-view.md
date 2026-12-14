@@ -38,6 +38,30 @@ Sound-file assignment uses the selected library item (Assign/Clear/Test).
 
 - Files live in the profile sounds dir (`ISoundService.GetSoundsDirectory()`);
   supported: .wav, .mp3, .ogg, .m4a.
+- Sound names are plain file names only: `SoundService.ResolveSoundPath`
+  (used by upload/delete/play/exists) rejects empty or rooted names, any
+  directory separator or traversal (`../`, `sub\x.wav`), and verifies the
+  resolved full path stays inside the sounds dir — so a `play_sound` block
+  in imported workflow content cannot name files outside the library.
+  Each API keeps its usual failure mode (upload throws, delete/exists
+  return false, play logs and returns).
+- Two containment residuals are closed in the same resolver (#66): pure
+  dot/space names (`...`, `.. `, `. `) that `Path.GetFullPath` trims onto
+  the sounds directory itself are rejected (no file-name stem remains), and
+  an existing symlink/junction entry in the sounds dir whose final link
+  target (chains, relative targets, dangling links and intermediate
+  directory-link components all resolved component-wise) lies outside the
+  library is rejected for every caller — a link planted by
+  a sync tool or sound pack cannot make play/exists/delete/upload-copy
+  follow it out. Links ending inside still resolve, and plain non-existent
+  names still resolve lexically so new uploads work.
+- Upload de-duplication (#106): when the requested name is taken, suffix
+  candidates (`name_1.wav`, `name_2.wav`, …) that resolve to null — e.g. a
+  planted escaping symlink/junction at that candidate name — are skipped
+  as unusable and the next suffix is tried. The search is bounded
+  (`MaxDedupeAttempts` = 100); if no candidate resolves within the bound,
+  upload throws `ArgumentException` for the requested name (never a null
+  path into `File.Copy`).
 - Per-row play button previews at master volume (`PlayFileCommand`).
 - Per-row **Hotkey** column (KI-55): "Set Hotkey" starts click-to-capture; the
   next modifier+key press registers the combo immediately via

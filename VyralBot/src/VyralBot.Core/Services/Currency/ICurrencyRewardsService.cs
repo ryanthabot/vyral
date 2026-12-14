@@ -28,7 +28,15 @@ public interface ICurrencyRewardsService
     Task DeleteRewardAsync(string rewardId);
 
     /// <summary>
-    /// Redeem a reward for a user.
+    /// Redeem a reward for a user. Atomic: when the cost has been deducted
+    /// but a save then fails, the cost is refunded exactly once and any
+    /// partially-saved redemption row is removed. On durable success of an
+    /// auto-approved reward, exactly one CurrencyRewardRedeemedEvent is
+    /// published (dispatched as "rewardredeemed" workflows); approval-gated
+    /// rewards publish nothing until <see cref="ApproveRedemptionAsync"/>.
+    /// The publish happens inside the per-reward gate (issue #129), so for
+    /// rapid concurrent redeems of the same reward, publish order matches
+    /// durable-save order.
     /// </summary>
     /// <returns>Redemption ID if successful, null if failed</returns>
     Task<string?> RedeemRewardAsync(string rewardId, string username, string platform, string? userInput = null);
@@ -44,12 +52,21 @@ public interface ICurrencyRewardsService
     Task<CurrencyRedemption?> GetRedemptionAsync(string redemptionId);
 
     /// <summary>
-    /// Approve a redemption (moderator action).
+    /// Approve a redemption (moderator action). On success publishes exactly
+    /// one CurrencyRewardRedeemedEvent — the single "rewardredeemed" fan-out
+    /// for an approval-gated redeem — while holding the per-reward gate, so
+    /// racing approvals publish in durable-save order (issue #129).
     /// </summary>
     Task<bool> ApproveRedemptionAsync(string redemptionId, string approvedBy, string? notes = null);
 
     /// <summary>
-    /// Reject a redemption and refund currency (moderator action).
+    /// Reject a pending redemption and refund currency (moderator action).
+    /// Only Pending rows can be rejected. The Rejected claim is saved before
+    /// the refund and the refund's bool result is checked: when the refund
+    /// reports failure the claim is reverted to Pending (CRITICAL-logged) and
+    /// false is returned, so the rejection stays retryable and a refund is
+    /// never claimed when none landed. Approve/Reject/Complete are serialized
+    /// per redemption, so exactly one outcome wins a race.
     /// </summary>
     Task<bool> RejectRedemptionAsync(string redemptionId, string rejectedBy, string? notes = null);
 
@@ -60,6 +77,9 @@ public interface ICurrencyRewardsService
 
     /// <summary>
     /// Check if a user can redeem a reward (cooldown, limits, balance).
+    /// A negative <c>Cost</c> (corrupt legacy/imported row) is rejected
+    /// explicitly, mirroring <see cref="RedeemRewardAsync"/>; a zero cost
+    /// stays redeemable (its charge step is a no-op success, #253/#312).
     /// </summary>
     Task<(bool CanRedeem, string? Reason)> CanRedeemAsync(string rewardId, string username, string platform);
 

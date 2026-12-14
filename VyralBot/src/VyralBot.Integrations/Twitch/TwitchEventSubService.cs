@@ -22,6 +22,23 @@ public class TwitchEventSubService : ITwitchEventSubService
     private readonly IDataService _dataService;
     private readonly EventSubWebsocketClient _eventSubClient;
     private readonly TwitchAPI _twitchApi;
+
+    // Serialises the follower/subscriber counter read-modify-write (#55).
+    // Handlers run concurrently as fire-and-forget, so two simultaneous
+    // follows (or subscribes) could otherwise read the same count across
+    // the Get/Update awaits and both write count+1, losing an increment.
+    // Only the RMW is gated; event publishing stays outside it.
+    //
+    // The gate is deliberately NEVER disposed (#112): Dispose can run
+    // while handlers are queued on WaitAsync or holding the gate, and
+    // disposing a SemaphoreSlim makes the holder's Release() throw
+    // ObjectDisposedException and never wakes queued waiters (they hang
+    // forever). This instance never touches AvailableWaitHandle, so it
+    // owns no unmanaged handle to release — the GC reclaims it with the
+    // service. _disposed instead makes increments that arrive after
+    // Dispose log-and-skip deterministically.
+    private readonly SemaphoreSlim _counterGate = new(1, 1);
+    private int _disposed;
     private bool _isConnected;
     private string? _userId;
     private string? _accessToken;
@@ -39,21 +56,43 @@ public class TwitchEventSubService : ITwitchEventSubService
         
         _twitchApi = new TwitchAPI();
 
-        // Subscribe to connection events
-        _eventSubClient.WebsocketConnected += async (sender, args) => await OnWebsocketConnected(sender, args);
-        _eventSubClient.WebsocketDisconnected += async (sender, args) => await OnWebsocketDisconnected(sender, args);
-        _eventSubClient.ErrorOccurred += async (sender, args) => await OnErrorOccurred(sender, args);
+        // Subscribe to connection events. The client exposes void
+        // EventHandler delegates, so an async lambda here would be async-void:
+        // any fault after an await would escape to the SynchronizationContext
+        // unlogged (and crash a host with none). Every handler therefore goes
+        // through SafeHandleAsync, which logs and swallows faults (#44).
+        _eventSubClient.WebsocketConnected += (sender, args) => _ = SafeHandleAsync(nameof(OnWebsocketConnected), () => OnWebsocketConnected(sender, args));
+        _eventSubClient.WebsocketDisconnected += (sender, args) => _ = SafeHandleAsync(nameof(OnWebsocketDisconnected), () => OnWebsocketDisconnected(sender, args));
+        _eventSubClient.ErrorOccurred += (sender, args) => _ = SafeHandleAsync(nameof(OnErrorOccurred), () => OnErrorOccurred(sender, args));
 
         // Subscribe to Twitch events
-        _eventSubClient.ChannelFollow += async (sender, args) => await OnChannelFollow(sender, args);
-        _eventSubClient.ChannelSubscribe += async (sender, args) => await OnChannelSubscribe(sender, args);
-        _eventSubClient.ChannelSubscriptionMessage += async (sender, args) => await OnChannelSubscriptionMessage(sender, args);
-        _eventSubClient.ChannelSubscriptionGift += async (sender, args) => await OnChannelSubscriptionGift(sender, args);
-        _eventSubClient.ChannelRaid += async (sender, args) => await OnChannelRaid(sender, args);
-        _eventSubClient.ChannelCheer += async (sender, args) => await OnChannelCheer(sender, args);
-        _eventSubClient.ChannelPointsCustomRewardRedemptionAdd += async (sender, args) => await OnChannelPointsCustomRewardRedemptionAdd(sender, args);
-        _eventSubClient.StreamOnline += async (sender, args) => await OnStreamOnline(sender, args);
-        _eventSubClient.StreamOffline += async (sender, args) => await OnStreamOffline(sender, args);
+        _eventSubClient.ChannelFollow += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelFollow), () => OnChannelFollow(sender, args));
+        _eventSubClient.ChannelSubscribe += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelSubscribe), () => OnChannelSubscribe(sender, args));
+        _eventSubClient.ChannelSubscriptionMessage += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelSubscriptionMessage), () => OnChannelSubscriptionMessage(sender, args));
+        _eventSubClient.ChannelSubscriptionGift += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelSubscriptionGift), () => OnChannelSubscriptionGift(sender, args));
+        _eventSubClient.ChannelRaid += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelRaid), () => OnChannelRaid(sender, args));
+        _eventSubClient.ChannelCheer += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelCheer), () => OnChannelCheer(sender, args));
+        _eventSubClient.ChannelPointsCustomRewardRedemptionAdd += (sender, args) => _ = SafeHandleAsync(nameof(OnChannelPointsCustomRewardRedemptionAdd), () => OnChannelPointsCustomRewardRedemptionAdd(sender, args));
+        _eventSubClient.StreamOnline += (sender, args) => _ = SafeHandleAsync(nameof(OnStreamOnline), () => OnStreamOnline(sender, args));
+        _eventSubClient.StreamOffline += (sender, args) => _ = SafeHandleAsync(nameof(OnStreamOffline), () => OnStreamOffline(sender, args));
+    }
+
+    /// <summary>
+    /// Runs one EventSub handler with faults caught and logged. The TwitchLib
+    /// events are void delegates, so the subscription lambdas cannot await —
+    /// without this wrapper a faulted handler would escape as an unhandled
+    /// async-void exception instead of reaching the log (#44).
+    /// </summary>
+    private async Task SafeHandleAsync(string handlerName, Func<Task> handler)
+    {
+        try
+        {
+            await handler().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Twitch EventSub handler {Handler} failed", handlerName);
+        }
     }
 
     public async Task ConnectAsync(string clientId, string accessToken, string userId)
@@ -231,23 +270,70 @@ public class TwitchEventSubService : ITwitchEventSubService
     }
 
     // Event Handlers
+    /// <summary>
+    /// Serialised read-modify-write increment of a persisted counter
+    /// variable (#55), safe across <see cref="Dispose"/> (#112). The gate
+    /// is held across both awaits so concurrent handlers cannot
+    /// interleave between the read and the write; faults are caught and
+    /// logged here (as before), never escaping to
+    /// <see cref="SafeHandleAsync"/>. Increments already in flight when
+    /// Dispose runs complete normally; increments arriving afterwards
+    /// are logged and skipped.
+    /// </summary>
+    private async Task IncrementCounterAsync(string variableName)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            _logger.LogWarning("Skipping {Variable} increment: TwitchEventSubService is disposed", variableName);
+            return;
+        }
+
+        try
+        {
+            await _counterGate.WaitAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException ex)
+        {
+            // Defensive (#112): this service never disposes the gate, but
+            // a disposal fault must never escape and lose the publish
+            // that follows this increment in the calling handler.
+            _logger.LogWarning(ex, "Skipping {Variable} increment: counter gate disposed", variableName);
+            return;
+        }
+
+        try
+        {
+            var currentVar = await _dataService.GetVariableByNameAsync(variableName);
+            if (currentVar?.Value != null && int.TryParse(currentVar.Value, out var count))
+            {
+                await _dataService.UpdateVariableValueAsync(variableName, (count + 1).ToString());
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to update {Variable} variable", variableName);
+        }
+        finally
+        {
+            try
+            {
+                _counterGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Gate disposed concurrently (#112): the RMW above has
+                // already finished, so there is nothing to wake — swallow
+                // instead of faulting the handler that awaits us.
+            }
+        }
+    }
+
     private async Task OnChannelFollow(object? sender, ChannelFollowArgs e)
     {
         // Note: EventSub doesn't provide follower count in the event
         // Would need to query Twitch API separately to get current count
         // For now, just increment existing value if present
-        try
-        {
-            var currentVar = await _dataService.GetVariableByNameAsync("twitch-followercount");
-            if (currentVar?.Value != null && int.TryParse(currentVar.Value, out var count))
-            {
-                await _dataService.UpdateVariableValueAsync("twitch-followercount", (count + 1).ToString());
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to update twitch-followercount variable");
-        }
+        await IncrementCounterAsync("twitch-followercount");
 
         var evt = new TwitchFollowEvent
         {
@@ -266,18 +352,7 @@ public class TwitchEventSubService : ITwitchEventSubService
         // Note: EventSub doesn't provide subscriber count in the event
         // Would need to query Twitch API separately to get current count
         // For now, just increment existing value if present
-        try
-        {
-            var currentVar = await _dataService.GetVariableByNameAsync("twitch-subscribercount");
-            if (currentVar?.Value != null && int.TryParse(currentVar.Value, out var count))
-            {
-                await _dataService.UpdateVariableValueAsync("twitch-subscribercount", (count + 1).ToString());
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to update twitch-subscribercount variable");
-        }
+        await IncrementCounterAsync("twitch-subscribercount");
 
         var evt = new TwitchSubscribeEvent
         {
@@ -420,7 +495,14 @@ public class TwitchEventSubService : ITwitchEventSubService
     public void Dispose()
     {
         // Note: Cannot unsubscribe lambda event handlers
-        // The EventSubWebsocketClient will be disposed by DI container
+        // The EventSubWebsocketClient will be disposed by DI container.
+        // #112: mark disposed so later increments log-and-skip, but do
+        // NOT dispose _counterGate — fire-and-forget handlers may be
+        // queued on it or holding it right now, and disposing it would
+        // fault the holder's Release() and strand queued waiters. The
+        // gate holds no unmanaged wait handle (AvailableWaitHandle is
+        // never accessed), so there is nothing to release.
+        Interlocked.Exchange(ref _disposed, 1);
         _logger.LogInformation("TwitchEventSubService disposed");
     }
 }

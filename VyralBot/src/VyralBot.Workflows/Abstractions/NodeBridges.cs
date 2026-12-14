@@ -104,7 +104,18 @@ public class WorkflowSlashInvocation
     /// <summary>Typed slash-option values keyed by authored parameter name (mirrored under normalized names). Empty for plain commands.</summary>
     public System.Collections.Generic.Dictionary<string, string> OptionValues { get; set; } = new();
     public string Username { get; set; } = string.Empty;
+    /// <summary>Discord snowflake id of the invoking user; empty when unavailable. Seeds the workflow {userId} variable.</summary>
+    public string UserId { get; set; } = string.Empty;
+    /// <summary>
+    /// Guild role names of the invoking user (plus synthesized
+    /// "moderator"/"broadcaster" badges). NULL = not seeded (legacy callers);
+    /// non-null, possibly empty = authoritative seeded list for {userRoles},
+    /// role conditions and permission options.
+    /// </summary>
+    public string[]? RoleNames { get; set; }
     public string ChannelName { get; set; } = string.Empty;
+    /// <summary>Snowflake id of the channel the command was used in; null when unknown. Feeds the per-bot AllowedChannels gate.</summary>
+    public string? ChannelId { get; set; }
     public string? GuildName { get; set; }
     /// <summary>Optional reply channel (interaction followup). Null when the caller replies itself.</summary>
     public Func<string, Task>? Reply { get; set; }
@@ -117,7 +128,18 @@ public class WorkflowComponentInteraction
     /// <summary>Component custom id. Workflow components use "vyralwf:{workflowId}(:{extra})?".</summary>
     public string CustomId { get; set; } = string.Empty;
     public string Username { get; set; } = string.Empty;
+    /// <summary>Discord snowflake id of the invoking user; empty when unavailable. Seeds the workflow {userId} variable.</summary>
+    public string UserId { get; set; } = string.Empty;
+    /// <summary>
+    /// Guild role names of the invoking user (plus synthesized
+    /// "moderator"/"broadcaster" badges). NULL = not seeded (legacy callers);
+    /// non-null, possibly empty = authoritative seeded list for {userRoles},
+    /// role conditions and permission options.
+    /// </summary>
+    public string[]? RoleNames { get; set; }
     public string ChannelName { get; set; } = string.Empty;
+    /// <summary>Snowflake id of the channel the component lives in; null when unknown. Feeds the per-bot AllowedChannels gate.</summary>
+    public string? ChannelId { get; set; }
     public string? GuildName { get; set; }
     /// <summary>Selected values (select menus); empty for buttons.</summary>
     public string[] Values { get; set; } = Array.Empty<string>();

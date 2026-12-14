@@ -41,6 +41,16 @@ public record ChatMessageReceivedEvent : EventBase
     public string? UserId { get; init; }
 
     /// <summary>
+    /// Role names held by the sender when the source platform exposes them
+    /// (Discord guild role names, captured at message time). NULL = the
+    /// publisher did not seed roles (consumers fall back to badge flags);
+    /// a non-null list — possibly empty (DMs, role-less members) — is the
+    /// authoritative seeded role list. Feeds the workflow {userRoles}
+    /// variable alongside the badge-derived names.
+    /// </summary>
+    public IReadOnlyList<string>? RoleNames { get; init; }
+
+    /// <summary>
     /// Raw message text.
     /// </summary>
     public required string Message { get; init; }

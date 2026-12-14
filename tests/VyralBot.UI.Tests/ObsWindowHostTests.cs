@@ -143,6 +143,139 @@ public class ObsWindowHostTests
         }
     }
 
+    [Fact]
+    public void WebSocketConfigEditor_CustomPort_RoundTripsThroughEnableServer()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            // Non-default port (4456) must survive both the read view the
+            // production consumers connect with and the EnableServer rewrite.
+            WriteConfig(dir, """
+                {
+                  "auth_required": true,
+                  "future_key": 123,
+                  "server_enabled": false,
+                  "server_password": "abc123xyz",
+                  "server_port": 4456
+                }
+                """);
+
+            var before = ObsWebSocketConfigEditor.Read(dir);
+            Assert.NotNull(before);
+            Assert.Equal(4456, before.Port);
+            Assert.Equal("abc123xyz", before.ServerPassword);
+            Assert.False(before.ServerEnabled);
+            Assert.True(before.AuthRequired);
+
+            Assert.True(ObsWebSocketConfigEditor.EnableServer(dir));
+
+            var after = ObsWebSocketConfigEditor.Read(dir);
+            Assert.NotNull(after);
+            Assert.True(after.ServerEnabled);
+            Assert.Equal(4456, after.Port);
+            Assert.Equal("abc123xyz", after.ServerPassword);
+            Assert.True(after.AuthRequired);
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(ConfigPath(dir)));
+            Assert.Equal(4456, doc.RootElement.GetProperty("server_port").GetInt32());
+            Assert.True(doc.RootElement.GetProperty("server_enabled").GetBoolean());
+            Assert.Equal("abc123xyz", doc.RootElement.GetProperty("server_password").GetString());
+            Assert.Equal(123, doc.RootElement.GetProperty("future_key").GetInt32());
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void WebSocketConfigEditor_AbsentPassword_DefaultsSaneAndRoundTripStaysAbsent()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            // Minimal no-password shape: only the enabled flag present. Both
+            // production consumers treat a null/empty password as "no
+            // password" (ObsHostViewModel bails as not configured;
+            // ObsRemoteBridge errors when auth is required, else connects
+            // with ""), so the defaults must resolve to exactly that.
+            WriteConfig(dir, """{ "server_enabled": false }""");
+
+            var before = ObsWebSocketConfigEditor.Read(dir);
+            Assert.NotNull(before);
+            Assert.Null(before.ServerPassword);
+            Assert.True(string.IsNullOrEmpty(before.ServerPassword));
+            Assert.Equal(4455, before.Port);
+            Assert.False(before.ServerEnabled);
+            Assert.True(before.AuthRequired);
+
+            Assert.True(ObsWebSocketConfigEditor.EnableServer(dir));
+
+            var after = ObsWebSocketConfigEditor.Read(dir);
+            Assert.NotNull(after);
+            Assert.True(after.ServerEnabled);
+            Assert.Null(after.ServerPassword);
+            Assert.Equal(4455, after.Port);
+            Assert.True(after.AuthRequired);
+
+            // EnableServer flips one boolean only: it must not invent a
+            // password or port field the plugin never wrote.
+            using var doc = JsonDocument.Parse(File.ReadAllText(ConfigPath(dir)));
+            Assert.True(doc.RootElement.GetProperty("server_enabled").GetBoolean());
+            Assert.False(doc.RootElement.TryGetProperty("server_password", out _));
+            Assert.False(doc.RootElement.TryGetProperty("server_port", out _));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void WebSocketConfigEditor_EmptyPassword_RoundTripsAsEmptyWithAuthPreserved()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            // Empty-string password (auth not required): reads back as ""
+            // — IsNullOrEmpty for the consumer guards above — and the
+            // rewrite preserves the empty field and auth_required verbatim.
+            WriteConfig(dir, """
+                {
+                  "auth_required": false,
+                  "server_enabled": false,
+                  "server_password": "",
+                  "server_port": 4455
+                }
+                """);
+
+            var before = ObsWebSocketConfigEditor.Read(dir);
+            Assert.NotNull(before);
+            Assert.Equal("", before.ServerPassword);
+            Assert.True(string.IsNullOrEmpty(before.ServerPassword));
+            Assert.Equal(4455, before.Port);
+            Assert.False(before.AuthRequired);
+
+            Assert.True(ObsWebSocketConfigEditor.EnableServer(dir));
+
+            var after = ObsWebSocketConfigEditor.Read(dir);
+            Assert.NotNull(after);
+            Assert.True(after.ServerEnabled);
+            Assert.Equal("", after.ServerPassword);
+            Assert.False(after.AuthRequired);
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(ConfigPath(dir)));
+            Assert.True(doc.RootElement.GetProperty("server_enabled").GetBoolean());
+            Assert.Equal("", doc.RootElement.GetProperty("server_password").GetString());
+            Assert.False(doc.RootElement.GetProperty("auth_required").GetBoolean());
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     // ---------------------------------------------------------------------
     // ObsWindowHostService single-instance guard (named host mutex)
     // ---------------------------------------------------------------------

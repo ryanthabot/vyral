@@ -31,6 +31,50 @@ through PIN pairing.
 - Push channels: `config` (layout changed on either side), `state` (a platform
   went live/offline via `IStreamLiveRegistry`, plus a deduped 20s pump for the
   context keys), `press_result`, `pong`, `error`.
+- **Broadcast/close bounds (issues #392, #402, #436):** `BroadcastAsync` encodes the
+  payload to bytes once, then fans out concurrently. Sends serialize per
+  client on its send lock (`_sendLock`); the lock wait and the actual socket
+  send are bounded separately at 2s each (`DeckClientConnection.SendRawAsync`):
+  a lock-wait timeout/cancellation only drops that broadcast's frame, while
+  the socket send gets a fresh 2s budget measured from lock acquisition —
+  concurrent broadcasts queueing behind a healthy slow send can no longer
+  consume the queued frame's budget and evict the healthy client (#436,
+  mirroring the `/audio-ws` #401 gate). An actual-send timeout or fault is
+  logged (Warning) per client and the client is
+  evicted (removed from the set, socket aborted/disposed best-effort) so
+  later broadcasts don't repay its timeout — the same shape as the
+  `/audio-ws` broadcast (#365/#380). A failed actual send also condemns the
+  connection before releasing the lock, so broadcasts queued behind it
+  recheck and drop their frame instead of sending to the dead socket.
+  `StopAsync` closes clients concurrently
+  and each close is bounded the same way (abort/dispose on timeout), so a
+  stalled phone can no longer hang state pushes or shutdown. The remaining
+  adjacent paths carry the same bounds (#402): direct per-connection sends
+  (welcome, `press_result`, `pong`, `error`, `config_saved`)
+  route through `SendDirectAsync` — the socket layer links the caller's
+  token with the per-phase 2s timeouts for every send, and an actual-send
+  timeout/fault
+  logs per client and evicts (a caller-cancelled actual send still propagates as a
+  normal disconnect); unpair (`DisconnectDeviceAsync`) fans its closes out
+  concurrently instead of awaiting them one by one; and `StopAsync` bounds
+  the Kestrel host disposal itself at 5s (`DisposeAppBoundedAsync`, mirroring
+  `WebServerService` #347/#366). Issue #424: those phases no longer stack
+  their own bounds — client closes (still capped at the per-client 2s as a
+  `min()` inside `CloseAsync`), the run-task wait and the host disposal all
+  draw from ONE shared 5s monotonic stop budget (mirroring WebServer #396),
+  so a fully stalled stop caps at ~5s total instead of ~12s even though
+  `Dispose` sync-blocks on the same path; on timeout it warns, tracks the abandoned
+  disposal per port (continuation observes any eventual fault), refuses a
+  same-port restart until it settles, and does not claim a clean
+  "Server stopped" while the listener may still be held. The bounded-path
+  warnings (disposal timeout/fault, direct-send and broadcast stall/fault)
+  and the `Log()` helper are try/catch-guarded (#414): a throwing logger
+  can never fault shutdown or skip pending tracking / client eviction.
+  Disposal-task creation sits inside the try (#461, mirroring WebServer
+  #433/#453): a synchronous throw from `DisposeAsync()` is caught as a
+  settled faulted disposal (logged, `StopAsync` cleanup still runs) instead
+  of escaping `StopAsync`; a settled fault retains no pending entry, while
+  a timeout still tracks the abandoned disposal before logging.
 - **Stream-context keys:** the state map also carries optional strings the
   mobile app renders as status chips — `nowPlaying` (current song-request
   title via `ISongRequestService.GetCurrentSongRequestAsync`), `uptimeText`
@@ -74,7 +118,7 @@ message the desktop status line / mobile app can show.
 | Chat (1) | `ChatSend` (p1=message, p2=twitch/kick/youtube, default twitch) |
 | Twitch (8) | `TwitchClip`, `TwitchMarker` (p1=description), `TwitchRaid` (p1=channel), `TwitchStopRaid`, `TwitchClearChat`, `TwitchEmoteOnlyToggle`, `TwitchFollowerOnlyToggle`, `TwitchShieldToggle` (toggles read current chat settings then flip) |
 | Kick (4) | `KickClearChat`, `KickEmoteOnly`, `KickFollowerOnly`, `KickSlowMode` (p2=on/off) |
-| Audio (2) | `SoundPlay` (p1=file, p2=volume 0.0–1.0 clamped), `AlertShow` (p1=title, p2=message) |
+| Audio (2) | `SoundPlay` (p1=file, p2=volume 0.0–1.0 clamped; fails honestly when the file is missing/invalid or nothing played — both sound outputs off / no audio output), `AlertShow` (p1=title, p2=message; fails when the alert is not accepted, via `TryShowAlertAsync`) |
 | Automation (1) | `WorkflowRun` (p1=workflow name or id; runs via `WorkflowRuntime`, Platform="StreamDeck") |
 | Smart home (2) | `LightsFlash` (p1=hex color, p2=times 1–10 default 3), `LightsPower` (p2=on/off) |
 | Advanced (1) | `UriLaunch` (p1=uri) |
@@ -112,7 +156,9 @@ reuses the socket and drops it on any failure so the next press reconnects.
   `tools_screen.dart` (ad-hoc `action` messages without saved buttons).
 - **Services:** `discovery.dart` (UDP 5198 broadcast), `pairing.dart`
   (`POST /vyraldeck/pair`), `deck_connection.dart` (WebSocket session,
-  token-authenticated, ping/pong keepalive).
+  token-authenticated, ping/pong keepalive; connect bounded at 10s and
+  socket close at 3s so a sleepy/dead PC cannot wedge the dial or block
+  reconnects — #448).
 - **Core:** `models.dart` + `action_catalog.dart` mirror the desktop models;
   the catalog is refreshed from `welcome.catalog`.
 - **Widgets:** `button_editor_sheet.dart` — the same editor as desktop, driven
@@ -121,5 +167,20 @@ reuses the socket and drops it on any failure so the next press reconnects.
 
 ## Tests
 - Desktop: `tests/VyralBot.UI.Tests/StreamDeckServiceTests.cs` (URI-action
-  store: scheme allowlist enforcement, upsert/delete, trigger dispatch).
-- Mobile: `mobile/vyral_deck/test/widget_test.dart` (`flutter test`).
+  store: scheme allowlist enforcement, upsert/delete, trigger dispatch);
+  `Issue392DeckServerBroadcastStallTests.cs` (bounded/evicting broadcast and
+  close with stalled/faulting fake sockets);
+  `Issue402DeckServerBoundedPathsTests.cs` (bounded host disposal with
+  pending tracking, concurrent unpair closes, bounded direct sends);
+  `Issue414DeckServerThrowingLoggerTests.cs` (throwing-logger guards on the
+  bounded disposal/direct-send/broadcast paths);
+  `Issue436DeckServerSendLockWaitTests.cs` (concurrent broadcasts: a queued
+  broadcast no longer evicts a slow-but-healthy client on lock-wait budget,
+  and a stalled client's actual-send timeout still evicts while the queued
+  broadcast drops its frame without a second send);
+  `Issue461DeckServerSyncThrowDisposalTests.cs` (synchronous-throw host
+  disposal is a settled fault: bounded `StopAsync` cleanup, guarded fault
+  warning, no pending entry; timeout still tracks pending before logging).
+- Mobile: `mobile/vyral_deck/test/widget_test.dart` (`flutter test`);
+  `mobile/vyral_deck/test/deck_connection_test.dart` (live-state parsing +
+  #448 connect/close timeout and failure-mapping tests).

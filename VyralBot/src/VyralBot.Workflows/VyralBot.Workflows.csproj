@@ -11,4 +11,8 @@
     <ProjectReference Include="..\VyralBot.Data\VyralBot.Data.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="VyralBot.UI.Tests" />
+  </ItemGroup>
+
 </Project>

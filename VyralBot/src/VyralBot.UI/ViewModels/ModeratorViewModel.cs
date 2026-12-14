@@ -386,7 +386,7 @@ public partial class ModeratorViewModel : ViewModelBase
     public ObservableCollection<string> CommandChannels { get; } = new();
 
     private const string NoCommandChannelsPlaceholder =
-        "No command channels configured — commands work in every channel (legacy mode)";
+        "No command channels configured — commands work in every channel (legacy mode; streamfx still needs a configured Mod/Admin channel or the mod channel)";
 
     [ObservableProperty]
     private string? _roleTierStatus;

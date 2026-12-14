@@ -96,38 +96,24 @@ public partial class NgrokSetupWizardViewModel : BaseOAuthSetupViewModel
     {
         try
         {
-            // Same tracked-process + bounded-5s pattern as
-            // WebServerSettingsViewModel.IsNgrokInstalledAsync; output is read
-            // via a task started BEFORE WaitForExitAsync because the
-            // ProcessManager disposes exited processes (OnProcessExited).
-            var process = await _processManager.StartProcessAsync(new ProcessStartInfo
-            {
-                FileName = "ngrok",
-                Arguments = "version",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            });
+            // Shared tracked-process + bounded-5s probe (NgrokVersionProbe,
+            // issue #152): the ProcessManager disposes exited processes
+            // (OnProcessExited) and a grandchild holding a pipe open must
+            // not hang the check (issue #104) — the helper captures stdout
+            // before the wait and bounds the post-exit drain.
+            var (stdout, timedOut, _) = await NgrokVersionProbe.ProbeAsync(_processManager);
 
-            var outputTask = process.StandardOutput.ReadToEndAsync();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            try
-            {
-                await process.WaitForExitAsync(timeout.Token);
-            }
-            catch (OperationCanceledException)
+            if (timedOut)
             {
                 IsNgrokInstalled = false;
                 StatusMessage = "Ngrok version check timed out — is ngrok responding?";
                 return;
             }
 
-            if (process.ExitCode == 0)
+            if (NgrokVersionProbe.ContainsVersionSignal(stdout))
             {
-                var output = await outputTask;
                 IsNgrokInstalled = true;
-                StatusMessage = $"✓ Ngrok is installed: {output.Trim()}";
+                StatusMessage = $"✓ Ngrok is installed: {stdout.Trim()}";
                 _logger.LogInformation("Ngrok installation verified");
             }
             else
@@ -423,7 +409,6 @@ public partial class NgrokSetupWizardViewModel : BaseOAuthSetupViewModel
             StatusMessage = $"⏳ Testing webhook endpoint: {publicUrl}";
             TestMessageStatus = StatusMessage;
 
-            // Test health endpoint
             await Task.Delay(1000);
 
             using var httpClient = new System.Net.Http.HttpClient
@@ -431,9 +416,17 @@ public partial class NgrokSetupWizardViewModel : BaseOAuthSetupViewModel
                 Timeout = TimeSpan.FromSeconds(10)
             };
 
-            var response = await httpClient.GetAsync($"{publicUrl}/webhooks/health");
+            // Reachability probe through the tunnel: /webhooks/health is a
+            // loopback-only surface now (the tunnel host gate answers 403 for
+            // it), so probe the signature branch instead — a POST carrying no
+            // Kick signature headers is answered 401 by the signature
+            // middleware, which proves the tunnel forwards to Kestrel without
+            // publishing any event. A dead tunnel answers anything but 401.
+            var response = await httpClient.PostAsync(
+                $"{publicUrl}/webhooks/kick",
+                new System.Net.Http.StringContent("{}", System.Text.Encoding.UTF8, "application/json"));
 
-            if (response.IsSuccessStatusCode)
+            if ((int)response.StatusCode == 401)
             {
                 StatusMessage = $"✓ All tests passed! Tunnel: {publicUrl}";
                 TestMessageStatus = StatusMessage;

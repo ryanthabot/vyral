@@ -5,6 +5,8 @@ using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media.Imaging;
 using Microsoft.Extensions.Logging;
@@ -13,15 +15,48 @@ namespace VyralBot.UI.ViewModels;
 
 public class ChatMessage : INotifyPropertyChanged
 {
-	private static readonly ConcurrentDictionary<string, BitmapImage> _badgeImageCache;
+	// Single-flight badge cache (issue #24): one Lazy<Task<...>> per URL, so
+	// concurrent messages needing the same uncached badge share exactly one
+	// download. The Lazy wrapper is what ConcurrentDictionary.GetOrAdd may
+	// duplicate under contention; only the stored Lazy is ever forced, so
+	// discarded candidates never start a request. Entries whose load failed
+	// (null/faulted/canceled) are evicted and retried by the next sighting
+	// itself (#116), so a later message gets a fresh load instead of the
+	// badge being dead until restart.
+	private static readonly ConcurrentDictionary<string, Lazy<Task<BitmapImage?>>> _badgeImageCache;
+
+	// Completed (successful) loads by URL, for synchronous lookup when a
+	// message is constructed: already-cached badges appear immediately,
+	// still-pending ones publish later via PropertyChanged.
+	private static readonly ConcurrentDictionary<string, BitmapImage> _completedBadgeImages;
 
 	internal static ILogger? _logger;
 
 	private Dictionary<string, string> _badges = new Dictionary<string, string>();
 
+	private List<(string Name, string Url)> _desiredBadges = new List<(string Name, string Url)>();
+
 	private List<BadgeInfo>? _badgeImages;
 
-	private static readonly HttpClient _httpClient;
+	private readonly object _badgeImagesLock = new object();
+
+	private int _badgeGeneration;
+
+	private static HttpClient _httpClient;
+
+	/// <summary>Test seam (issue #24): lets tests install a counting/gated fake handler.</summary>
+	internal static HttpClient HttpClientForTests
+	{
+		get => _httpClient;
+		set => _httpClient = value;
+	}
+
+	/// <summary>Test seam (issue #24): clears the single-flight badge cache between tests.</summary>
+	internal static void ClearBadgeImageCacheForTests()
+	{
+		_badgeImageCache.Clear();
+		_completedBadgeImages.Clear();
+	}
 
 	public string Platform { get; set; } = "";
 
@@ -56,11 +91,12 @@ public class ChatMessage : INotifyPropertyChanged
 		}
 		set
 		{
-			_logger?.LogInformation("[Badges setter] Setting {Count} badges: {BadgeList}", value.Count, string.Join(", ", value.Select<KeyValuePair<string, string>, string>((KeyValuePair<string, string> kvp) => kvp.Key)));
 			_badges = value;
-			_badgeImages = null;
-			BadgeImages = ComputeBadgeImages();
-			_logger?.LogInformation("[Badges setter] Computed {Count} badge images", BadgeImages.Count);
+			lock (_badgeImagesLock)
+			{
+				_badgeImages = null;
+			}
+			ComputeBadgeImages();
 		}
 	}
 
@@ -68,14 +104,10 @@ public class ChatMessage : INotifyPropertyChanged
 	{
 		get
 		{
-			return _badgeImages ?? new List<BadgeInfo>();
-		}
-		private set
-		{
-			_badgeImages = value;
-			_logger?.LogInformation("[BadgeImages setter] Setting {Count} images. First image details: Width={Width}, Height={Height}", value.Count, (value.Count > 0) ? value[0].Image.PixelWidth : 0, (value.Count > 0) ? value[0].Image.PixelHeight : 0);
-			this.PropertyChanged?.Invoke(this, new PropertyChangedEventArgs("BadgeImages"));
-			_logger?.LogInformation("[BadgeImages setter] PropertyChanged fired for BadgeImages");
+			lock (_badgeImagesLock)
+			{
+				return _badgeImages ?? new List<BadgeInfo>();
+			}
 		}
 	}
 
@@ -83,22 +115,35 @@ public class ChatMessage : INotifyPropertyChanged
 
 	public void InitializeBadges()
 	{
-		_logger?.LogInformation("[InitializeBadges] Called with {Count} badges, _badgeImages is {State}", _badges.Count, (_badgeImages == null) ? "null" : "not null");
-		if (_badges.Count > 0)
+		// A non-null _badgeImages only means *something* was computed — e.g.
+		// the YouTube path runs the Badges setter with an empty dictionary
+		// and then mutates that dictionary directly (#116). Compare the
+		// desired badges against the ones the last compute used, so late
+		// mutations still compute while setter-then-Initialize callers
+		// (desired unchanged) remain a no-op. The mirror edge (#147): the
+		// dictionary mutated to EMPTY after the setter must also recompute —
+		// the empty compute clears the stale published badges and bumps the
+		// generation, invalidating any still-pending load so a removed
+		// badge cannot publish late. A fresh message that was never computed
+		// and has nothing desired remains a no-op.
+		var desired = BuildDesiredBadges();
+		bool needsCompute;
+		bool hadDesiredBadges;
+		lock (_badgeImagesLock)
 		{
-			_logger?.LogInformation("[InitializeBadges] Badges: {Badges}", string.Join(", ", _badges.Select<KeyValuePair<string, string>, string>((KeyValuePair<string, string> b) => b.Key + "=" + b.Value)));
+			needsCompute = _badgeImages == null || !desired.SequenceEqual(_desiredBadges);
+			hadDesiredBadges = _desiredBadges.Count > 0;
 		}
-		if (_badgeImages == null && _badges.Count > 0)
+		if (needsCompute && (_badges.Count > 0 || hadDesiredBadges))
 		{
-			_logger?.LogInformation("[InitializeBadges] Computing badge images...");
-			BadgeImages = ComputeBadgeImages();
-			_logger?.LogInformation("[InitializeBadges] Computed {Count} images", BadgeImages.Count);
+			ComputeBadgeImages();
 		}
 	}
 
 	static ChatMessage()
 	{
-		_badgeImageCache = new ConcurrentDictionary<string, BitmapImage>();
+		_badgeImageCache = new ConcurrentDictionary<string, Lazy<Task<BitmapImage?>>>();
+		_completedBadgeImages = new ConcurrentDictionary<string, BitmapImage>();
 		_httpClient = new HttpClient
 		{
 			Timeout = TimeSpan.FromSeconds(5L)
@@ -109,53 +154,193 @@ public class ChatMessage : INotifyPropertyChanged
 		_httpClient.DefaultRequestHeaders.Add("Origin", "https://kick.com");
 	}
 
-	private static BitmapImage LoadBadgeImage(string url)
+	/// <summary>
+	/// Gets (starting if needed) the single-flight load for a badge URL.
+	/// Never blocks the caller on network I/O: the returned task completes
+	/// when the download finishes, or with null if the load failed.
+	/// Embedded data: URIs do no I/O and complete synchronously.
+	/// </summary>
+	internal static Task<BitmapImage?> LoadBadgeImageAsync(string url)
 	{
-		return _badgeImageCache.GetOrAdd(url, delegate(string uri)
+		var lazy = _badgeImageCache.GetOrAdd(url, CreateBadgeLazy);
+		var task = lazy.Value;
+		if (IsFailedBadgeLoad(task, url))
 		{
-			try
+			// This sighting retries itself (#116): evict the failed entry
+			// and return a fresh load's task instead of the failed one.
+			// Awaiters of the old task still observe its (null) failure and
+			// stay usable. Only one retry per sighting, so a load that
+			// fails synchronously (e.g. a bad data: URI) cannot loop here;
+			// the following sighting retries again.
+			EvictBadgeLoad(url, lazy);
+			var retryLazy = _badgeImageCache.GetOrAdd(url, CreateBadgeLazy);
+			return retryLazy.Value;
+		}
+		return task;
+	}
+
+	private static Lazy<Task<BitmapImage?>> CreateBadgeLazy(string url)
+	{
+		return new Lazy<Task<BitmapImage?>>(
+			() => DownloadBadgeImageAsync(url),
+			LazyThreadSafetyMode.ExecutionAndPublication);
+	}
+
+	private static bool IsFailedBadgeLoad(Task<BitmapImage?> task, string url)
+	{
+		// A successful load stores its image in _completedBadgeImages before
+		// completing, so completed-but-absent means failed/faulted/canceled.
+		return task.IsCompleted && !_completedBadgeImages.ContainsKey(url);
+	}
+
+	private static void EvictBadgeLoad(string url, Lazy<Task<BitmapImage?>> lazy)
+	{
+		// Conditional remove: only evicts if this exact Lazy is still cached.
+		((ICollection<KeyValuePair<string, Lazy<Task<BitmapImage?>>>>)_badgeImageCache)
+			.Remove(new KeyValuePair<string, Lazy<Task<BitmapImage?>>>(url, lazy));
+	}
+
+	private static async Task<BitmapImage?> DownloadBadgeImageAsync(string url)
+	{
+		try
+		{
+			byte[] array;
+			if (url.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
 			{
-				byte[] array;
-				if (uri.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
+				int commaIndex = url.IndexOf(",");
+				if (commaIndex < 0)
 				{
-					_logger?.LogInformation("[LoadBadgeImage] Loading embedded data URI");
-					string s = uri.Substring(uri.IndexOf(",") + 1);
-					array = Convert.FromBase64String(s);
-					_logger?.LogInformation("[LoadBadgeImage] Decoded {Size} bytes from base64", array.Length);
+					return null;
 				}
-				else
-				{
-					_logger?.LogInformation("[LoadBadgeImage] Downloading: {Uri}", uri);
-					array = _httpClient.GetByteArrayAsync(uri).GetAwaiter().GetResult();
-					_logger?.LogInformation("[LoadBadgeImage] Downloaded {Size} bytes", array.Length);
-				}
-				MemoryStream memoryStream = new MemoryStream(array);
+				array = Convert.FromBase64String(url.Substring(commaIndex + 1));
+			}
+			else
+			{
+				array = await _httpClient.GetByteArrayAsync(url).ConfigureAwait(false);
+			}
+			var bitmapImage = CreateBadgeBitmap(array);
+			if (bitmapImage != null)
+			{
+				_completedBadgeImages[url] = bitmapImage;
+			}
+			return bitmapImage;
+		}
+		catch (Exception exception)
+		{
+			_logger?.LogWarning(exception, "[LoadBadgeImage] Failed to load badge from {Uri}", url);
+			return null;
+		}
+	}
+
+	private static BitmapImage? CreateBadgeBitmap(byte[] bytes)
+	{
+		try
+		{
+			using (MemoryStream memoryStream = new MemoryStream(bytes))
+			{
 				BitmapImage bitmapImage = new BitmapImage();
 				bitmapImage.BeginInit();
 				bitmapImage.CacheOption = BitmapCacheOption.OnLoad;
 				bitmapImage.StreamSource = memoryStream;
 				bitmapImage.EndInit();
-				memoryStream.Dispose();
 				((Freezable)bitmapImage).Freeze();
-				_logger?.LogInformation("[LoadBadgeImage] ✅ Successfully created BitmapImage: Width={Width}, Height={Height}, PixelWidth={PixelWidth}, PixelHeight={PixelHeight}, IsFrozen={IsFrozen}", bitmapImage.Width, bitmapImage.Height, bitmapImage.PixelWidth, bitmapImage.PixelHeight, ((Freezable)bitmapImage).IsFrozen);
 				return bitmapImage;
 			}
-			catch (Exception exception)
-			{
-				_logger?.LogError(exception, "[LoadBadgeImage] ❌ ERROR loading badge from {Uri}", uri);
-				return (BitmapImage)null;
-			}
-		});
+		}
+		catch (Exception exception)
+		{
+			_logger?.LogWarning(exception, "[LoadBadgeImage] Failed to decode badge image ({Size} bytes)", bytes.Length);
+			return null;
+		}
 	}
 
-	private List<BadgeInfo> ComputeBadgeImages()
+	private static bool TryGetCachedBadgeImage(string url, out BitmapImage? image)
 	{
-		_logger?.LogInformation("[ComputeBadgeImages] Starting with {Count} badges", Badges.Count);
-		List<BadgeInfo> list = new List<BadgeInfo>();
-		foreach (KeyValuePair<string, string> item in Badges.OrderBy<KeyValuePair<string, string>, int>((KeyValuePair<string, string> b) => GetBadgePriority(b.Key)))
+		return _completedBadgeImages.TryGetValue(url, out image);
+	}
+
+	// Caller must hold _badgeImagesLock. Each desired URL is checked exactly
+	// once in this pass: cached URLs go into the result, the rest are
+	// appended to pendingUrls (when given) — the caller attaches loads for
+	// precisely that pending set, captured atomically with this snapshot
+	// (#116 lost-publish window).
+	private List<BadgeInfo> BuildAvailableBadgeImages(List<string>? pendingUrls = null)
+	{
+		var list = new List<BadgeInfo>();
+		foreach (var (name, url) in _desiredBadges)
 		{
-			_logger?.LogInformation("[ComputeBadgeImages] Processing badge: {Key}={Value}", item.Key, item.Value);
-			string text = null;
+			if (TryGetCachedBadgeImage(url, out var bitmapImage) && bitmapImage != null)
+			{
+				list.Add(new BadgeInfo
+				{
+					Name = name,
+					Image = bitmapImage
+				});
+			}
+			else
+			{
+				pendingUrls?.Add(url);
+			}
+		}
+		return list;
+	}
+
+	private void PublishBadgeImages(int generation)
+	{
+		lock (_badgeImagesLock)
+		{
+			if (generation != _badgeGeneration)
+			{
+				return;
+			}
+			_badgeImages = BuildAvailableBadgeImages();
+		}
+		this.PropertyChanged?.Invoke(this, new PropertyChangedEventArgs("BadgeImages"));
+	}
+
+	// Fire-and-forget (async void): never throws, so a failed/slow badge
+	// download can never break message construction — the message simply
+	// keeps its remaining badges.
+	private async void AttachBadgeLoadAsync(int generation, string url, SynchronizationContext? syncContext)
+	{
+		try
+		{
+			var image = await LoadBadgeImageAsync(url).ConfigureAwait(false);
+			if (image == null)
+			{
+				return;
+			}
+			if (syncContext != null)
+			{
+				syncContext.Post(_ =>
+				{
+					try
+					{
+						PublishBadgeImages(generation);
+					}
+					catch (Exception exception)
+					{
+						_logger?.LogError(exception, "[BadgeLoad] Failed to publish badge images");
+					}
+				}, null);
+			}
+			else
+			{
+				PublishBadgeImages(generation);
+			}
+		}
+		catch (Exception exception)
+		{
+			_logger?.LogError(exception, "[BadgeLoad] Failed to publish badge images for {Uri}", url);
+		}
+	}
+
+	private List<(string Name, string Url)> BuildDesiredBadges()
+	{
+		var desired = new List<(string Name, string Url)>();
+		foreach (KeyValuePair<string, string> item in _badges.OrderBy<KeyValuePair<string, string>, int>((KeyValuePair<string, string> b) => GetBadgePriority(b.Key)))
+		{
+			string? text = null;
 			string name = item.Key;
 			switch (item.Key.ToLowerInvariant())
 			{
@@ -182,29 +367,45 @@ public class ChatMessage : INotifyPropertyChanged
 			}
 			if (text != null)
 			{
-				_logger?.LogInformation("[ComputeBadgeImages] Loading image from: {Url}", text);
-				BitmapImage bitmapImage = LoadBadgeImage(text);
-				if (bitmapImage != null)
-				{
-					_logger?.LogInformation("[ComputeBadgeImages] ✅ Image loaded successfully");
-					list.Add(new BadgeInfo
-					{
-						Name = name,
-						Image = bitmapImage
-					});
-				}
-				else
-				{
-					_logger?.LogInformation("[ComputeBadgeImages] ❌ Image load returned null");
-				}
-			}
-			else
-			{
-				_logger?.LogInformation("[ComputeBadgeImages] ⚠\ufe0f No URL mapping for badge: {Badge}", item.Key);
+				desired.Add((name, text));
 			}
 		}
-		_logger?.LogInformation("[ComputeBadgeImages] Returning {Count} images", list.Count);
-		return list;
+
+		return desired;
+	}
+
+	private List<BadgeInfo> ComputeBadgeImages()
+	{
+		var desired = BuildDesiredBadges();
+
+		List<BadgeInfo> available;
+		List<string> pendingUrls;
+		int generation;
+		lock (_badgeImagesLock)
+		{
+			generation = ++_badgeGeneration;
+			_desiredBadges = desired;
+			pendingUrls = new List<string>();
+			available = BuildAvailableBadgeImages(pendingUrls);
+			_badgeImages = available;
+		}
+		this.PropertyChanged?.Invoke(this, new PropertyChangedEventArgs("BadgeImages"));
+
+		// Already-cached badges are in the list above; badges pending at
+		// snapshot time load in the background (single-flight per URL) and
+		// publish via PropertyChanged("BadgeImages") on completion. The
+		// caller thread never waits on the network. Attach exactly the
+		// pending set captured under the lock above — do NOT re-check the
+		// cache here: a download completing between the snapshot and this
+		// loop must still attach (its already-completed task publishes a
+		// rebuilt list that now includes it), otherwise that message would
+		// permanently lack the badge (#116 lost-publish window).
+		SynchronizationContext? syncContext = SynchronizationContext.Current;
+		foreach (var url in pendingUrls)
+		{
+			AttachBadgeLoadAsync(generation, url, syncContext);
+		}
+		return available;
 	}
 
 	private static int GetBadgePriority(string badgeType)
@@ -215,12 +416,12 @@ public class ChatMessage : INotifyPropertyChanged
 		}
 		int result = text switch
 		{
-			"broadcaster" => 0, 
-			"moderator" => 1, 
-			"vip" => 2, 
-			"subscriber" => 3, 
-			"verified" => 4, 
-			_ => 99, 
+			"broadcaster" => 0,
+			"moderator" => 1,
+			"vip" => 2,
+			"subscriber" => 3,
+			"verified" => 4,
+			_ => 99,
 		};
 		if (1 == 0)
 		{

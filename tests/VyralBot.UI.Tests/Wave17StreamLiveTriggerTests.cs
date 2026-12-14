@@ -1,3 +1,4 @@
+using System.IO;
 using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -113,10 +114,14 @@ public class Wave17StreamLiveTriggerTests
                 TimeSpan.FromSeconds(10),
                 "exactly two transition events (live + offline)");
 
-            Assert.Equal("Twitch", received[0].Platform);
-            Assert.True(received[0].IsLive);
-            Assert.Equal("Twitch", received[1].Platform);
-            Assert.False(received[1].IsLive);
+            // #13: the EventBus now dispatches events concurrently, so
+            // handler completion order across events is no longer
+            // guaranteed (the two handler tasks race on the thread pool).
+            // What must hold is exactly one live and one offline transition
+            // for Twitch — asserted order-insensitively.
+            Assert.All(received, e => Assert.Equal("Twitch", e.Platform));
+            Assert.Single(received, e => e.IsLive);
+            Assert.Single(received, e => !e.IsLive);
         }
         finally
         {
@@ -167,11 +172,110 @@ public class Wave17StreamLiveTriggerTests
         var sent = await h.Twitch.NextSend.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal("wrapping up: streamoffline", sent);
 
-        // Bounded negative window: the live-direction twin must stay silent —
-        // an offline transition must never fire a "streamlive" workflow.
-        await Task.Delay(300);
+        // Sentinel instead of a bounded negative window (#228), verified
+        // deterministic and signal-gated (#317 item 2): fire the live
+        // direction on KICK and await its positive delivery by signal,
+        // not by timed poll. The ordering premise is pinned by
+        // SentinelWait_SourcePin below: StreamLiveChangedEvent's handler
+        // calls DispatchEvent synchronously, and DispatchEvent selects
+        // matches and calls ExecuteInBackground for every match in one
+        // synchronous loop before returning. The offline send observed
+        // above (Twitch.NextSend) proves that loop already ran for the
+        // offline event, so an erroneous "streamlive" twin — had one
+        // been selected — was already enqueued (Task.Run) before the
+        // sentinel is even published here. The sentinel then traverses
+        // the same EventBus→handler→DispatchEvent→runtime path, and we
+        // signal-wait BOTH its send (Kick.NextSend TCS) and its
+        // execution-row persistence (WaitForExecutionCountAsync, gated
+        // on the fake's Save lock — the runtime writes the row only
+        // after the chain completes). Exact totals below therefore
+        // prove the twin stayed silent without a wall-clock sleep; the
+        // 10s WaitAsync bounds are diagnostic backstops only (fail-fast
+        // on a hang), never the correctness gate. No timed poll remains
+        // on this path.
+        await h.Bus.PublishAsync(new StreamLiveChangedEvent
+        {
+            Source = "Kick",
+            Platform = "Kick",
+            IsLive = true
+        });
+        var kickSent = await h.Kick.NextSend.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("we are live: streamlive", kickSent);
+        await h.Data.WaitForExecutionCountAsync(2).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("we are live: streamlive", Assert.Single(h.Kick.SentMessages));
         Assert.Single(h.Twitch.SentMessages);
-        Assert.Single(h.Data.WorkflowExecutions);
+        Assert.Equal(2, h.Data.WorkflowExecutions.Count);
+    }
+
+    /// <summary>
+    /// #317 item 2 pins the sentinel's determinism premises:
+    /// (a) this file's sentinel path signal-waits (Kick.NextSend +
+    ///     execution-count signal) with NO timed WaitUntilAsync poll
+    ///     between the sentinel publish and the exact-total asserts;
+    /// (b) production DispatchEvent selects matches and launches every
+    ///     match synchronously (selection → foreach → ExecuteInBackground,
+    ///     in that order, inside the one synchronous DispatchEvent call
+    ///     the StreamLiveChangedEvent handler makes) — the enqueue
+    ///     happens-before premise for the sentinel argument.
+    /// A regression to a timed poll, or to deferred/async match
+    /// selection in DispatchEvent, fails here deterministically.
+    /// </summary>
+    [Fact]
+    public void SentinelWait_IsSignalGatedAndDispatchLaunchesSynchronously()
+    {
+        var root = FindRepoRoot()
+            ?? throw new InvalidOperationException("Could not locate the repo root from " + AppContext.BaseDirectory);
+
+        var source = File.ReadAllText(Path.Combine(
+            root, "tests", "VyralBot.UI.Tests", "Wave17StreamLiveTriggerTests.cs"));
+        var sentinelStart = source.IndexOf("Sentinel instead of a bounded negative window", StringComparison.Ordinal);
+        Assert.True(sentinelStart >= 0, "sentinel comment not found");
+        var sentinelEnd = source.IndexOf(
+            "Assert.Equal(2, h.Data.WorkflowExecutions.Count)", sentinelStart, StringComparison.Ordinal);
+        Assert.True(sentinelEnd > sentinelStart, "sentinel exact-total assert not found");
+        var sentinelSection = source[sentinelStart..sentinelEnd];
+        Assert.Contains("Kick.NextSend.WaitAsync", sentinelSection);
+        Assert.Contains("WaitForExecutionCountAsync(2)", sentinelSection);
+        Assert.DoesNotContain("WaitUntilAsync", sentinelSection);
+
+        var production = File.ReadAllText(Path.Combine(
+            root, "VyralBot", "src", "VyralBot.UI", "Services", "WorkflowTriggerService.cs"));
+        var dispatchStart = production.IndexOf("private void DispatchEvent(", StringComparison.Ordinal);
+        Assert.True(dispatchStart >= 0, "DispatchEvent not found");
+        var dispatchEnd = production.IndexOf(
+            "private async Task SyncWorkflowSlashCommandsAsync", dispatchStart, StringComparison.Ordinal);
+        Assert.True(dispatchEnd > dispatchStart, "DispatchEvent section end not found");
+        var dispatch = production[dispatchStart..dispatchEnd];
+
+        var selectionIdx = dispatch.IndexOf("TryGetValue(eventType", StringComparison.Ordinal);
+        var launchLoopIdx = dispatch.IndexOf("foreach (var workflow in matches)", StringComparison.Ordinal);
+        var launchIdx = dispatch.IndexOf("ExecuteInBackground(workflow, context);", launchLoopIdx, StringComparison.Ordinal);
+        Assert.True(selectionIdx >= 0 && launchLoopIdx > selectionIdx && launchIdx > launchLoopIdx,
+            $"DispatchEvent must select then synchronously launch every match (select@{selectionIdx}, loop@{launchLoopIdx}, launch@{launchIdx})");
+
+        var handlerIdx = production.IndexOf("await Subscribe<StreamLiveChangedEvent>", StringComparison.Ordinal);
+        Assert.True(handlerIdx >= 0, "StreamLiveChangedEvent subscription not found");
+        var handlerSection = production[handlerIdx..(handlerIdx + 600)];
+        Assert.Contains("DispatchEvent(e.IsLive ?", handlerSection);
+    }
+
+    private static string? FindRepoRoot()
+    {
+        foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            var dir = new DirectoryInfo(start);
+            for (var i = 0; i < 10 && dir != null; i++)
+            {
+                var candidate = Path.Combine(dir.FullName, "VyralBot/src/VyralBot.Integrations/Discord/DiscordService.cs");
+                if (File.Exists(candidate))
+                    return dir.FullName;
+
+                dir = dir.Parent;
+            }
+        }
+
+        return null;
     }
 
     // ------------------------------------------------------------------

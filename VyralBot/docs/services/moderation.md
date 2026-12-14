@@ -125,12 +125,103 @@ in the ModActions log.
   polls, assignmod, stream effects) and delegates kick/ban/mute/unban/timeout/
   unmute/purge/slowmode to the Discord command handler; unknown verbs fall
   through to `IModWorkflowInvoker` (custom `!mod` workflows). Every executed
-  action is audited via `SaveModActionAsync`.
+  action is audited via `SaveModActionAsync`. The mod-channel provider is
+  async and per origin bot (`Func<string?, Task<string?>>` via
+  `ModCommandEngine.ResolveModChannelIdAsync(data, botId)`); resolution
+  precedence, single-resolve threading and fail-closed outage behaviour
+  are specified in [Mod channel resolution](#mod-channel-resolution-modchannelid-precedence)
+  below.
 - `ModTiers` — cumulative ladder TrialMod ⊂ Mod ⊂ SeniorMod ⊂ Admin.
 - `ModRoleService` — persisted `ModRoleAssignment` upsert + best-effort
   Discord role grant.
 - `IModTierResolver` — explicit assignment vs highest Discord role→tier
   mapping, whichever ranks higher.
+
+### Mod channel resolution (`Mod.ChannelId` precedence)
+
+`ModCommandEngine.ResolveModChannelIdAsync(dataService, botId)` is the
+single resolver for the mod channel, shared by the `!mod` engine provider
+(`App.xaml.cs` wires `botId => ResolveModChannelIdAsync(modData, botId)`)
+and the plain stream-effect gate (`ChatViewModel.ResolveModChannelIdAsync`
+delegates to it). For the message's origin bot it resolves in exactly
+this order (`ModCommandEngine.cs`, `ResolveModChannelIdAsync`):
+
+1. **Explicit `Mod.ChannelId` config wins.** `GetConfigValueAsync("Mod.ChannelId")`
+   is read first; a non-null, non-whitespace value is returned verbatim
+   and the bot rows are never consulted. This step runs before the bot-id
+   check, so a set config resolves even when the origin bot id is missing,
+   and it is global: while it is set, that one channel gates every bot
+   and per-bot `DiscordBots.ModChannelId` rows are shadowed.
+2. **Missing origin bot fails closed.** With no config and a
+   null/empty/whitespace `botId`, resolution returns `null`. There is no
+   fallback to the primary bot, the first configured bot, or the first
+   bot with a non-empty `ModChannelId` — issue #126 removed that
+   pre-#126 chain (configured → supplied primary → first non-empty); it
+   is history, not current behaviour.
+3. **The origin bot's own row.** Otherwise the `DiscordBots` rows are
+   searched for the row whose `Id` equals `botId` (ordinal comparison)
+   and its `ModChannelId` is returned verbatim. An unknown bot id, or a
+   row with the column unset, resolves `null`.
+
+Empty means inert: a null/empty/whitespace result makes
+`HandleMessageAsync` return without replying or auditing, and matches no
+channel in `ModChannelFilter` or in the stream-effect gate. Channel
+matching itself compares trimmed ids case-insensitively
+(`OrdinalIgnoreCase`).
+
+Per-origin-bot resolution (`!mod` and streamfx share the resolver):
+
+- **`!mod` commands** run only in the origin bot's resolved mod channel:
+  a non-primary bot's own mod channel carries its own commands, and
+  another bot's row channel never authorizes this bot's commands
+  (cross-bot deny) — subject to step 1 above, where a set `Mod.ChannelId`
+  config is the one channel for every bot.
+- **Plain stream-effect verbs** (`!flashlights`, `!lightson`, …) are
+  gated by `ChatViewModel.IsStreamEffectChannelAsync`: an empty channel
+  or a missing origin bot id is denied outright, before any lookup; the
+  channel otherwise passes via the strict
+  `AcceptsStreamEffectCommandsAsync` check or by being the origin bot's
+  resolved mod channel (same resolver). **`!mod <verb>` stream effects**
+  run through the engine, so they effectively run in the mod channel only.
+
+Resolution happens exactly once per Discord message (issue #117), with no
+cache: the App subscriber filter (`ModChannelFilter.DecideAsync`, called
+with the message's `BotId`) awaits the provider once for the origin bot,
+gates on the result, and threads it onto the forwarded
+`ModChannelMessage` (`ResolvedModChannelId` + `HasResolvedModChannelId`;
+a supplied null/empty is authoritative "no mod channel").
+`HandleMessageAsync` consumes the threaded value verbatim and only calls
+the provider itself — exactly once, for `message.BotId` — for direct
+callers that supply none. A config or bot-row change is therefore picked
+up by the next message.
+
+Fail-closed outage behaviour (issues #144, #168) — a resolution fault
+never escapes unhandled and never executes an action:
+
+- **Resolution throws** (e.g. SQLite unavailable): the filter logs via
+  its `onFault` callback, drops ordinary chatter at the filter, and
+  forwards only `!mod`/streamfx attempts fault-flagged
+  (`ModChannelResolutionFaulted`). The engine executes nothing, logs the
+  fault, and answers actual `!mod` attempts (token-boundary `!mod`, per
+  `TryParseCommand`) with the generic "❌ Something went wrong while
+  running that mod command." reply in the origin channel. Ordinary
+  chatter gets no reply, and plain stream-effect verbs get no engine
+  reply (issue #168): they are owned by the router subscriber
+  (`StreamEffectCommandRouter` via `ChatViewModel`), whose independent
+  gate can succeed during a partial outage — an engine fault reply there
+  would pair a ❌ failure with the router's ✨ "triggered" reply for the
+  same message. A direct caller whose provider throws (no threaded
+  value) takes the same fault reply path, with the exception logged. A
+  missing or throwing bot resolver degrades to a log line, send failures
+  are swallowed by `ReplyAsync`, and nothing in the fault path throws.
+- **`IConnectedChannelService.AcceptsCommandsAsync` throws** (or the
+  service is missing) on a non-mod channel: command attempts fail closed
+  the same way (fault-flagged forward, nothing executed, generic reply
+  for `!mod` attempts only); ordinary messages pass through normally and
+  the engine drops them because the channel is not the mod channel.
+- **Stream-effect gate resolution throws:** `ChatViewModel`'s resolver
+  wrapper catches, logs at debug level, and returns `null`, so the
+  mod-channel leg of the gate fails closed — never a fallback channel.
 
 ## Wiring status (Wave 16, 2026-11-07)
 - Done: engine, action router + degradation, rule persistence, dashboard card

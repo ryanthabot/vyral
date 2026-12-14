@@ -154,6 +154,15 @@ Every placeable block, from the catalog in [BlockCatalog.cs](../../src/VyralBot.
 
 These four need the OBS side actually reachable: OBS running with **Tools → WebSocket Server Settings** enabled (and, for `obs_replay`, the replay buffer active) — see [Known Issues](../reference/known-issues.md) KI-60.
 
+**Actions — Lights**
+
+| Block (`type`) | What it does | Key settings |
+|---|---|---|
+| 💡 `lights_flash` — Lights: Flash | Flashes your configured smart lights (Settings → Stream FX: Philips Hue bridge or a generic webhook — the same provider setup as `!flashlights` and the deck's Lights: Flash button) in a color. This is the physical effect behind a redemption flow: Event trigger `rewardredeemed` → this block. Failures (lights not configured, bridge offline, another effect already running) take the **Error** port. | `Color` (hex color, default `#FF00AA`, supports `{variables}`; empty uses the provider default), `Times` (default 5, clamped 1–20), `IntervalMs` (default 250, clamped 50–5000) |
+| 🔌 `lights_power` — Lights: Power | Turns the configured lights on or off. Failures (not configured, bridge offline, another effect already running) take the **Error** port. | `Action` = On/Off (default On, supports `{variables}`) |
+
+Only Hue and the generic webhook exist today, and only flash + power — no scenes, groups or brightness. Nothing fires unless a provider is configured in Settings → Stream FX (the deck/VyralDeck buttons and chat commands share the same setup and the same guardrails). Flash and power share one lock in `LightsManager` (`_effectLock`): only one light effect runs at a time, whichever verb started it, and a flash or power trigger that arrives while an effect is in flight is refused — dropped, not queued — with `LightsManager.AlreadyRunningMessage` ("⚠️ A light effect is already running — skipped."), which the `CheckGateAsync` preflight also reports for both verbs.
+
 **Actions — Moderation**
 
 | Block (`type`) | What it does | Key settings |
@@ -165,7 +174,7 @@ These four need the OBS side actually reachable: OBS running with **Tools → We
 
 | Block (`type`) | What it does | Key settings |
 |---|---|---|
-| 🌐 `http_request` — HTTP Request | Calls an external API; the response body is stored as `{http_response}` and the status as `{http_status}`. | `Method` (GET/POST/PUT/DELETE), `Url`, `Headers` (`Key: Value` per line), `Body`, `SaveAs` (variable name, default `http_response`) |
+| 🌐 `http_request` — HTTP Request | Calls a **public** external API; the response body is stored as `{http_response}` and the status as `{http_status}`. Private/loopback/link-local (incl. cloud-metadata) addresses are blocked — including every redirect hop — so viewer-supplied URL variables cannot reach LAN devices; use the dedicated device integrations for those. A non-2xx status, and a response over 1 MiB (truncated at the cap), **fail the node** to its error port (status/body are still stored). | `Method` (GET/POST/PUT/DELETE), `Url` (supports `{variables}`), `Headers` (`Key: Value` per line, supports `{variables}`), `Body`, `SaveAs` (variable name, supports `{variables}`, default `http_response`) |
 | ⏱️ `wait` — Delay | Pauses the flow for a fixed duration. | `seconds` (default 5) |
 | 🔊 `play_sound` — Play Sound | Plays a file from your [Sounds](../stream-tools/sounds.md) library — from a command, timer or event flow, at an optional volume. Respects the Streamer/Stream output toggles (added in 1.1.0; the 25th action block at its addition — the four Streaming blocks above brought the total to 29). | `SoundName` (file name as listed on the Sounds page, supports `{variables}`), `Volume` (0–100, default 100) |
 | 📝 `log` — Log | Writes a message to the engine log (debugging). | `text` |

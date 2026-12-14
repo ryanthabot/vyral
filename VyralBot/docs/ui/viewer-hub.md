@@ -27,7 +27,7 @@ linked-viewers browser (with unlink / unlink-all).
 - Identity = `ViewerId`; one `LinkedAccounts` row per (Username, Platform) —
   `UNIQUE(Username, Platform)`. Engine supports 7 platforms (Twitch, Kick,
   YouTube, Discord, TikTok, Facebook, Rumble); live chat exists for Twitch,
-  Kick, YouTube, Discord and TikTok — Facebook/Rumble can be linked only once
+  Kick, YouTube, Discord — TikTok/Facebook/Rumble can be linked only once
   their chat integrations ship.
 - Merge target: the CODE CREATOR's ViewerId wins; the redeemer's rows are
   re-pointed to it. Guard: one account per platform per identity (no merging

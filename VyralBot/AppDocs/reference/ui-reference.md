@@ -158,11 +158,11 @@ Surfaces present in the source tree that no code path can show, plus orphaned fi
 | [ProfileSelectorWindow.xaml](../../src/VyralBot.UI/Views/ProfileSelectorWindow.xaml) | Superseded by the inline MainWindow profile-selector overlay; only its own files reference it. Its dead VM ([ProfileSelectorViewModel.cs](../../src/VyralBot.UI/ViewModels/ProfileSelectorViewModel.cs), still DI-registered) is the only place with PIN-length validation (KI-20's PBKDF2 fix landed in the live `ProfileService`; the dead VM is unchanged) |
 | [DemoSetupView.xaml](../../src/VyralBot.UI/Views/DemoSetupView.xaml) | Superseded by `GoogleDemoSetupView`; referenced nowhere outside its own code-behind |
 | [GenericWebSetupView.xaml](../../src/VyralBot.UI/Views/GenericWebSetupView.xaml) | Standalone prototype of the web-setup layout, not a base class of the five platform wizards and referenced nowhere |
-| [SettingsView.xaml.old](../../src/VyralBot.UI/Views/SettingsView.xaml.old) | Orphaned file copy, excluded from compilation by extension (the former `NgrokSetupView.xaml` and its `.old`/`.backup` siblings, and `MainWindow.xaml.broken`/`.new`, have since been deleted) |
+| [SettingsView.xaml.old](../../src/VyralBot.UI/Views/SettingsView.xaml.old) | Orphaned file copy, excluded from compilation by extension (the former `NgrokSetupView.xaml` and its `.old`/`.backup` siblings, and `MainWindow.xaml.new`, have since been deleted; `MainWindow.xaml.broken` remains) |
 
 `DiscordDashboardView` is **no longer dead** — it left this table when the Discord Bots page gained its **DASHBOARD** tab (see [Platform Dashboards](../platforms/dashboards.md)).
 
-Dead navigation targets with no view behind them: MainViewModel's generated `NavigateToTriggersCommand`/`NavigateToActionsCommand` (`MainViewModel.cs:734`, `:858`), which are bound nowhere and have no target views. (The formerly dead sidebar **Events & Alerts** and **Browser Sources** buttons and the Home **Discord**/**Ideas & Suggestions** support rows were all wired on 2026-08-15 — KI-17 resolved; the support rows open the configurable `Support.DiscordUrl`/`Support.IdeasUrl` links.)
+MainViewModel's former dead navigation targets (`NavigateToTriggersCommand`/`NavigateToActionsCommand`, TODO bodies bound only in the since-deleted `MainWindow.xaml.new` draft) were removed in #443; automation lives behind the Automation/Flow pages. (The formerly dead sidebar **Events & Alerts** and **Browser Sources** buttons and the Home **Discord**/**Ideas & Suggestions** support rows were all wired on 2026-08-15 — KI-17 resolved; the support rows open the configurable `Support.DiscordUrl`/`Support.IdeasUrl` links.)
 
 ---
 

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
+using VyralBot.Workflows.Abstractions;
 using VyralBot.Workflows.Runtime;
 using ExecutionContext = VyralBot.Workflows.Runtime.ExecutionContext;
 
@@ -161,7 +162,7 @@ public static class ConditionRuleEvaluator
         }
     }
 
-    /// <summary>Checks the comma-separated "userRoles" variable (seeded by the chat pipeline) case-insensitively.</summary>
+    /// <summary>Checks the delimiter-safe comma-separated "userRoles" variable (seeded by the chat pipeline, see UserRolesCodec) case-insensitively.</summary>
     private static bool EvaluateUserHasRole(ConditionRule rule, ExecutionContext ctx)
     {
         var role = (rule.RoleId ?? string.Empty).Trim();
@@ -176,7 +177,7 @@ public static class ConditionRuleEvaluator
             return false;
         }
 
-        foreach (var name in rolesRaw.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+        foreach (var name in UserRolesCodec.Decode(rolesRaw))
         {
             if (string.Equals(name, role, StringComparison.OrdinalIgnoreCase))
                 return true;

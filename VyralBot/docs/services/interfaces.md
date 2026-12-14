@@ -8,7 +8,7 @@ Complete listing of all service interfaces in the application.
 ### EventBus
 | Interface | File | Key Methods |
 |---|---|---|
-| `IEventBus` | `src/VyralBot.Core/Services/EventBus/IEventBus.cs` | `PublishAsync<T>`, `SubscribeAsync<T>` → Guid, `Unsubscribe(Guid)`, `SubscriptionCount` |
+| `IEventBus` | `src/VyralBot.Core/Services/EventBus/IEventBus.cs` | `PublishAsync<T>`, `SubscribeAsync<T>` → Guid, `Subscribe<T>` → Guid (sync, default impl for legacy fakes), `Unsubscribe(Guid)`, `SubscriptionCount` |
 | `IEvent` | `src/VyralBot.Core/Services/EventBus/IEvent.cs` | `EventId`, `Timestamp`, `Source`, `Metadata` |
 
 ### Data Access
@@ -20,12 +20,6 @@ Complete listing of all service interfaces in the application.
 | Interface | File | Key Methods |
 |---|---|---|
 | `IProfileService` | `src/VyralBot.Core/Services/Profiles/IProfileService.cs` | `GetCurrentProfileName`, `GetCurrentProfileAsync`, `GetProfilesAsync`, `CreateProfileAsync`, `SwitchProfileAsync`, `DeleteProfileAsync`, `ValidatePinAsync`, `UpdateProfilePinAsync`, `ExportProfileAsync`, `ImportProfileAsync` |
-
-### Action/Trigger
-| Interface | File | Key Methods |
-|---|---|---|
-| `IActionDispatcher` | `src/VyralBot.Core/Services/ActionDispatcher/IActionDispatcher.cs` | `ExecuteActionAsync`, `ExecuteSequenceAsync`, `CancelTriggerActions`, `ActiveActionCount` |
-| `ITriggerEngine` | `src/VyralBot.Core/Services/TriggerEngine/ITriggerEngine.cs` | `StartAsync`, `StopAsync`, `FireTriggerAsync`, `ReloadTriggersAsync`, `ActiveTriggerCount` |
 
 ### Chat
 | Interface | File | Key Methods |
@@ -44,13 +38,23 @@ Complete listing of all service interfaces in the application.
 |---|---|---|
 | `ICurrencyService` | `src/VyralBot.Core/Services/Currency/ICurrencyService.cs` | `GetSettingsAsync`, `GetBalanceAsync`, `AddCurrencyAsync`, `RemoveCurrencyAsync`, `TransferCurrencyAsync`, `GetLeaderboardAsync`, `AwardChatActivityAsync`, `AwardWatchTimeAsync`, `AwardEventBonusAsync` |
 | `ICurrencyCommandService` | `src/VyralBot.Core/Services/Currency/ICurrencyCommandService.cs` | `ProcessCommandAsync` |
-| `ICurrencyRewardsService` | `src/VyralBot.Core/Services/Currency/ICurrencyRewardsService.cs` | Reward CRUD, `RedeemRewardAsync`, `ApproveRedemptionAsync`, `RejectRedemptionAsync` |
+| `ICurrencyRewardsService` | `src/VyralBot.Core/Services/Currency/ICurrencyRewardsService.cs` | Reward CRUD, `RedeemRewardAsync` (atomic: refund on save failure; publishes `CurrencyRewardRedeemedEvent` → workflow `rewardredeemed` only after durable save — on redeem, or on approval when approval-gated — inside the per-reward gate, so same-reward publish order matches durable-save order, #129), `ApproveRedemptionAsync` / `RejectRedemptionAsync` / `CompleteRedemptionAsync` (serialized per redemption via refcount-pinned, bounded-eviction gates — #222; refund bools checked, Rejected claimed before refunding and reverted on refund failure — see `features/loyalty-commands.md`) |
 
 ### Audio
 | Interface | File | Key Methods |
 |---|---|---|
 | `IAudioWebSocketServer` | `src/VyralBot.Core/Services/Audio/IAudioWebSocketServer.cs` | `StartAsync`, `StopAsync`, `SendAudioEventAsync`, `IsRunning`, `ConnectedClients` |
-| `ISoundService` | `src/VyralBot.Core/Services/Audio/ISoundService.cs` | `GetSoundFilesAsync`, `UploadSoundAsync`, `DeleteSoundAsync`, `PlayEventSoundAsync`, `PlaySoundFileAsync`, `GetSoundsDirectory`, `InitializeDefaultSoundsAsync` |
+| `ISoundService` | `src/VyralBot.Core/Services/Audio/ISoundService.cs` | `GetSoundFilesAsync`, `UploadSoundAsync`, `DeleteSoundAsync`, `PlayEventSoundAsync`, `PlaySoundFileAsync` → `Task<bool>` (true only when dispatched to ≥1 enabled output; false = invalid/missing/both outputs off/no broadcaster/failure; never throws — fire-and-forget callers ignore it, deck + `play_sound` node map false to failure, #459), `GetSoundsDirectory`, `InitializeDefaultSoundsAsync` |
+
+### Stream Effects
+| Interface | File | Key Methods |
+|---|---|---|
+| `ILightsService` | `src/VyralBot.Core/Services/StreamEffects/ILightsService.cs` | `FlashAsync(hexColor, times, intervalMs)`, `SetPowerAsync(on)` → `LightsResult` (Core seam for the workflow `lights_flash`/`lights_power` nodes; implemented by `LightsServiceAdapter` over the Integrations `ILightsClient` singleton — the shared `LightsManager` behind it enforces the #89 device guardrails: Provider=None kill — including aborting a running Hue flash (issue #139) — offline gate, flash cooldown, SetPower debounce, one-effect lock serializing flash and power (issue #348); its `CheckGateAsync` peek also backs the Discord blocked-reply preflight and mirrors the already-running refusal for both verbs) |
+
+### Alerts
+| Interface | File | Key Methods |
+|---|---|---|
+| `IWorkflowAlertService` | `src/VyralBot.Core/Services/Alerts/IWorkflowAlertService.cs` | `ShowAlertAsync(title, username, message, imageUrl)` → `WorkflowAlertOutcome(Shown, Message)` (workflow show-alert node; UI adapter over `IAlertService` with persisted gating applied) |
 
 ### Variables
 | Interface | File | Key Methods |

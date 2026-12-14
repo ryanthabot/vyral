@@ -14,6 +14,8 @@ public class NgrokService : IDisposable
     private readonly IProcessManager _processManager;
     private readonly HttpClient _httpClient;
     private Process? _ngrokProcess;
+    private Task? _stdoutDrainTask;
+    private Task? _stderrDrainTask;
     private string? _currentPublicUrl;
     private Timer? _monitorTimer;
     private bool _isConnected;
@@ -55,7 +57,7 @@ public class NgrokService : IDisposable
             }
 
             // Check if ngrok is installed
-            if (!IsNgrokInstalled())
+            if (!await IsNgrokInstalledAsync())
             {
                 _logger.LogError("Ngrok executable not found. Please install ngrok.");
                 return false;
@@ -82,6 +84,14 @@ public class NgrokService : IDisposable
             };
 
             _ngrokProcess = await _processManager.StartProcessAsync(startInfo);
+
+            // Both pipes must be drained for the life of the tunnel: ngrok
+            // logs continuously, and once the OS pipe buffer fills it blocks
+            // on write — the tunnel silently stalls while this service still
+            // reports connected (issue #14). The pumps run until EOF
+            // (process exit/kill) and log at Debug only, so a chatty agent
+            // can never spam Information or stall the tunnel.
+            StartDrainPumps(_ngrokProcess);
 
             // Wait for ngrok to start and get the public URL (retry a few times)
             string? publicUrl = null;
@@ -144,6 +154,15 @@ public class NgrokService : IDisposable
             {
                 await _processManager.KillProcessAsync(_ngrokProcess.Id);
             }
+
+            // Let the drain pumps observe EOF (the kill above closes the
+            // pipes) so no drain task outlives the tunnel. Bounded inside
+            // the helper: a pipe wedged by a surviving grandchild must not
+            // hang shutdown, and the pumps swallow their own teardown
+            // exceptions either way.
+            await DrainTasksQuietlyAsync();
+            _stdoutDrainTask = null;
+            _stderrDrainTask = null;
 
             _ngrokProcess = null;
             _currentPublicUrl = null;
@@ -271,6 +290,81 @@ public class NgrokService : IDisposable
     }
 
     /// <summary>
+    /// Starts the stdout/stderr drain pumps for a freshly started tunnel
+    /// process. Readers are captured immediately: the ProcessManager
+    /// disposes the Process object as soon as the process exits, so touching
+    /// it later can throw — an instantly-exited ngrok simply has nothing to
+    /// drain.
+    /// </summary>
+    private void StartDrainPumps(Process process)
+    {
+        try
+        {
+            _stdoutDrainTask = DrainAsync(process.StandardOutput, "stdout");
+        }
+        catch (Exception)
+        {
+            _stdoutDrainTask = null;
+        }
+
+        try
+        {
+            _stderrDrainTask = DrainAsync(process.StandardError, "stderr");
+        }
+        catch (Exception)
+        {
+            _stderrDrainTask = null;
+        }
+    }
+
+    /// <summary>
+    /// Reads lines until EOF so the child never blocks on a full pipe.
+    /// Mirrors RestreamEngine.PumpAsync: the catch keeps the pump task from
+    /// ever faulting (pipe torn down by a kill/disposal is a normal EOF),
+    /// so StopTunnelAsync can await the pumps with no unobserved exceptions.
+    /// </summary>
+    private async Task DrainAsync(StreamReader reader, string streamName)
+    {
+        try
+        {
+            while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
+            {
+                _logger.LogDebug("ngrok {Stream}: {Line}", streamName, line);
+            }
+        }
+        catch (Exception)
+        {
+            // Pipe torn down (process killed / disposed) — the pump's job is done.
+        }
+    }
+
+    /// <summary>
+    /// Awaits the running drain pumps to EOF, bounded so a wedged pipe can
+    /// never hang a stop. Any failure is swallowed: draining is best-effort
+    /// bookkeeping, never a reason to report a failed stop.
+    /// </summary>
+    private async Task DrainTasksQuietlyAsync()
+    {
+        var drains = new[] { _stdoutDrainTask, _stderrDrainTask }
+            .Where(task => task is not null)
+            .Cast<Task>()
+            .ToArray();
+        if (drains.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await Task.WhenAll(drains).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Timeout or teardown race — the pumps swallow their own exits.
+        }
+    }
+
+    /// <summary>
     /// True when the tracked ngrok process is gone. Reading Process state after the
     /// ProcessManager disposed it (it auto-disposes exited processes) throws, so any
     /// failure reading state counts as exited.
@@ -292,23 +386,23 @@ public class NgrokService : IDisposable
         }
     }
 
-    private static bool IsNgrokInstalled()
+    /// <summary>
+    /// Version probe via the single shared <see cref="NgrokVersionProbe"/>
+    /// (issue #152 consolidation — the implementation used to be duplicated
+    /// here, in WebServerSettingsViewModel and in the setup wizard). The
+    /// installed decision keeps this service's original precedence: a
+    /// readable ExitCode decides, otherwise only a captured
+    /// "ngrok version" stdout line counts (#104/#81 semantics, inside the
+    /// helper's <see cref="NgrokVersionProbe.IsInstalled"/>).
+    /// </summary>
+    private async Task<bool> IsNgrokInstalledAsync(CancellationToken ct = default)
     {
         try
         {
-            var process = Process.Start(new ProcessStartInfo
-            {
-                FileName = "ngrok",
-                Arguments = "version",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true
-            });
-
-            process?.WaitForExit(5000);
-            return process?.ExitCode == 0;
+            var result = await NgrokVersionProbe.ProbeAsync(_processManager, ct).ConfigureAwait(false);
+            return NgrokVersionProbe.IsInstalled(result);
         }
-        catch
+        catch (Exception)
         {
             return false;
         }

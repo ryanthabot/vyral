@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using VyralBot.Core.Services.Chat;
 using VyralBot.Core.Services.EventBus;
 using VyralBot.Data;
 using VyralBot.Data.Entities;
@@ -9,7 +10,9 @@ namespace VyralBot.Integrations.Discord;
 /// <summary>
 /// Default <see cref="IDiscordBotManager"/>. Owns N independent
 /// <see cref="DiscordService"/> instances (one per row in the DiscordBots table),
-/// each created with (ILogger&lt;DiscordService&gt;, IDataService, IEventBus) and
+/// each created with (ILogger&lt;DiscordService&gt;, IDataService, IEventBus,
+/// IChatMessageStore) — the store backs each instance's bounded (#90) chat
+/// persistence consumer — and
 /// connected with its own explicitly passed token — never via ReconnectAsync or
 /// the service-internal legacy Platform row. All start/stop work is serialized
 /// through a semaphore; dictionary access is guarded by a lock.
@@ -43,6 +46,7 @@ public class DiscordBotManager : IDiscordBotManager, IDisposable
 
     private readonly IDataService _dataService;
     private readonly IEventBus _eventBus;
+    private readonly IChatMessageStore? _chatMessageStore;
     private readonly ILogger<DiscordBotManager> _logger;
     private readonly ILoggerFactory _loggerFactory;
     private readonly SemaphoreSlim _operationGate = new(1, 1);
@@ -98,10 +102,12 @@ public class DiscordBotManager : IDiscordBotManager, IDisposable
         IEventBus eventBus,
         ILogger<DiscordBotManager> logger,
         ILoggerFactory loggerFactory,
-        IDiscordService? legacyService = null)
+        IDiscordService? legacyService = null,
+        IChatMessageStore? chatMessageStore = null)
     {
         _dataService = dataService ?? throw new ArgumentNullException(nameof(dataService));
         _eventBus = eventBus ?? throw new ArgumentNullException(nameof(eventBus));
+        _chatMessageStore = chatMessageStore;
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _loggerFactory = loggerFactory ?? throw new ArgumentNullException(nameof(loggerFactory));
         _legacyService = legacyService as DiscordService;
@@ -694,7 +700,8 @@ public class DiscordBotManager : IDiscordBotManager, IDisposable
             var service = new DiscordService(
                 _loggerFactory.CreateLogger<DiscordService>(),
                 _dataService,
-                _eventBus);
+                _eventBus,
+                _chatMessageStore);
 
             // Tag the instance with its bot row id BEFORE connecting so every
             // event it publishes (including ones fired during login/READY)

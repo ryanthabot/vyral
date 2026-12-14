@@ -30,3 +30,5 @@ _automation_test/
 __pycache__/
 *.pyc
 VerifyBin/
+# Local reproduction probes — scratch scripts, never commit (guard tests pin the behaviour)
+/repro_*.py

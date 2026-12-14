@@ -24,6 +24,19 @@ Manages profile settings, PIN security, and exposes sub-ViewModels for web serve
 - `PlatformStartupSettingsViewModel PlatformStartupSettingsViewModel`
 - `DataManagementViewModel DataManagementViewModel`
 
+## Profile deletion (issue #470)
+- `RequestDeleteProfileCommand` refuses the currently active profile —
+  compared by **name**, not reference, so a refreshed profile list with a
+  stale `CurrentProfile` instance cannot wave the delete through.
+- `ConfirmDeleteCommand` (PIN prompt first for PIN-protected profiles)
+  deletes via `IProfileService.DeleteProfileAsync`, removes the profile from
+  `Profiles`, and clears `CurrentProfile` when the deleted profile was the
+  current one (the `ProfileSwitchedEvent` teardown in MainViewModel replaces
+  this VM, but its handler can lag). Deleting the current profile through
+  this path invalidates profile-scoped caches and publishes the
+  empty-successor event (issue #457 service contract), covered end-to-end
+  by `Issue470DeleteCurrentProfileViewModelPathTests`.
+
 ## Lifecycle
 - Implements `IDisposable`: `Dispose` stops the Viewer Hub pending-codes
   30s poller (`ViewerHubViewModel.Cleanup`) — the poller otherwise outlives
@@ -41,7 +54,7 @@ Manages profile settings, PIN security, and exposes sub-ViewModels for web serve
 - Dialog flags: `ShowDeleteConfirmation`, `ShowChangePinDialog`, `ShowCreateProfileDialog`, `ShowSwitchProfileDialog`
 - PIN fields: `CurrentPin`, `NewPin`, `ConfirmNewPin`, `SwitchProfilePin`
 - New profile: `NewProfileName`, `NewProfileDisplayName`, `NewProfilePin`
-- Platform state: `IsTwitchConnected`, `IsKickConnected`, `IsYouTubeConnected`
+- Platform state: `IsTwitchConnected`, `IsKickConnected`, `IsYouTubeConnected` (+ TikTok/Discord/OBS flags) — all live-resolved via `PlatformConnectionService.IsPlatformConnected` (also a constructor dependency), never the persisted DB status alone (issue #97). Facebook/Rumble cards have no command; Twitch routes to Connections, not the relabeled TwitchSettings stub.
 - Platform settings: `SelectedPlatformViewModel`, `ShowPlatformGrid`
 
 ## All Files

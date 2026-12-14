@@ -24,7 +24,12 @@ namespace VyralBot.UI.Controls;
 /// later Attach restores it. <see cref="StatusChanged"/> arrives on
 /// threadpool threads: embed attempts marshal to the dispatcher (PointToScreen
 /// is UI-thread-only), and the <see cref="IsActive"/> dependency property is
-/// written through a dispatcher guard.
+/// written through a dispatcher guard. Embed/restore attempts additionally
+/// require the host to be VISIBLE with a settled size (#93): a tab-switch
+/// collapse flips <see cref="FrameworkElement.IsVisible"/> synchronously while
+/// ActualWidth/ActualHeight still hold stale pre-collapse values, and Park()
+/// raises Parked synchronously — without the visibility gate that raise
+/// re-embeds OBS over the collapsing tab from inside the Park call stack.
 /// </summary>
 public sealed class ObsWindowEmbedHost : HwndHost
 {
@@ -66,6 +71,10 @@ public sealed class ObsWindowEmbedHost : HwndHost
     public ObsWindowEmbedHost()
     {
         Loaded += static (sender, _) => ((ObsWindowEmbedHost)sender).EmbedBestEffort();
+        // Retry when the host becomes visible again (tab re-show, window
+        // show): embed attempts are refused while invisible (#93), so this is
+        // what completes a deferred embed once the host is back on screen.
+        IsVisibleChanged += static (sender, _) => ((ObsWindowEmbedHost)sender).EmbedBestEffort();
     }
 
     /// <summary>
@@ -252,28 +261,29 @@ public sealed class ObsWindowEmbedHost : HwndHost
     private void EmbedBestEffort()
     {
         // PointToScreen and ToPhysical are UI-thread-only, but StatusChanged
-        // fires on threadpool threads — marshal the whole attempt.
+        // fires on threadpool threads — marshal the whole attempt. The embed
+        // itself is fire-and-forget async: its retry waits never block the
+        // dispatcher (EmbedIntoAsync awaits the inter-attempt delay off-thread).
         if (!Dispatcher.CheckAccess())
         {
             _ = Dispatcher.BeginInvoke(EmbedBestEffort);
             return;
         }
 
-        try
-        {
-            TryEmbed();
-        }
-        catch (Exception)
-        {
-            // Retried on the next StatusChanged or size change.
-            SetIsActive(false);
-        }
+        _ = TryEmbedAsync();
     }
 
-    private void TryEmbed()
+    private async Task TryEmbedAsync()
     {
         ObsWindowHostService? current = service;
-        if (current is null || disposed || childHwnd == IntPtr.Zero || ActualWidth <= 1)
+        // #93: visibility is part of the settled-layout precondition, not just
+        // size. A tab switch flips the flags (panel collapses) BEFORE any
+        // layout pass, so ActualWidth/ActualHeight are still the stale
+        // pre-collapse values > 1 while IsVisible already reports the
+        // collapse — checking size alone let the Parked branch below restore
+        // OBS over the collapsing tab from inside Park()'s synchronous
+        // StatusChanged delivery.
+        if (current is null || disposed || childHwnd == IntPtr.Zero || !IsVisible || ActualWidth <= 1 || ActualHeight <= 1)
         {
             return;
         }
@@ -310,20 +320,50 @@ public sealed class ObsWindowEmbedHost : HwndHost
             {
                 case ObsHostState.ReadyToEmbed:
                 case ObsHostState.Embedded:
-                    current.EmbedInto(owner, x, y, width, height);
-                    OnEmbedSucceeded(current, x, y, width, height);
+                    await current.EmbedIntoAsync(owner, x, y, width, height).ConfigureAwait(true);
+                    if (IsStillAttached(current))
+                    {
+                        OnEmbedSucceeded(current, x, y, width, height);
+                    }
+                    else
+                    {
+                        // Detached/destroyed while the embed was in flight —
+                        // park the now-embedded window instead of activating a
+                        // host that is no longer on screen.
+                        ParkIfEmbedded(current);
+                    }
+
                     break;
 
                 case ObsHostState.Parked:
-                    // RestoreInto = undo the minimize, then re-own, re-strip
+                    // Never restore into a collapsing/hidden host (#93): this
+                    // branch is reached synchronously from Park()'s own
+                    // StatusChanged raise on tab leave, with the panel already
+                    // collapsed but layout (and ActualWidth) not yet settled.
+                    // The re-shown tab retries via EmbedRequested /
+                    // IsVisibleChanged once the host is visible again.
+                    if (!IsVisible || ActualWidth <= 1 || ActualHeight <= 1)
+                    {
+                        break;
+                    }
+
+                    // RestoreIntoAsync = undo the minimize, then re-own, re-strip
                     // the chrome and position over the embed rect.
-                    current.RestoreInto(owner, x, y, width, height);
-                    OnEmbedSucceeded(current, x, y, width, height);
-                    // The rect measured above predates WPF's re-layout of the
-                    // re-shown tab (ActualHeight can still be the stale
-                    // pre-collapse value) — the throttle cache must not
-                    // swallow the first sync after the restore.
-                    ResetSyncCache();
+                    await current.RestoreIntoAsync(owner, x, y, width, height).ConfigureAwait(true);
+                    if (IsStillAttached(current))
+                    {
+                        OnEmbedSucceeded(current, x, y, width, height);
+                        // The rect measured above predates WPF's re-layout of the
+                        // re-shown tab (ActualHeight can still be the stale
+                        // pre-collapse value) — the throttle cache must not
+                        // swallow the first sync after the restore.
+                        ResetSyncCache();
+                    }
+                    else
+                    {
+                        ParkIfEmbedded(current);
+                    }
+
                     break;
 
                 default:
@@ -339,11 +379,19 @@ public sealed class ObsWindowEmbedHost : HwndHost
                     break;
             }
         }
+        catch (Exception)
+        {
+            // Retried on the next StatusChanged or size change.
+            SetIsActive(false);
+        }
         finally
         {
             Interlocked.Exchange(ref embedding, 0);
         }
     }
+
+    private bool IsStillAttached(ObsWindowHostService current) =>
+        !disposed && ReferenceEquals(service, current);
 
     /// <summary>The owner for the OBS window: Vyral's TOP-LEVEL window handle.</summary>
     private IntPtr ResolveOwnerHwnd()
@@ -423,7 +471,19 @@ public sealed class ObsWindowEmbedHost : HwndHost
 
     private void OnEmbedSucceeded(ObsWindowHostService current, int x, int y, int width, int height)
     {
-        // EmbedInto already placed the window at this rect — seed the throttle
+        // A Park from another thread may have landed after EmbedIntoAsync's
+        // own post-delivery revalidation (#67): its Parked delivery would
+        // then reach this host only to find it already active and
+        // unsubscribed. Re-check the live state at activation — when the
+        // service is no longer Embedded (Parked/detached/exited), stay
+        // inactive and unhooked instead of syncing over the parked window.
+        if (current.GetStatus().State != ObsHostState.Embedded)
+        {
+            SetIsActive(false);
+            return;
+        }
+
+        // EmbedIntoAsync already placed the window at this rect — seed the throttle
         // cache so the first layout pass does not redundantly MoveWindow.
         lastSyncX = x;
         lastSyncY = y;
@@ -510,7 +570,11 @@ public sealed class ObsWindowEmbedHost : HwndHost
     private void SyncObsWindow()
     {
         ObsWindowHostService? current = service;
-        if (current is null || !IsActive || disposed || ActualWidth <= 1)
+        // !IsVisible alongside the size check (#93): never chase layout with
+        // MoveTo/ResizeTo while the host's tab is collapsed (stale size, Park
+        // in flight) — the service no-ops unless Embedded, but the host must
+        // not be the thing keeping a parked window positioned.
+        if (current is null || !IsActive || disposed || !IsVisible || ActualWidth <= 1)
         {
             return;
         }
@@ -553,8 +617,12 @@ public sealed class ObsWindowEmbedHost : HwndHost
         try
         {
             // Only an embedded window needs parking — Park would otherwise log
-            // a spurious "nothing to park" warning on every teardown.
-            if (current.GetStatus().State == ObsHostState.Embedded)
+            // a spurious "nothing to park" warning on every teardown. An
+            // in-flight restore also parks: its state is still Parked, so the
+            // Embedded check alone would let it finish and show OBS over a
+            // detached/destroyed host; Park supersedes it via the generation.
+            if (current.IsRestoreInFlight
+                || current.GetStatus().State == ObsHostState.Embedded)
             {
                 current.Park();
             }

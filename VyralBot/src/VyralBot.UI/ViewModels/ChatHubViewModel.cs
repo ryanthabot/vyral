@@ -5,16 +5,25 @@ using Microsoft.Extensions.Logging;
 using VyralBot.Core.Services.EventBus;
 using VyralBot.Core.Services.EventBus.Events;
 using VyralBot.Data;
+using VyralBot.Data.Entities;
 using VyralBot.UI.Services;
 
 namespace VyralBot.UI.ViewModels;
 
-public partial class ChatHubViewModel : ViewModelBase
+public partial class ChatHubViewModel : ViewModelBase, IDisposable
 {
     private readonly ILogger<ChatHubViewModel> _logger;
     private readonly IServiceProvider _serviceProvider;
     private readonly IDataService _dataService;
     private readonly PlatformConnectionService _platformConnectionService;
+    private readonly IEventBus _eventBus;
+
+    // Live connection-state subscription (#171): the page must refresh its
+    // tab statuses when a platform connects/disconnects while Chat Hub
+    // stays open, not only at InitializeAsync. Stored so Dispose (called
+    // by MainViewModel when navigating away — this VM is a DI singleton,
+    // so its child-scope disposal alone would never run it) can drop it.
+    private Guid? _platformConnectionSubscriptionId;
 
     [ObservableProperty]
     private string _selectedPlatform = "Twitch";
@@ -34,6 +43,23 @@ public partial class ChatHubViewModel : ViewModelBase
     [ObservableProperty]
     private bool _isDiscordConnected;
 
+    // Live-resolved status text per platform (see ResolveLiveStatus): the DB
+    // row alone is never echoed as Connected (issue #131, same rule as #123).
+    [ObservableProperty]
+    private string _twitchStatus = "Not connected";
+
+    [ObservableProperty]
+    private string _kickStatus = "Not connected";
+
+    [ObservableProperty]
+    private string _youTubeStatus = "Not connected";
+
+    [ObservableProperty]
+    private string _tiktokStatus = "Coming Soon";
+
+    [ObservableProperty]
+    private string _discordStatus = "Not connected";
+
     [ObservableProperty]
     private TwitchChatSettingsViewModel? _twitchSettings;
 
@@ -52,6 +78,10 @@ public partial class ChatHubViewModel : ViewModelBase
     [ObservableProperty]
     private bool _isCurrentPlatformConnected;
 
+    /// <summary>Honest live status text for the selected tab ("Connected" / "Configured — not connected" / "Error — not connected" / "Not connected"; TikTok: "Coming Soon").</summary>
+    [ObservableProperty]
+    private string _currentPlatformStatus = "Not connected";
+
     [ObservableProperty]
     private ViewModelBase? _currentPlatformSettings;
 
@@ -65,12 +95,14 @@ public partial class ChatHubViewModel : ViewModelBase
         ILogger<ChatHubViewModel> logger,
         IServiceProvider serviceProvider,
         IDataService dataService,
-        PlatformConnectionService platformConnectionService)
+        PlatformConnectionService platformConnectionService,
+        IEventBus eventBus)
     {
         _logger = logger;
         _serviceProvider = serviceProvider;
         _dataService = dataService;
         _platformConnectionService = platformConnectionService;
+        _eventBus = eventBus;
     }
 
     public async Task InitializeAsync()
@@ -78,6 +110,18 @@ public partial class ChatHubViewModel : ViewModelBase
         try
         {
             _logger.LogInformation("Initializing ChatHub...");
+
+            // Subscribe before the first load so no connection change is
+            // missed while the page initializes, and so the tab statuses
+            // track live connects/disconnects for as long as the page is
+            // open (#171 — same pattern as ChatViewModel). Guarded: this
+            // VM is a singleton re-initialized on every navigation, and
+            // Dispose (navigation away) clears the id so the next visit
+            // re-subscribes exactly once.
+            if (_platformConnectionSubscriptionId == null)
+            {
+                _platformConnectionSubscriptionId = await _eventBus.SubscribeAsync<PlatformConnectionChangedEvent>(OnPlatformConnectionChangedAsync);
+            }
 
             await LoadPlatformConnectionsAsync();
 
@@ -108,23 +152,91 @@ public partial class ChatHubViewModel : ViewModelBase
         try
         {
             var twitch = await _dataService.GetPlatformByNameAsync("Twitch");
-            IsTwitchConnected = twitch?.Status == "Connected";
+            (IsTwitchConnected, TwitchStatus) = ResolveLiveStatus("Twitch", twitch);
 
             var kick = await _dataService.GetPlatformByNameAsync("Kick");
-            IsKickConnected = kick?.Status == "Connected";
+            (IsKickConnected, KickStatus) = ResolveLiveStatus("Kick", kick);
 
             var youtube = await _dataService.GetPlatformByNameAsync("YouTube");
-            IsYouTubeConnected = youtube?.Status == "Connected";
+            (IsYouTubeConnected, YouTubeStatus) = ResolveLiveStatus("YouTube", youtube);
 
-            var tiktok = await _dataService.GetPlatformByNameAsync("TikTok");
-            IsTikTokConnected = tiktok?.Status == "Connected";
+            // No TikTok pipeline exists: a legacy "Connected" row is not a
+            // live connection and must not render as one (same rule as the
+            // Platforms page).
+            IsTikTokConnected = false;
+            TiktokStatus = "Coming Soon";
 
             var discord = await _dataService.GetPlatformByNameAsync("Discord");
-            IsDiscordConnected = discord?.Status == "Connected";
+            (IsDiscordConnected, DiscordStatus) = ResolveLiveStatus("Discord", discord);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error loading platform connections");
+        }
+    }
+
+    /// <summary>
+    /// Resolves a tab's status from LIVE truth first
+    /// (<see cref="PlatformConnectionService.IsPlatformConnected"/>), falling
+    /// back to the persisted row only to distinguish "Configured — not
+    /// connected" (credentials stored, service down / token expired) and
+    /// "Error" from plain "Not connected". Mirrors
+    /// PlatformsViewModel.ResolveLiveStatus (#123/#131) — the DB row's Status
+    /// alone is never echoed as Connected.
+    /// </summary>
+    private (bool IsConnected, string Status) ResolveLiveStatus(string platformName, Platform? platform)
+    {
+        if (_platformConnectionService.IsPlatformConnected(platformName))
+            return (true, "Connected");
+
+        if (string.Equals(platform?.Status, "Error", StringComparison.OrdinalIgnoreCase))
+            return (false, "Error — not connected");
+
+        var isConfigured = platform != null && !string.IsNullOrEmpty(platform.AccessToken);
+        return isConfigured
+            ? (false, "Configured — not connected")
+            : (false, "Not connected");
+    }
+
+    /// <summary>
+    /// Refreshes the tab statuses from live truth whenever any platform's
+    /// connection state changes (#171). Handlers run on the EventBus thread
+    /// pool — marshal the observable-property writes to the UI thread (same
+    /// pattern as MainViewModel.OnPlatformConnectionChangedAsync); when no
+    /// WPF application exists (design-time/tests) run inline.
+    /// </summary>
+    private async Task OnPlatformConnectionChangedAsync(PlatformConnectionChangedEvent e)
+    {
+        _logger.LogInformation("Platform connection changed: {Platform} -> {Connected}", e.Platform, e.Connected);
+
+        if (System.Windows.Application.Current is { } app)
+        {
+            await app.Dispatcher.InvokeAsync(async () =>
+            {
+                await LoadPlatformConnectionsAsync();
+                UpdateCurrentPlatform();
+            });
+        }
+        else
+        {
+            await LoadPlatformConnectionsAsync();
+            UpdateCurrentPlatform();
+        }
+    }
+
+    /// <summary>
+    /// Drops the EventBus subscription so navigating away does not leak a
+    /// handler per visit. MainViewModel calls this explicitly when it
+    /// disposes the Chat Hub page: the VM is a DI singleton resolved via a
+    /// child scope, and scope disposal never disposes singletons (same
+    /// trap as Obs/Restream). The next InitializeAsync re-subscribes.
+    /// </summary>
+    public void Dispose()
+    {
+        if (_platformConnectionSubscriptionId is { } subscriptionId)
+        {
+            _eventBus.Unsubscribe(subscriptionId);
+            _platformConnectionSubscriptionId = null;
         }
     }
 
@@ -135,22 +247,27 @@ public partial class ChatHubViewModel : ViewModelBase
             case "Twitch":
                 CurrentPlatformSettings = TwitchSettings;
                 IsCurrentPlatformConnected = IsTwitchConnected;
+                CurrentPlatformStatus = TwitchStatus;
                 break;
             case "Kick":
                 CurrentPlatformSettings = KickSettings;
                 IsCurrentPlatformConnected = IsKickConnected;
+                CurrentPlatformStatus = KickStatus;
                 break;
             case "YouTube":
                 CurrentPlatformSettings = YoutubeSettings;
                 IsCurrentPlatformConnected = IsYouTubeConnected;
+                CurrentPlatformStatus = YouTubeStatus;
                 break;
             case "TikTok":
                 CurrentPlatformSettings = TiktokSettings;
                 IsCurrentPlatformConnected = IsTikTokConnected;
+                CurrentPlatformStatus = TiktokStatus;
                 break;
             case "Discord":
                 CurrentPlatformSettings = DiscordSettings;
                 IsCurrentPlatformConnected = IsDiscordConnected;
+                CurrentPlatformStatus = DiscordStatus;
                 break;
         }
     }

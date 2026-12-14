@@ -19,33 +19,35 @@ Channel-based event bus using `System.Threading.Channels` for decoupled communic
 - **Methods:**
   - `Task PublishAsync<TEvent>(TEvent evt) where TEvent : IEvent`
   - `Task<Guid> SubscribeAsync<TEvent>(Func<TEvent, Task> handler) where TEvent : IEvent` — returns subscription Guid
+  - `Guid Subscribe<TEvent>(Func<TEvent, Task> handler) where TEvent : IEvent` — synchronous registration returning the Guid immediately (constructors/sync contexts; never block on `SubscribeAsync` with `.GetAwaiter().GetResult()`); shares one registration core with `SubscribeAsync`. Default interface implementation keeps legacy hand-written fakes compiling/working when their `SubscribeAsync` completes synchronously
   - `void Unsubscribe(Guid subscriptionId)`
   - `int SubscriptionCount { get; }`
 
 ### EventBus Implementation
-- **File:** `src/VyralBot.Core/Services/EventBus/EventBus.cs` (~205 lines)
+- **File:** `src/VyralBot.Core/Services/EventBus/EventBus.cs`
 - **Namespace:** `VyralBot.Core.Services.EventBus`
 - **Class:** `EventBus : IEventBus, IDisposable`
 - **Constructor:** `ILogger<EventBus>`
 - **Channel:** `Channel.CreateBounded<(IEvent, Type)>` with capacity **500**, `BoundedChannelFullMode.DropOldest`, `SingleReader=true`, `SingleWriter=false`
 - **Throttling:** `SemaphoreSlim(4, 4)` — max **4 concurrent handlers**
 - **Subscriptions storage:** `ConcurrentDictionary<Type, ConcurrentDictionary<Guid, Delegate>>`
-- **PublishAsync:** Write `(event, typeof(TEvent))` to channel (non-blocking, fire-and-forget write)
-- **SubscribeAsync<TEvent>:** Creates new Guid, stores handler delegate keyed by event type → Guid
+- **PublishAsync:** Write `(event, typeof(TEvent))` to channel (non-blocking DropOldest write, synchronous in the normal path — chat publishers call/await it directly, never via `Task.Run`, so enqueue order matches arrival order, #33)
+- **Subscribe<TEvent> / SubscribeAsync<TEvent>:** One shared registration core creates a new Guid and stores the handler delegate keyed by event type → Guid (`SubscribeAsync` wraps it in `Task.FromResult`)
 - **Unsubscribe:** Iterates all type dictionaries, removes matching Guid
-- **ProcessEventsAsync:** Background `Task.Run` started in constructor, reads from channel via `ReadAllAsync`
-- **ProcessEventAsync:** For each event, snapshots all matching handlers, dispatches each via `Task.Run` + `DynamicInvoke` guarded by SemaphoreSlim, awaits all with `Task.WhenAll`
-- **Dispose:** Cancels CancellationTokenSource, completes channel writer, waits up to 5 seconds for processing task
+- **ProcessEventsAsync:** Background `Task.Run` started in constructor, reads from channel via `ReadAllAsync` and dispatches each event without awaiting it (#13: a slow handler cannot block later events), tracking dispatches in a reader-owned set bounded to 16 in flight (`MaxInFlightEvents` = 4 × 4) so bursts stay in the DropOldest channel; its `finally` drains in-flight dispatches on shutdown
+- **ProcessEventAsync:** For each event, snapshots all matching handlers, dispatches each via `Task.Run` + `DynamicInvoke` where the handler task itself acquires/releases the SemaphoreSlim and contains all failures (log + `handler_errors` metric), and awaits that event's handlers with `Task.WhenAll`
+- **Dispose:** Cancels CancellationTokenSource, completes channel writer, waits up to 5 seconds for processing task (which drains in-flight dispatches); disposes semaphore/CTS only if the loop completed, otherwise returns without disposing underneath a still-running handler
 
 ---
 
 ## All Event Types
 
 ### Core Events (in VyralBot.Core)
-**File:** `src/VyralBot.Core/Services/EventBus/ProfileSwitchedEvent.cs`
+**File:** `src/VyralBot.Core/Services/EventBus/ProfileSwitchedEvent.cs` (plus `CurrencyRewardRedeemedEvent.cs` in the same folder for the currency event below)
 - `record ProfileSwitchedEvent : EventBase` — `string OldProfileName`, `string NewProfileName`
 - `record PlatformChatRoutingChangedEvent : EventBase` — `string Platform`, `bool Enabled`
 - `record PlatformConnectionChangedEvent : EventBase` — `string Platform`, `bool Connected`, `string? Channel`, `string? BotUsername`
+- `record CurrencyRewardRedeemedEvent : EventBase` — `string Username`, `string Platform`, `string RewardId`, `string RewardName`, `int Cost`, `string RedemptionId`, `string? UserInput`, `string Status` (default `Approved`), `DateTime RedeemedAt` (published by `CurrencyRewardsService` only after the redemption is durably saved — on redeem, or on approval when approval-gated; see `features/loyalty-commands.md`)
 
 ### Kick Events (in VyralBot.Integrations)
 **Directory:** `src/VyralBot.Integrations/Kick/Events/`
@@ -87,7 +89,7 @@ Platform Integration (KickLibChatService / TwitchService / TwitchEventSubService
           → ProcessEventAsync(event, type)
             → Snapshot handlers matching type
             → Dispatch each via Task.Run + SemaphoreSlim(4)
-              → Handler callbacks in subscribers (ChatViewModel, TriggerEngine, etc.)
+              → Handler callbacks in subscribers (ChatViewModel, etc.)
 ```
 
 ---
@@ -112,7 +114,8 @@ _eventBus.Unsubscribe(_chatSubId);
 ## Key Design Decisions
 - **Bounded channel (500)** with **DropOldest** prevents memory leaks under high event volume
 - **SemaphoreSlim(4)** throttles concurrent handler execution to prevent thread pool exhaustion
+- **Parallel dispatch across events** (#13): the reader never awaits a dispatch, so one slow handler (workflow, TTS, alert, lights bridge) no longer stalls every later chat/platform/moderation event; the 4-handler semaphore and the 500/DropOldest channel bounds are unchanged
 - **Guid-based subscriptions** allow precise unsubscription without lambda reference issues
 - **DynamicInvoke** used for type-erased handler invocation from the `Delegate` storage
 - All events are **immutable records** extending `EventBase`
-- Events are **fire-and-forget** published (non-blocking write to channel)
+- Events are published with a **non-blocking channel write** (publishers await/call `PublishAsync` directly — no `Task.Run` wrapper, #33)

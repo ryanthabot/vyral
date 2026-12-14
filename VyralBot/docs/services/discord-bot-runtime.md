@@ -26,6 +26,12 @@ Files: `VyralBot.Integrations/Discord/DiscordService.cs` (one gateway session),
   Status is NOT rewritten on flaps (it is the next launch's auto-restore hint).
 - Identity: `BotIdentityDetected` (username/application id/avatar from READY)
   is persisted by the manager onto the bot's `DiscordBots` row.
+- Token validation: `ValidateTokenAsync` checks the bot token with a direct
+  REST `GET /users/@me` (not Discord.Net login state). On rejection it logs
+  the HTTP status code plus the **scrubbed** reason phrase
+  (`ReasonPhraseScrubber.Scrub(response.ReasonPhrase)`, issue #189) — the raw
+  server-supplied phrase is never logged. See
+  [reason-phrase-scrubber.md](reason-phrase-scrubber.md).
 
 ## Multi-bot manager (DiscordBotManager)
 
@@ -62,6 +68,28 @@ Files: `VyralBot.Integrations/Discord/DiscordService.cs` (one gateway session),
 `DiscordFilterEnabled` filter). Listening is NOT restricted to the selected
 channel: the selected channel is the SEND target only (`SendMessageAsync`,
 used by announcements); `AssignedChannelIds` gates currency earning only.
+
+- **Chat persistence (since #90):** `OnMessageReceivedAsync` enqueues via
+  `SafeStoreAsync` — a non-blocking TryWrite onto a bounded (1024) DropOldest
+  channel drained serially, in arrival order, by one background consumer
+  (`StoreWritesLoopAsync`, started only when an `IChatMessageStore` is
+  present; `DiscordBotManager` passes the DI store to every managed bot and
+  the DI singleton `DiscordService` receives it directly). Mirrors
+  Twitch/Kick (#54/#61) and YouTube (#63). Store faults are caught and logged
+  at Warning by the consumer (`Failed to persist Discord chat message from
+  {Username}` — the template the old inline ChatViewModel write used) and
+  never fault the gateway handler or the loop; under sustained overload the
+  oldest pending write is dropped. `ChatViewModel` no longer awaits the
+  store before the UI add. `Dispose()` completes the queue and cancels the
+  consumer without waiting for it, then disposes the shutdown CTS exactly
+  once — immediately when no consumer is running, otherwise on the
+  consumer's completion (success/fault/cancel) so disposal cannot surface
+  `ObjectDisposedException` in the loop; a gated in-flight write still
+  cannot hang shutdown (#185, mirroring YouTube #115). Storage is
+  unconditional for published
+  user messages (self/system/bot-authored messages are already filtered in
+  the service); the view model's `DiscordFilterEnabled`/auto-mod/stream-effect
+  handling controls display and consumption, not storage — mirroring Twitch.
 
 ## Direct messages (DM subsystem)
 
@@ -136,6 +164,35 @@ per-profile SQLite table `DiscordDmMessages` (`DapperDataService`).
   through that ephemeral interaction path instead of a channel send; the flag
   is silently ignored for normal channel sends, Buttons/Menu messages,
   platform overrides and non-Discord platforms (see BlockCatalog).
+- **Invoker identity seeding (issue #87):** both handlers populate `UserId`,
+  `ChannelId` and `RoleNames` on the invocation records (`ExtractWorkflowRoleNames`:
+  guild role names by RoleId lookup, excluding @everyone, plus synthesized
+  `moderator`/`broadcaster` badges from ManageMessages / owner+Administrator —
+  the same synthesis the text path uses; DMs seed an empty list). The bridge
+  copies all three to the engine records (null `RoleNames` stays null =
+  unseeded), and `WorkflowTriggerService` seeds `{userId}`/`{userRoles}` +
+  `userRolesSeeded` from them. `{userRoles}` uses the delimiter-safe
+  `UserRolesCodec` encoding (issue #127: commas/backslashes inside role
+  names are backslash-escaped), and every permission consumer — permission
+  option, role conditions, moderator derivations, the AllowedChannels
+  bypass — matches on exactly decoded names, never fragments. The generic
+  Comparison `collection_contains` also splits via codec decode (issue
+  #146), while `contains` remains a documented raw substring test on the
+  encoded string. Pipeline-seeded identity variables (`userRoles`,
+  `userRolesSeeded`, `isModerator`, `isBot`) cannot be overridden by
+  extra-supplied variables (slash option values), and the Moderator
+  permission check evaluates seeded/fail-closed state before consulting
+  any `isModerator` variable (#146). The seeded base variables
+  (`username`, `platform`, `channel`, `message`) and a seeded `userId`
+  get the same protection (#174) — slash option values colliding with
+  them are ignored, while an unseeded `userId` may still be supplied by
+  the trusted platform-event dispatch. `BuiltinCommandNode` derives its
+  moderator flag with the same ordering (#174): seeded roles only,
+  unseeded Discord fail-closed, `isModerator` variable honored only on
+  the legacy unseeded non-Discord path. The generic
+  `ChatMessageReceivedEvent.RoleNames` carries the same list for Discord text
+  commands, merged with the badge names in `ChatViewModel` (which also now
+  passes `evt.UserId` and `evt.ChannelId` into `TryHandleCommand`).
 
 ## Guild member events (joins & boosts)
 
@@ -150,8 +207,14 @@ per-profile SQLite table `DiscordDmMessages` (`DapperDataService`).
   unknown prior (first sight of a member — e.g. a reconnect snapshot of an
   existing booster) is recorded silently and never published. Both maps are
   cleared on manual disconnect but survive Discord.Net auto-reconnects.
-- **Publishing** mirrors the chat pipeline (fire-and-forget `Task.Run` +
-  `IEventBus.PublishAsync`, info-level logs, `BotId` tagging).
+- **Publishing** mirrors the chat pipeline via the private
+  `SafePublishAsync(evt, eventName)` helper (#60): the async gateway handlers
+  await it, so typed-before-generic arrival order is preserved with no
+  `Task.Run` wrapper (#33 — the DropOldest channel write inside it is
+  non-blocking and synchronous in the normal path); the helper awaits
+  `IEventBus.PublishAsync` in a try/catch that logs and swallows failures, so
+  a publish fault can never break the gateway handler. Events carry `BotId`
+  tagging as before.
 - **INTENT GATE:** GUILD_MEMBER_ADD / GUILD_MEMBER_UPDATE are only delivered
   with the privileged `GatewayIntents.GuildMembers`, which is deliberately
   NOT requested in `CreateClient` — requesting it without the "Server Members
@@ -214,6 +277,14 @@ ids of the channels a bot answers commands in.
   check, and the built-in `!mod` family routes through `IDiscordCommandHandler`
   (`ChatViewModel.TryHandleDiscordModCommandAsync`) — a separate path the
   allowlist never gates, so mod commands always work for mods.
+  **Workflow commands are gated too (issue #87):** `WorkflowTriggerService`
+  applies the same list (its own 30-second TTL cache over the same Configs
+  key, parsed via `DiscordBotAllowedChannels`) to Discord text commands
+  (silent skip, like the other option blocks), slash commands and component
+  interactions (ephemeral denial). The mod bypass uses the seeded
+  moderator/broadcaster role names; a null/unknown channel id does not pass
+  a restricted list, and a Configs read failure denies Discord bot-scoped
+  workflow commands (fail-closed) rather than letting them through.
 - **Model:** `DiscordBotAllowedChannels` (Integrations) owns the key/JSON
   helpers; Core cannot reference Integrations, so `CommandService` parses the
   same JSON inline (the `DisabledBuiltIns` precedent).

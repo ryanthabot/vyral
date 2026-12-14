@@ -450,7 +450,6 @@ def main():
     fid_data_chatstore = insert_file("src/VyralBot.UI/Services/Chat/DataChatMessageStore.cs", "cs", "service", "DataChatMessageStore: Database-backed chat message persistence. Production IChatMessageStore.", f_chat)
     fid_profile_aware_ds = insert_file("src/VyralBot.UI/Services/ProfileAwareDataService.cs", "cs", "service", "ProfileAwareDataService: Dynamically switches database connection per active profile.", f_profiles)
     fid_profile_settings = insert_file("src/VyralBot.UI/Services/ProfileSettingsLoader.cs", "cs", "service", "ProfileSettingsLoader: Loads all feature settings from DB on profile load. Initializes ChatEventSettings, web server, subscriptions.", f_profiles)
-    fid_webview2_mgr = insert_file("src/VyralBot.UI/Services/WebView2EnvironmentManager.cs", "cs", "service", "WebView2EnvironmentManager: Manages WebView2 runtime for OAuth setup wizards.", f_platforms_hub)
 
     # UI ViewModels
     fid_vm_base = insert_file("src/VyralBot.UI/ViewModels/ViewModelBase.cs", "cs", "viewmodel", "ViewModelBase: Base class for all ViewModels. Inherits ObservableObject from CommunityToolkit.Mvvm.", f_dashboard)
@@ -1119,7 +1118,7 @@ def main():
     insert_architecture_rule("forbidden", "NEVER use Entity Framework. Use Dapper only for data access (memory efficiency).", "critical",
         ["all"], "Dapper conn.QueryAsync<T>(sql, params)", "DbContext, DbSet<T>, LINQ-to-SQL",
         "CONTEXT_MASTER.md")
-    insert_architecture_rule("forbidden", "NEVER spawn WebView2 child processes for anything other than OAuth wizard. WebView2EnvironmentManager controls the single instance.", "critical",
+    insert_architecture_rule("forbidden", "NEVER spawn WebView2 child processes for anything other than OAuth wizard. Each WebView2 view creates its own CoreWebView2Environment; there is no shared WebView2 environment manager (the former singleton prewarm was removed, #46/PR #50).", "critical",
         ["all"], None, "Creating multiple WebView2 instances", "PROCESS_MANAGEMENT.md")
     insert_architecture_rule("forbidden", "NEVER use Thread.Sleep() or Task.Delay() for synchronization. Use proper async patterns (SemaphoreSlim, channels).", "critical",
         ["all"], "await _semaphore.WaitAsync(ct)", "Thread.Sleep(1000)", "IMPLEMENTATION.md")

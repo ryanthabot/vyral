@@ -27,9 +27,14 @@ internal static class ConditionNodeHelper
 /// <summary>
 /// Condition node: branches on Discord role membership. Config: "Role" (role name
 /// or id), optional "Username" (defaults to the triggering user). Checks the
-/// comma-separated "userRoles" variable seeded by the chat pipeline; when that
-/// variable is not set (e.g. interaction triggers), falls back to asking the
-/// <see cref="IDiscordWorkflowBridge"/> directly. Outputs "true"/"false".
+/// delimiter-safe comma-separated "userRoles" variable seeded by the chat
+/// pipeline (<see cref="UserRolesCodec"/> — role names containing commas
+/// match exactly). The
+/// pipeline records seeding explicitly in "userRolesSeeded": a SEEDED list
+/// (including seeded-empty) is authoritative, while an UNSEEDED context falls
+/// back to asking the <see cref="IDiscordWorkflowBridge"/> directly — contexts
+/// built without the flag (legacy) keep the previous rule that a present
+/// "userRoles" variable is authoritative. Outputs "true"/"false".
 /// </summary>
 public class IfUserHasRoleNode : INode
 {
@@ -44,10 +49,16 @@ public class IfUserHasRoleNode : INode
             return NodeResult.Fail("No role configured");
 
         // Preferred path: the pipeline-seeded role list for the triggering user.
+        // Skipped when the pipeline explicitly marked the context UNSEEDED
+        // ("userRolesSeeded"="false") — BuildContext always sets the variable
+        // ("" when unseeded), so presence alone no longer proves seeding, and
+        // consulting the bridge is the only way an unseeded run can still
+        // resolve membership instead of always answering false.
         var rolesRaw = ctx.GetVariable("userRoles");
-        if (rolesRaw is not null)
+        var rolesSeeded = !string.Equals(ctx.GetVariable("userRolesSeeded"), "false", StringComparison.OrdinalIgnoreCase);
+        if (rolesRaw is not null && rolesSeeded)
         {
-            foreach (var name in rolesRaw.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+            foreach (var name in UserRolesCodec.Decode(rolesRaw))
             {
                 if (string.Equals(name, role, StringComparison.OrdinalIgnoreCase))
                     return NodeResult.Success("true");
@@ -243,10 +254,16 @@ public class ChanceNode : INode
 /// contains). Semantics: lt/lte/gt/gte/eq/neq compare numerically
 /// (InvariantCulture) when BOTH sides parse as numbers, otherwise as an ordinal
 /// ignore-case string comparison; contains/not_contains are ordinal ignore-case
-/// substring checks; starts_with/ends_with (and their negations) are ordinal
-/// ignore-case prefix/suffix checks; collection_contains/collection_not_contains
-/// treat LEFT as a comma-separated collection and RIGHT as the item (ordinal
-/// ignore-case membership). Unknown operators fall back to eq.
+/// substring checks on the RAW string — when LEFT is "{userRoles}" that is a
+/// substring test over its encoded form ("Team\, A"), so an unescaped comma
+/// role does not match and a fragment can; starts_with/ends_with (and their
+/// negations) are ordinal ignore-case prefix/suffix checks;
+/// collection_contains/collection_not_contains treat LEFT as a comma-separated
+/// collection split delimiter-safely (<see cref="UserRolesCodec.Decode"/> —
+/// plain lists unchanged, encoded "{userRoles}" comma roles match exactly and
+/// never by fragment) and RIGHT as the item (ordinal ignore-case membership).
+/// For exact role membership prefer collection_contains or if_user_has_role.
+/// Unknown operators fall back to eq.
 /// </summary>
 public class ComparisonNode : INode
 {
@@ -337,8 +354,13 @@ public class ComparisonNode : INode
             }
             case "collection_contains" or "collection_not_contains":
             {
-                // LEFT is the comma-separated collection, RIGHT the item to look up.
-                var found = left.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                // LEFT is the comma-separated collection, RIGHT the item to
+                // look up. Split delimiter-safely via UserRolesCodec (#146):
+                // plain comma lists decode exactly as the old Split(',') did,
+                // while a codec-encoded {userRoles} value ("Team\, A,Other")
+                // matches the exact comma-containing role and never its
+                // fragments.
+                var found = UserRolesCodec.Decode(left)
                     .Contains(right, StringComparer.OrdinalIgnoreCase);
                 return op == "collection_contains" ? found : !found;
             }

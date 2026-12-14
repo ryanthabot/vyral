@@ -74,6 +74,7 @@ public static class BlockSections
     public const string Loops = "Loops";
     public const string Utility = "Utility";
     public const string Streaming = "Streaming";
+    public const string Lights = "Lights";
 }
 
 /// <summary>
@@ -168,7 +169,7 @@ public static class BlockCatalog
             ActionColor, true, BlockSections.Messaging,
             new ParamField("TimeoutSeconds", "Timeout (seconds)", ParamKind.Number, null, null, "30")),
         new("http_request", BlockGroup.Action, "🌐", "HTTP Request",
-            "Call an external API. Response body stored as {http_response}, status as {http_status}.",
+            "Call a public external API (private/loopback addresses blocked, redirects re-checked). Response body stored as {http_response}, status as {http_status}; non-2xx and over-1 MiB responses fail to the error port.",
             ActionColor, false, BlockSections.Utility,
             new ParamField("Method", "Method", ParamKind.Select, null,
                 new[] { "GET", "POST", "PUT", "DELETE" }, "GET"),
@@ -207,6 +208,26 @@ public static class BlockCatalog
             new ParamField("SoundName", "Sound", ParamKind.Text,
                 "File name as listed on the Audio & Sounds page, e.g. subscribe.wav — supports {variables}"),
             new ParamField("Volume", "Volume", ParamKind.Number, "0-100", null, "100")),
+        new("lights_flash", BlockGroup.Action, "💡", "Lights: Flash",
+            "Flash the configured smart lights (Settings → Stream FX: Hue bridge or generic webhook) in a color — the physical effect behind a redemption/event flow. Fails to the error branch when lights aren't configured, the bridge is offline, or another effect is already running.",
+            ActionColor, false, BlockSections.Lights,
+            new ParamField("Color", "Color", ParamKind.Color,
+                "Hex color, e.g. #FF00AA — supports {variables}; empty uses the provider default", null, "#FF00AA"),
+            new ParamField("Times", "Flashes", ParamKind.Number, "1–20, supports {variables}", null, "5"),
+            new ParamField("IntervalMs", "Interval (ms)", ParamKind.Number, "50–5000, supports {variables}", null, "250")),
+        new("lights_power", BlockGroup.Action, "🔌", "Lights: Power",
+            "Turn the configured smart lights (Settings → Stream FX: Hue bridge or generic webhook) on or off. Fails to the error branch when lights aren't configured or the bridge is offline.",
+            ActionColor, false, BlockSections.Lights,
+            new ParamField("Action", "Action", ParamKind.Select, null,
+                new[] { "On", "Off" }, "On")),
+        new("show_alert", BlockGroup.Action, "🔔", "Show Alert",
+            "Show an alert overlay on screen (title, user, optional message/image). Respects the persisted alert gating — do-not-disturb, the master alerts toggle and per-event toggles — and the persisted duration/animation/position. When the alert is suppressed it fails onto the error branch instead of reporting success.",
+            ActionColor, false, BlockSections.Streaming,
+            new ParamField("Title", "Title", ParamKind.Text,
+                "Alert title, e.g. Reward Redeemed! — supports {variables}"),
+            new ParamField("Username", "User", ParamKind.Text, "Defaults to {username} — supports {variables}"),
+            new ParamField("Message", "Message", ParamKind.Multiline, "Optional — supports {variables}"),
+            new ParamField("ImageUrl", "Image URL", ParamKind.Text, "Optional — supports {variables}")),
         new("obs_scene", BlockGroup.Action, "🎬", "Switch OBS Scene",
             "Switch the OBS program scene (OBS remote control — same seam as the VyralDeck OBS buttons). Failures (OBS offline, unknown scene) take the error branch.",
             ActionColor, false, BlockSections.Streaming,

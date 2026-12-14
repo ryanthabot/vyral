@@ -1,57 +1,7 @@
-# Action Dispatcher
+# Service Removed (KI-18, #255)
 
-## Overview
-Executes bot actions (individual or sequences) with timeout and cancellation support. Used by the TriggerEngine to execute action sequences when triggers fire.
+> This service was an inert stub and has been **removed**. This page is kept only so existing links do not break.
 
-## Source Files
+The former `ActionDispatcher` (`IActionDispatcher`) never executed real behaviour: `TriggerEngine`'s event handler matched nothing (TODO), `ActiveTriggerCount` was hard-set to 0, and `FireTriggerAsync` dispatched a placeholder GUID; `ActionDispatcher` simulated work with `Task.Delay(100)`. Both were registered and started at boot with no production consumers and no tests.
 
-### IActionDispatcher Interface
-- **File:** `src/VyralBot.Core/Services/ActionDispatcher/IActionDispatcher.cs`
-- **Namespace:** `VyralBot.Core.Services.ActionDispatcher`
-- **Methods:**
-  - `Task<bool> ExecuteActionAsync(Guid actionId, ActionContext context)` — executes a single action
-  - `Task<bool> ExecuteSequenceAsync(IEnumerable<Guid> actionIds, ActionContext context)` — executes ordered sequence
-  - `void CancelTriggerActions(Guid triggerId)` — cancels all running actions for a trigger
-- **Properties:**
-  - `int ActiveActionCount { get; }` — number of currently running actions
-
-### ActionDispatcher Implementation
-- **File:** `src/VyralBot.Core/Services/ActionDispatcher/ActionDispatcher.cs`
-- **Namespace:** `VyralBot.Core.Services.ActionDispatcher`
-- **Class:** `ActionDispatcher : IActionDispatcher`
-- **Constructor:** `ILogger<ActionDispatcher>`
-- **Private fields:**
-  - `ConcurrentDictionary<Guid, CancellationTokenSource> _runningActions` — tracks active actions for cancellation
-  - `const int DefaultTimeoutSeconds = 30`
-- **Execution:** Actions are tracked by Guid in the concurrent dictionary with individual CancellationTokenSources
-
-### ActionContext Model
-- **File:** `src/VyralBot.Core/Models/ActionContext.cs`
-- **Namespace:** `VyralBot.Core.Models`
-- **Properties:**
-  - `Guid ContextId` (auto-generated)
-  - `required Guid TriggerId`
-  - `Dictionary<string, object> Variables`
-  - `CancellationToken CancellationToken`
-  - `string? Platform`
-  - `string? Username`
-
-## Architecture
-```
-TriggerEngine
-  → Detects matching trigger
-  → Creates ActionContext
-  → IActionDispatcher.ExecuteSequenceAsync(trigger.ActionSequence, context)
-    → For each action ID in sequence:
-      → ExecuteActionAsync(actionId, context)
-        → Track in _runningActions with CTS
-        → Execute with timeout (30s default)
-        → Remove from _runningActions on completion
-```
-
-## All Files
-| File | Type | Description |
-|------|------|-------------|
-| `src/VyralBot.Core/Services/ActionDispatcher/IActionDispatcher.cs` | Interface | Action execution contract |
-| `src/VyralBot.Core/Services/ActionDispatcher/ActionDispatcher.cs` | Class | Implementation with timeout/cancellation |
-| `src/VyralBot.Core/Models/ActionContext.cs` | Model | Context passed to action execution |
+**Replacement:** trigger→action behaviour lives in the Workflows engine — `VyralBot.Workflows` `WorkflowRuntime`, driven by `WorkflowTriggerService` (`VyralBot.UI/Services/WorkflowTriggerService.cs`). Any future trigger-layer design should build on that runtime, not on the deleted stubs. See [Known Issues KI-18](../../AppDocs/reference/known-issues.md).

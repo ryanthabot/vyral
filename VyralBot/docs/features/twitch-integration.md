@@ -27,15 +27,16 @@ Custom Twitch integration using LightweightTwitchIrc (custom WebSocket IRC clien
 - **Namespace:** `VyralBot.Integrations.Twitch`
 - **Class:** `TwitchService : ITwitchService, IDisposable`
 - **Constructor params:** `ILogger<TwitchService>`, `ILoggerFactory`, `IEventBus`, `TwitchOAuthService`, `IChatMessageStore?` (optional), `IDataService?` (optional), `ITwitchEventSubService?` (optional)
-- **Private fields:** `LightweightTwitchIrc? _client`, `string? _channel/_botUsername/_accessToken/_refreshToken`, `bool _disposed/_intentionalDisconnect`, `CancellationTokenSource? _reconnectCts`, `Platform? _platform`
+- **Private fields:** `LightweightTwitchIrc? _client`, `string? _channel/_botUsername/_accessToken/_refreshToken`, `bool _disposed/_intentionalDisconnect`, `CancellationTokenSource? _reconnectCts`, `int _reconnectLoopRunning` (single-flight guard, #107), `Platform? _platform`
 - **ConnectAsync (4-param overload):**
   - Creates `LightweightTwitchIrc` instance
   - Wires up event handlers (Connected, Disconnected, AuthenticationFailed, MessageReceived)
   - Calls `_client.ConnectAsync()` then connects `ITwitchEventSubService` if available
 - **Event handling:**
   - `OnConnected` — logging
-  - `OnAuthenticationFailed` → `RefreshAndReconnectAsync()` (uses TwitchOAuthService to refresh)
-  - `OnDisconnected` → `ReconnectAsync()` with exponential backoff (max 5 retries, up to 30 seconds)
+  - `OnAuthenticationFailed` → `RefreshAndReconnectAsync()` (uses TwitchOAuthService to refresh); early-outs on intentional disconnect/disposed (#208)
+  - `OnDisconnected` → `ReconnectAsync()` with exponential backoff (max 5 retries, up to 30 seconds); early-outs on intentional disconnect/disposed
+  - Both paths are single-flight (#107) and run on a token captured before dispatch (#208) — see `services/twitch-service.md`; both loops also recheck cancellation/intentional-disconnect/disposed immediately before and after the token-less connect, so a disconnect landing during teardown or during the connect cannot resurrect the client (#303); a cancelled final reconnect attempt logs a cancelled outcome, not a failure (#323)
   - `OnMessageReceived` → publishes `TwitchChatMessageEvent` to EventBus, stores in `IChatMessageStore` (respects `TwitchChatEnabled` flag from Platform entity)
 
 ### LightweightTwitchIrc (Custom WebSocket IRC Client)
@@ -52,7 +53,7 @@ Custom Twitch integration using LightweightTwitchIrc (custom WebSocket IRC clien
   - `AuthenticationFailed`
 - **Public methods:**
   - `ConnectAsync(string username, string oauthToken, string channel)` — sends PASS/NICK/CAP REQ (tags,commands)/JOIN, starts read + keepalive tasks
-  - `SendMessageAsync(string message)` — sends PRIVMSG
+  - `SendMessageAsync(string message)` — sends PRIVMSG; throws `InvalidOperationException` on any send failure (#458) so callers never report a dropped message as sent. Keep-alive PING / PONG replies stay best-effort (logged, swallowed).
   - `Disconnect()` — cancels tasks, disposes
   - `Dispose()` — closes WebSocket gracefully
 - **Internal:** `ReadMessagesAsync()` loop using `ArrayPool<byte>`, `ProcessIrcMessage()` parses IRC tags/badges/PRIVMSG, `KeepAliveAsync()` sends PING every 60 seconds
@@ -86,6 +87,8 @@ Custom Twitch integration using LightweightTwitchIrc (custom WebSocket IRC clien
   - `OnChannelCheer` → `TwitchCheerEvent`
   - `OnChannelPointsCustomRewardRedemptionAdd` → `TwitchChannelPointsRedeemEvent` (dedicated redeem event only — never published as `ChatMessageReceivedEvent`; ChatViewModel handles alerts/auto-replies/stats under `Twitch`/`RewardRedeemed`)
 - **Reconnection:** `OnWebsocketDisconnected` → `ReconnectAsync()` after 2-second delay
+- **Fault containment (#44):** TwitchLib events are void delegates, so subscriptions are plain (non-async) lambdas routing every handler through the private `SafeHandleAsync` wrapper, which logs and swallows faults. An `async` lambda here would be async-void — a fault after an await (e.g. in `PublishAsync`) would escape to the SynchronizationContext unlogged.
+- **Counter increments (#55, #112):** the `twitch-followercount` / `twitch-subscribercount` read-modify-write in `OnChannelFollow` / `OnChannelSubscribe` runs through `IncrementCounterAsync`, serialised on a single `SemaphoreSlim` gate held across the Get/Update awaits — handlers run concurrently as fire-and-forget, so without it simultaneous events read the same count and lose increments. Publishing stays outside the gate (each event still published exactly once); counter faults are caught/logged inside the helper as before. The gate is never disposed: `Dispose()` only flips a disposed flag (increments arriving afterwards log-and-skip; in-flight/queued increments complete), because disposing the semaphore while handlers are queued/holding would throw `ObjectDisposedException` from `WaitAsync`/`Release()` and strand queued waiters forever. The gate never accesses `AvailableWaitHandle`, so it owns no unmanaged handle.
 
 ### TwitchOAuthService
 - **File:** `src/VyralBot.Integrations/Twitch/TwitchOAuthService.cs`

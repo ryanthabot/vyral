@@ -5,6 +5,7 @@ using KickLib.Client.Models.Args;
 using Microsoft.Extensions.Logging;
 using System.Net.Http;
 using System.Text.Json;
+using System.Threading.Channels;
 using VyralBot.Core.Models;
 using VyralBot.Core.Services;
 using VyralBot.Core.Services.Chat;
@@ -27,6 +28,62 @@ public class KickLibChatService : IKickService, IDisposable
     private readonly IDataService _dataService;
     private readonly IEventBus _eventBus;
     private readonly IChatMessageStore? _chatMessageStore;
+
+    /// <summary>
+    /// Bounded chat-store queue (#54): SafeStoreAsync only enqueues here
+    /// (non-blocking TryWrite); one background consumer drains it serially.
+    /// Under sustained overload the OLDEST pending write is dropped instead
+    /// of queueing unbounded thread-pool work.
+    /// </summary>
+    private const int ChatStoreQueueCapacity = 1024;
+
+    // Fully qualified: this class has a string `Channel` property.
+    private readonly System.Threading.Channels.Channel<ChatStoreItem> _storeQueue =
+        System.Threading.Channels.Channel.CreateBounded<ChatStoreItem>(new BoundedChannelOptions(ChatStoreQueueCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleWriter = false,
+            SingleReader = true
+        });
+
+    private readonly CancellationTokenSource _storeShutdownCts = new();
+    private readonly Task? _storeConsumerTask;
+
+    // Exactly-once guard for disposing _storeShutdownCts (#156): 0 = not yet
+    // scheduled, 1 = scheduled/performed. Interlocked so a re-entered or
+    // concurrent Dispose cannot schedule the disposal twice.
+    private int _storeShutdownCtsDisposalScheduled;
+
+    private sealed record ChatStoreItem(string Platform, string Channel, IEvent Event);
+
+    /// <summary>
+    /// Bounded follower-count queue (#64): <c>OnFollowersUpdated</c> only
+    /// enqueues here (non-blocking TryWrite); one background consumer drains
+    /// it serially. The count is a gauge — only the newest value matters —
+    /// so capacity is 1 with DropOldest: the single pending slot always
+    /// holds the latest count and intermediate values arriving mid-write
+    /// are coalesced away instead of queueing unbounded thread-pool work.
+    /// The globally last count can never be dropped (nothing arrives after
+    /// it), and the single consumer awaits each write before starting the
+    /// next, so applied writes never regress.
+    /// </summary>
+    private const int FollowerCountQueueCapacity = 1;
+
+    private readonly System.Threading.Channels.Channel<int> _followerCountQueue =
+        System.Threading.Channels.Channel.CreateBounded<int>(new BoundedChannelOptions(FollowerCountQueueCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleWriter = false,
+            SingleReader = true
+        });
+
+    private readonly CancellationTokenSource _followerCountShutdownCts = new();
+    private readonly Task? _followerCountConsumerTask;
+
+    // Exactly-once guard for disposing _followerCountShutdownCts (#156), same
+    // contract as _storeShutdownCtsDisposalScheduled above.
+    private int _followerCountShutdownCtsDisposalScheduled;
+
     private readonly IKickClient _kickClient;
     private readonly IKickApi _kickApi;
 
@@ -51,6 +108,18 @@ public class KickLibChatService : IKickService, IDisposable
         _dataService = dataService;
         _eventBus = eventBus;
         _chatMessageStore = chatMessageStore;
+
+        // Single chat-store consumer (#54): started only when a store is
+        // present; it is the ONLY task that ever calls the store.
+        if (_chatMessageStore != null)
+        {
+            _storeConsumerTask = Task.Run(StoreWritesLoopAsync);
+        }
+
+        // Single follower-count consumer (#64): it is the ONLY task that
+        // ever writes kick-followercount, so SQLite UPDATEs run serially
+        // and the latest count always wins.
+        _followerCountConsumerTask = Task.Run(FollowerCountWritesLoopAsync);
 
         // Create KickLib client (no authentication needed for reading chat)
         _kickClient = new KickClient(_logger);
@@ -468,49 +537,138 @@ public class KickLibChatService : IKickService, IDisposable
     #region Safe publish / store helpers
 
     /// <summary>
-    /// Publishes an event to the EventBus without blocking the Pusher callback thread,
-    /// swallowing and logging failures (a publish must never break the websocket handlers).
+    /// Publishes an event to the EventBus without blocking the Pusher callback
+    /// thread on handler execution, swallowing and logging failures (a publish
+    /// must never break the websocket handlers). Call sites invoke it directly
+    /// from the sync callbacks (no Task.Run): PublishAsync is a non-blocking
+    /// channel write that completes synchronously in the normal path, so the
+    /// enqueue happens on the callback thread, in callback order, before this
+    /// helper's first await that could suspend (#33).
     /// </summary>
-    private void SafePublishAsync<TEvent>(TEvent evt, string name) where TEvent : IEvent
+    private async Task SafePublishAsync<TEvent>(TEvent evt, string name) where TEvent : IEvent
     {
-        _ = Task.Run(async () =>
+        try
         {
-            try
-            {
-                await _eventBus.PublishAsync(evt);
-                _logger.LogDebug("✅ Published {Event} to EventBus", name);
-            }
-            catch (Exception pubEx)
-            {
-                _logger.LogError(pubEx, "❌ Failed to publish {Event} to EventBus", name);
-            }
-        });
+            await _eventBus.PublishAsync(evt).ConfigureAwait(false);
+            _logger.LogDebug("✅ Published {Event} to EventBus", name);
+        }
+        catch (Exception pubEx)
+        {
+            _logger.LogError(pubEx, "❌ Failed to publish {Event} to EventBus", name);
+        }
     }
 
     /// <summary>
-    /// Persists a chat event to the message store without blocking the Pusher callback
-    /// thread, swallowing and logging failures.
+    /// Enqueues a chat event for persistence without blocking the Pusher
+    /// callback thread (#54). This is a non-blocking TryWrite to the bounded
+    /// DropOldest store queue: it never spawns a task per message and never
+    /// blocks; under sustained overload the oldest PENDING write is dropped
+    /// instead of queueing unboundedly. The single background consumer
+    /// (<see cref="StoreWritesLoopAsync"/>) performs the real SQLite I/O
+    /// serially in arrival order — no per-message Task.Run racing the other
+    /// writes (the pre-#54 behaviour) — and logs failures exactly as the old
+    /// per-message task did, so a faulted write is never lost silently and
+    /// never faults the consumer or the caller.
     /// </summary>
     private void SafeStoreAsync(string platform, IEvent evt)
     {
-        if (_chatMessageStore == null)
+        if (_chatMessageStore == null || _disposed)
         {
             return;
         }
 
-        var store = _chatMessageStore;
-        var channel = _currentChannel ?? "Unknown";
-        _ = Task.Run(async () =>
+        // TryWrite returns false only once the queue is completed (Dispose);
+        // with DropOldest it otherwise always succeeds without blocking.
+        _storeQueue.Writer.TryWrite(new ChatStoreItem(platform, _currentChannel ?? "Unknown", evt));
+    }
+
+    /// <summary>
+    /// Single-consumer store loop (#54): drains <see cref="_storeQueue"/>
+    /// serially, awaiting each store write in arrival order. A faulting
+    /// write is caught and logged (same message as the old per-message
+    /// Task.Run) and the loop continues with the next item.
+    /// </summary>
+    private async Task StoreWritesLoopAsync()
+    {
+        var store = _chatMessageStore!;
+
+        try
         {
-            try
+            await foreach (var item in _storeQueue.Reader.ReadAllAsync(_storeShutdownCts.Token).ConfigureAwait(false))
             {
-                await store.AddAsync(platform, channel, evt);
+                try
+                {
+                    await store.AddAsync(item.Platform, item.Channel, item.Event).ConfigureAwait(false);
+                }
+                catch (Exception storeEx)
+                {
+                    _logger.LogError(storeEx, "❌ Failed to store {Event} in the message store", item.Event.GetType().Name);
+                }
             }
-            catch (Exception storeEx)
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown (Dispose cancels the token) - fall through.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ Kick chat-store consumer loop terminated unexpectedly");
+        }
+    }
+
+    /// <summary>
+    /// Enqueues a follower count for persistence without blocking the Pusher
+    /// callback thread (#64). Non-blocking TryWrite to the capacity-1
+    /// DropOldest queue: it never spawns a task per event and never blocks;
+    /// a count still pending when a newer one arrives is coalesced away
+    /// (the count is a gauge — only the newest matters). The single
+    /// background consumer (<see cref="FollowerCountWritesLoopAsync"/>)
+    /// performs the real SQLite UPDATE serially.
+    /// </summary>
+    private void EnqueueFollowerCountWrite(int followersCount)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        // TryWrite returns false only once the queue is completed (Dispose);
+        // with DropOldest it otherwise always succeeds without blocking.
+        _followerCountQueue.Writer.TryWrite(followersCount);
+    }
+
+    /// <summary>
+    /// Single-consumer follower-count loop (#64): drains
+    /// <see cref="_followerCountQueue"/> serially, awaiting each UPDATE
+    /// before taking the next count, so at most one write is ever in flight
+    /// and an older count can never land after a newer one. A faulting
+    /// write is caught and logged (same message as the old per-event
+    /// Task.Run) and the loop continues with the next count.
+    /// </summary>
+    private async Task FollowerCountWritesLoopAsync()
+    {
+        try
+        {
+            await foreach (var followersCount in _followerCountQueue.Reader.ReadAllAsync(_followerCountShutdownCts.Token).ConfigureAwait(false))
             {
-                _logger.LogError(storeEx, "❌ Failed to store {Event} in the message store", evt.GetType().Name);
+                try
+                {
+                    await _dataService.UpdateVariableValueAsync("kick-followercount", followersCount.ToString()).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to update kick-followercount variable");
+                }
             }
-        });
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown (Dispose cancels the token) - fall through.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ Kick follower-count consumer loop terminated unexpectedly");
+        }
     }
 
     #endregion
@@ -540,9 +698,10 @@ public class KickLibChatService : IKickService, IDisposable
             MessageId = string.IsNullOrEmpty(msg.Id) ? null : msg.Id
         };
 
-        // Publish to EventBus (triggers ChatViewModel, TriggerEngine, etc.)
-        // SafePublishAsync offloads to avoid blocking the Pusher event thread
-        SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
+        // Publish to EventBus (triggers ChatViewModel, etc.).
+        // SafePublishAsync is invoked directly: its channel write enqueues
+        // synchronously in callback order without blocking this thread on handlers.
+        _ = SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
 
         // Also publish the platform-agnostic chat message event so unified
         // pipelines (commands, currency, giveaways, polls, watchtime) run for
@@ -562,7 +721,7 @@ public class KickLibChatService : IKickService, IDisposable
             MessageId = string.IsNullOrEmpty(msg.Id) ? null : $"kick:{msg.Id}"
         };
 
-        SafePublishAsync(genericEvent, nameof(ChatMessageReceivedEvent));
+        _ = SafePublishAsync(genericEvent, nameof(ChatMessageReceivedEvent));
 
         // Store in database (always store for history, regardless of KickChatEnabled)
         SafeStoreAsync("Kick", chatEvent);
@@ -591,7 +750,7 @@ public class KickLibChatService : IKickService, IDisposable
             UserId = "0", // KickLib's SubscriptionEvent doesn't provide user ID
             MonthsSubscribed = sub.Months
         };
-        SafePublishAsync(subscribeEvent, nameof(KickSubscribeEvent));
+        _ = SafePublishAsync(subscribeEvent, nameof(KickSubscribeEvent));
 
         // Also create chat message for display
         var chatEvent = new KickChatMessageEvent
@@ -604,7 +763,7 @@ public class KickLibChatService : IKickService, IDisposable
             Message = $"🎉 {sub.Username} just subscribed! (Month {sub.Months})"
         };
 
-        SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
+        _ = SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
 
         if (_platform?.KickChatEnabled ?? true)
         {
@@ -636,7 +795,7 @@ public class KickLibChatService : IKickService, IDisposable
             Count = gift.GiftedTo.Count,
             RecipientUsernames = gift.GiftedTo.ToList()
         };
-        SafePublishAsync(giftSubEvent, nameof(KickGiftSubEvent));
+        _ = SafePublishAsync(giftSubEvent, nameof(KickGiftSubEvent));
 
         // Also create chat message for display
         var chatEvent = new KickChatMessageEvent
@@ -649,7 +808,7 @@ public class KickLibChatService : IKickService, IDisposable
             Message = $"🎁 {gift.GifterUsername} gifted {gift.GiftedTo.Count} subscriptions to the community!"
         };
 
-        SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
+        _ = SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
 
         if (_platform?.KickChatEnabled ?? true)
         {
@@ -691,7 +850,7 @@ public class KickLibChatService : IKickService, IDisposable
             IsLive = e.IsLive,
             Title = e.Data?.SessionTitle ?? string.Empty
         };
-        SafePublishAsync(statusEvent, nameof(KickStreamStatusEvent));
+        _ = SafePublishAsync(statusEvent, nameof(KickStreamStatusEvent));
 
         if (e.IsLive && e.Data != null)
         {
@@ -705,7 +864,7 @@ public class KickLibChatService : IKickService, IDisposable
                 Message = $"🔴 Stream is now LIVE! - {e.Data.SessionTitle}"
             };
 
-            SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
+            _ = SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
             SafeStoreAsync("Kick", chatEvent);
         }
     }
@@ -724,7 +883,7 @@ public class KickLibChatService : IKickService, IDisposable
             HostUserId = "0", // KickLib limitation - user id not provided
             ViewerCount = host.NumberViewers
         };
-        SafePublishAsync(hostEvent, nameof(KickHostEvent));
+        _ = SafePublishAsync(hostEvent, nameof(KickHostEvent));
 
         var chatEvent = new KickChatMessageEvent
         {
@@ -736,24 +895,15 @@ public class KickLibChatService : IKickService, IDisposable
             Message = $"🎯 Hosted by {host.HostUsername} with {host.NumberViewers} viewers!"
         };
 
-        SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
+        _ = SafePublishAsync(chatEvent, nameof(KickChatMessageEvent));
         SafeStoreAsync("Kick", chatEvent);
     }
 
     private void OnFollowersUpdated(object? sender, FollowersUpdatedEventArgs e)
     {
-        // Update variable in database
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await _dataService.UpdateVariableValueAsync("kick-followercount", e.Data.FollowersCount.ToString());
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to update kick-followercount variable");
-            }
-        });
+        // Update variable in database via the serial latest-wins consumer
+        // (#64): enqueue only — never a Task.Run per event racing the row.
+        EnqueueFollowerCountWrite(e.Data.FollowersCount);
 
         // Publish dedicated Follow event from Pusher ONLY when webhooks aren't covering
         // follows — Pusher reports only the follower count, not the username, so this
@@ -772,7 +922,7 @@ public class KickLibChatService : IKickService, IDisposable
             UserId = "0",
             FollowerCount = e.Data.FollowersCount
         };
-        SafePublishAsync(followEvent, nameof(KickFollowEvent));
+        _ = SafePublishAsync(followEvent, nameof(KickFollowEvent));
 
         _logger.LogInformation("👥 New follower! Total followers: {Count}", e.Data.FollowersCount);
     }
@@ -791,7 +941,7 @@ public class KickLibChatService : IKickService, IDisposable
             Cost = 0, // KickLib doesn't provide cost
             UserInput = reward.UserInput
         };
-        SafePublishAsync(rewardEvent, nameof(KickRewardRedeemedEvent));
+        _ = SafePublishAsync(rewardEvent, nameof(KickRewardRedeemedEvent));
 
         _logger.LogInformation("🏆 Reward redeemed: {Reward} by {Username}", reward.RewardTitle, reward.Username);
     }
@@ -809,7 +959,7 @@ public class KickLibChatService : IKickService, IDisposable
             Amount = gift.Gift.Amount,
             Message = gift.Message
         };
-        SafePublishAsync(kicksEvent, nameof(KickKicksGiftedEvent));
+        _ = SafePublishAsync(kicksEvent, nameof(KickKicksGiftedEvent));
 
         _logger.LogInformation("💰 Kicks gifted: {Amount} by {Username}", gift.Gift.Amount, gift.Sender.Username);
     }
@@ -825,6 +975,39 @@ public class KickLibChatService : IKickService, IDisposable
     }
 
     #endregion
+
+    /// <summary>
+    /// Disposes a shutdown CTS exactly once (#156, mirroring the #115
+    /// YouTube fix): immediately when no consumer is running, otherwise on
+    /// consumer completion — without waiting for it, so a stuck store or
+    /// variable write cannot hang shutdown and the consumer's
+    /// <c>ReadAllAsync</c> never observes a disposed token source (which
+    /// could surface ObjectDisposedException in the loop). The Interlocked
+    /// guard (one per CTS) keeps re-entered/concurrent Dispose calls from
+    /// scheduling the disposal twice; <see cref="CancellationTokenSource.Dispose"/>
+    /// is idempotent as a backstop.
+    /// </summary>
+    private void DisposeShutdownCtsWhenConsumerEnds(
+        CancellationTokenSource shutdownCts, Task? consumerTask, ref int disposalScheduled)
+    {
+        if (Interlocked.Exchange(ref disposalScheduled, 1) != 0)
+        {
+            return;
+        }
+
+        if (consumerTask is null || consumerTask.IsCompleted)
+        {
+            shutdownCts.Dispose();
+        }
+        else
+        {
+            _ = consumerTask.ContinueWith(
+                _ => shutdownCts.Dispose(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
 
     public void Dispose()
     {
@@ -853,12 +1036,75 @@ public class KickLibChatService : IKickService, IDisposable
                 _kickClient.DisconnectAsync().GetAwaiter().GetResult();
             }
 
+            // Stop the chat-store consumer (#54): complete the queue and
+            // cancel the loop WITHOUT waiting for it (no shutdown hang); the
+            // background consumer observes the cancellation and ends on its
+            // own. Any still-queued writes are dropped.
+            try
+            {
+                _storeQueue.Writer.TryComplete();
+                _storeShutdownCts.Cancel();
+            }
+            catch (Exception storeEx)
+            {
+                _logger.LogWarning(storeEx, "Error stopping Kick chat-store consumer");
+            }
+
+            // Stop the follower-count consumer (#64) the same way: complete
+            // the queue and cancel the loop WITHOUT waiting for it (no
+            // shutdown hang); any still-pending count is dropped.
+            try
+            {
+                _followerCountQueue.Writer.TryComplete();
+                _followerCountShutdownCts.Cancel();
+            }
+            catch (Exception followerCountEx)
+            {
+                _logger.LogWarning(followerCountEx, "Error stopping Kick follower-count consumer");
+            }
+
             _disposed = true;
             _logger.LogInformation("🧹 KickLibChatService disposed");
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "❌ Error disposing KickLibChatService");
+        }
+        finally
+        {
+            // Guarantee the shutdown CTSs are cancelled and disposed on
+            // every exit (#156): a fault in the unsubscribe/disconnect
+            // steps above jumps straight to the catch and would otherwise
+            // skip the consumer cancels entirely (leaking both CTSs and
+            // leaving the consumers running). On the success path the
+            // cancels above already ran and these are harmless no-ops
+            // until disposal is scheduled below. Cancelling an
+            // already-disposed CTS (consumer ended after an earlier
+            // faulted Dispose) throws ObjectDisposedException — caught
+            // here so it never surfaces to callers; disposal scheduling
+            // itself is exactly-once via the helper's Interlocked guards.
+            try
+            {
+                _storeShutdownCts.Cancel();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Error cancelling Kick chat-store shutdown CTS during dispose");
+            }
+
+            try
+            {
+                _followerCountShutdownCts.Cancel();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Error cancelling Kick follower-count shutdown CTS during dispose");
+            }
+
+            DisposeShutdownCtsWhenConsumerEnds(
+                _storeShutdownCts, _storeConsumerTask, ref _storeShutdownCtsDisposalScheduled);
+            DisposeShutdownCtsWhenConsumerEnds(
+                _followerCountShutdownCts, _followerCountConsumerTask, ref _followerCountShutdownCtsDisposalScheduled);
         }
     }
 }

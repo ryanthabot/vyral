@@ -923,7 +923,6 @@ Remove-Item "src\VyralBot.Integrations\Kick\KickOAuthService.cs"
 Remove-Item "src\VyralBot.Integrations\Kick\KickApiService.cs"
 Remove-Item "src\VyralBot.UI\Services\KickChatWebView2Service.cs"
 Remove-Item "src\VyralBot.Core\Services\IWebView2Bridge.cs"
-Remove-Item "src\VyralBot.UI\Services\WebView2EnvironmentManager.cs"  # If exists
 ```
 
 **Total Lines Removed:** ~2,500 lines of custom code replaced by KickLib

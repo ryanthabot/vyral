@@ -12,6 +12,8 @@
 **Database:** SQLite (one database per profile)  
 **Purpose:** Define trigger → action automation system with event logging
 
+> **Status:** the `Trigger`/`BotAction` entities are schema scaffolding — no UI edits them and no service reads them. The former `TriggerEngine`/`ActionDispatcher` stub services that this document's flow diagrams describe were removed in #255 (KI-18); real trigger→action automation is the Workflows engine (`WorkflowRuntime`/`WorkflowTriggerService`). The flow below is kept as the original design sketch.
+
 ---
 
 ## System Architecture

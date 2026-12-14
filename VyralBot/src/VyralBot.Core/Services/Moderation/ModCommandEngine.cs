@@ -73,10 +73,51 @@ public class ModCommandEngine : IModCommandEngine
     }
 
     /// <summary>
-    /// Returns the configured mod-command channel snowflake id. Null (or a
-    /// null/empty result) makes the engine inert. Set by the DI composition.
+    /// Returns the configured mod-command channel snowflake id for the bot
+    /// that received the message (the origin bot id is passed in). Null (or a
+    /// null/empty result) makes the engine inert for that message. Set by the
+    /// DI composition. Async because resolution reads SQLite (config + bot
+    /// rows) — callers must await it rather than block a handler thread on
+    /// the database. Production wiring resolves through this delegate exactly
+    /// once per message in the App subscriber filter (with that message's
+    /// origin bot id) and threads the result on
+    /// <see cref="ModChannelMessage.ResolvedModChannelId"/> (issue #117);
+    /// the engine only invokes this provider for messages that arrive
+    /// without a threaded value.
     /// </summary>
-    public Func<string?>? ModChannelIdProvider { get; set; }
+    public Func<string?, Task<string?>>? ModChannelIdProvider { get; set; }
+
+    /// <summary>
+    /// Resolves the mod channel snowflake id from storage for one bot,
+    /// preserving the established precedence: the explicit
+    /// <c>Mod.ChannelId</c> config wins; otherwise the given (origin) bot's
+    /// <c>DiscordBots.ModChannelId</c> row. A missing bot id fails closed —
+    /// there is no bot whose channel this could be, so it never falls back
+    /// to another (e.g. the primary/first configured) bot's channel
+    /// (issue #126); null/empty means no mod channel (engine inert).
+    /// Shared by the DI composition so the per-message resolution is awaited
+    /// end-to-end with no sync-over-async.
+    /// </summary>
+    public static async Task<string?> ResolveModChannelIdAsync(IDataService dataService, string? botId)
+    {
+        ArgumentNullException.ThrowIfNull(dataService);
+
+        var configured = await dataService.GetConfigValueAsync("Mod.ChannelId").ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            return configured;
+        }
+
+        if (string.IsNullOrWhiteSpace(botId))
+        {
+            // Fail closed (issue #126): without an origin bot id there is no
+            // bot whose mod channel this could be.
+            return null;
+        }
+
+        var botRows = await dataService.GetDiscordBotsAsync().ConfigureAwait(false);
+        return botRows.FirstOrDefault(b => string.Equals(b.Id, botId, StringComparison.Ordinal))?.ModChannelId;
+    }
 
     /// <summary>
     /// Maps an event's BotId to that bot's Discord service (wrapped in
@@ -104,6 +145,17 @@ public class ModCommandEngine : IModCommandEngine
     /// not handled. Set by the DI composition.
     /// </summary>
     public Func<string, string, string?, Task<string?>>? ModerationInvoker { get; set; }
+
+    /// <summary>
+    /// Optional lights guardrail preflight for stream-effect verbs
+    /// (issue #139): given the verb, returns the block reason when the
+    /// effect must not fire, or null to proceed. Set by the DI composition
+    /// from the lights manager's gate so a gated-off effect replies
+    /// ⛔ blocked with the reason (and writes no audit row) instead of a
+    /// false "triggered" claim. Null keeps the legacy behaviour (the
+    /// subscriber's manager gate still applies at execution).
+    /// </summary>
+    public Func<string, Task<string?>>? LightsGateCheck { get; set; }
 
     /// <inheritdoc />
     public async Task StartAsync()
@@ -153,7 +205,41 @@ public class ModCommandEngine : IModCommandEngine
             return;
         }
 
-        var modChannelId = ModChannelIdProvider?.Invoke();
+        // Single-resolve per message (issue #117): the App subscriber filter
+        // already resolved the mod channel for this message and threads the
+        // result on the message, so the engine must not hit SQLite again.
+        // Only direct callers that supply no threaded value fall back to the
+        // provider — exactly once, for the message's origin bot (issue #126)
+        // — and a provider fault there (or a fault flagged by the filter)
+        // surfaces as a reply-path failure below, never as an unhandled
+        // exception.
+        if (message.ModChannelResolutionFaulted)
+        {
+            await ReplyModChannelResolutionFaultAsync(message, fault: null).ConfigureAwait(false);
+            return;
+        }
+
+        string? modChannelId;
+        if (message.HasResolvedModChannelId)
+        {
+            modChannelId = message.ResolvedModChannelId;
+        }
+        else if (ModChannelIdProvider != null)
+        {
+            try
+            {
+                modChannelId = await ModChannelIdProvider(message.BotId).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                await ReplyModChannelResolutionFaultAsync(message, ex).ConfigureAwait(false);
+                return;
+            }
+        }
+        else
+        {
+            modChannelId = null;
+        }
         if (string.IsNullOrWhiteSpace(modChannelId))
         {
             // No mod channel configured — the engine is intentionally inert.
@@ -289,7 +375,12 @@ public class ModCommandEngine : IModCommandEngine
 
         var (reply, target, executed) = await ExecuteAsync(action, args, message).ConfigureAwait(false);
 
-        if (executed)
+        // Stream-effect actions are validated, audited (canonical
+        // "streamfx:<verb>") and published inside
+        // StreamEffectPayloads.DispatchAsync — audit BEFORE publish, exactly
+        // like the router — so the generic audit below must not write a
+        // second, divergent row for them.
+        if (executed && !StreamEffectPayloads.Verbs.Contains(action))
         {
             await _dataService.SaveModActionAsync(new ModAction
             {
@@ -601,21 +692,23 @@ public class ModCommandEngine : IModCommandEngine
     private async Task<(string? Reply, string? TargetUsername, bool Executed)> HandleStreamEffectAsync(
         string verb, string[] args, ModChannelMessage message)
     {
-        // StreamEffectPayloads.Build expects tokens[0] to be the verb — the
-        // same tokenization shape the !/.-prefixed router messages have.
+        // DispatchAsync expects tokens[0] to be the verb — the same
+        // tokenization shape the !/.-prefixed router messages have. It
+        // validates the arguments (❌ usage reply, nothing published or
+        // audited), audits BEFORE publishing and constructs the event —
+        // the exact shared path the router uses. Tier checks already ran
+        // in HandleCoreAsync before this point.
         var tokens = new[] { verb }.Concat(args).ToArray();
-        var (effectType, payload) = StreamEffectPayloads.Build(verb, tokens);
+        var result = await StreamEffectPayloads.DispatchAsync(
+            _eventBus, _dataService, verb, tokens,
+            source: DiscordPlatform,
+            requestedBy: message.Username,
+            requestedByUserId: message.SenderUserId ?? "",
+            channelId: message.ChannelId ?? "",
+            commandPrefix: "!mod ",
+            lightsGateCheck: LightsGateCheck).ConfigureAwait(false);
 
-        await _eventBus.PublishAsync(new StreamEffectEvent
-        {
-            Source = DiscordPlatform,
-            EffectType = effectType,
-            Payload = payload,
-            RequestedBy = message.Username,
-            ChannelId = message.ChannelId ?? ""
-        }).ConfigureAwait(false);
-
-        return ($"✨ '{verb}' triggered by {message.Username}.", null, true);
+        return (result.Reply, null, result.Executed);
     }
 
     // ------------------------------------------------------------------
@@ -672,6 +765,75 @@ public class ModCommandEngine : IModCommandEngine
     {
         // Admin is the cumulative full command list.
         return $"Usage: !mod <action> [args...] — actions: {string.Join(", ", ModTiers.Admin)}.";
+    }
+
+    /// <summary>
+    /// Reply-path failure for a mod-channel resolution fault (issue #117):
+    /// logs the fault and, for an actual <c>!mod</c> attempt (issue #144),
+    /// replies with the generic error text in the origin channel through the
+    /// resolved bot — the same surface as a failure inside
+    /// <see cref="HandleCoreAsync"/>. Ordinary chatter never gets a reply (an
+    /// SQLite outage must not spam every channel), and nothing here may throw:
+    /// a missing/throwing bot resolver degrades to a log line, and
+    /// <see cref="ReplyAsync"/> already swallows send failures.
+    ///
+    /// Plain stream-effect verbs (<c>!flashlights</c> …) deliberately get NO
+    /// reply from this path (issue #168): they are owned by the separate
+    /// router subscriber (ChatViewModel → StreamEffectCommandRouter), whose
+    /// independent channel gate may succeed during a partial outage while
+    /// this path faults. Replying here as well produced both the router's
+    /// “triggered” success reply and this generic fault reply for one
+    /// message. The fault path still executes nothing for plain verbs
+    /// (fail-closed, issue #144); only the reply belongs to the router.
+    /// </summary>
+    private async Task ReplyModChannelResolutionFaultAsync(ModChannelMessage message, Exception? fault)
+    {
+        // Only actual !mod attempts surface (and log) the fault: ordinary
+        // chatter would have been dropped by the parse/channel gates anyway,
+        // and logging every message during a storage outage would spam.
+        // Plain stream-effect verbs are excluded (issue #168, see above):
+        // TryParseCommand matches !mod (bare or followed by whitespace) only.
+        if (!TryParseCommand(message.Message.Trim(), out _, out _) ||
+            string.IsNullOrWhiteSpace(message.ChannelId))
+        {
+            return;
+        }
+
+        if (fault != null)
+        {
+            _logger.LogError(fault,
+                "Failed to resolve the Discord mod channel for a command from {Username} — replying with a failure",
+                message.Username);
+        }
+        else
+        {
+            _logger.LogError(
+                "The Discord mod channel resolution faulted upstream for a command from {Username} — replying with a failure",
+                message.Username);
+        }
+
+        IModDiscordBot? bot;
+        try
+        {
+            bot = BotResolver?.Invoke(message.BotId ?? "");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Could not resolve a bot to report the mod channel resolution failure for {Username}",
+                message.Username);
+            return;
+        }
+
+        if (bot == null)
+        {
+            _logger.LogWarning(
+                "Ignoring mod channel resolution failure for {Username}: no bot resolved for BotId {BotId}",
+                message.Username, message.BotId);
+            return;
+        }
+
+        await ReplyAsync(bot, message.ChannelId!, "❌ Something went wrong while running that mod command.").ConfigureAwait(false);
     }
 
     private async Task ReplyAsync(IModDiscordBot bot, string channelId, string text)

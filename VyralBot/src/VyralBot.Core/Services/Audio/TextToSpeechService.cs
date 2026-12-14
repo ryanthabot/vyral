@@ -53,6 +53,11 @@ public class TextToSpeechService : ITtsService, IDisposable
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly Task _workerTask;
 
+    // Exactly-once guard for disposing _shutdownCts (#156): 0 = not yet
+    // scheduled, 1 = scheduled/performed. Interlocked so a re-entered or
+    // concurrent Dispose cannot schedule the disposal twice.
+    private int _shutdownCtsDisposalScheduled;
+
     /// <summary>Owned by the worker loop; volatile so StopSpeaking can cancel cross-thread.</summary>
     private volatile SpeechSynthesizer? _synthesizer;
 
@@ -475,6 +480,37 @@ public class TextToSpeechService : ITtsService, IDisposable
     private static bool TryParseInt(string? value, out int result) =>
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out result);
 
+    /// <summary>
+    /// Disposes <see cref="_shutdownCts"/> exactly once (#156, mirroring the
+    /// #115 YouTube fix): immediately when the worker has already ended,
+    /// otherwise on worker completion — without waiting for it, so a worker
+    /// blocked inside SAPI <c>Speak</c> cannot hang shutdown and its
+    /// <c>ReadAllAsync</c> never observes a disposed token source. The
+    /// Interlocked guard keeps re-entered/concurrent Dispose calls from
+    /// scheduling the disposal twice; <see cref="CancellationTokenSource.Dispose"/>
+    /// is idempotent as a backstop.
+    /// </summary>
+    private void DisposeShutdownCtsWhenWorkerEnds()
+    {
+        if (Interlocked.Exchange(ref _shutdownCtsDisposalScheduled, 1) != 0)
+        {
+            return;
+        }
+
+        if (_workerTask.IsCompleted)
+        {
+            _shutdownCts.Dispose();
+        }
+        else
+        {
+            _ = _workerTask.ContinueWith(
+                _ => _shutdownCts.Dispose(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -493,8 +529,22 @@ public class TextToSpeechService : ITtsService, IDisposable
             // best-effort
         }
 
-        _speakQueue.Writer.TryComplete();
-        _shutdownCts.Cancel();
+        try
+        {
+            _speakQueue.Writer.TryComplete();
+            _shutdownCts.Cancel();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Error stopping TTS worker");
+        }
+
+        // Dispose the shutdown CTS (#156): cancel-only leaked it. Outside
+        // the try/catch above so a failed TryComplete/Cancel cannot skip
+        // it; disposal is scheduled on worker completion without waiting
+        // (the worker may be blocked inside SAPI Speak) and exactly once.
+        DisposeShutdownCtsWhenWorkerEnds();
+
         // The worker loop disposes the synthesizer in its finally block. The
         // worker task itself is intentionally NOT awaited here (no blocking on
         // shutdown); disposing it is only safe once completed.

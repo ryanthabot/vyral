@@ -21,13 +21,17 @@ new user's automation page is not empty. Community-onboarding feature
 | `raid-welcome` | event `raid` | send_message `{username}` `{viewers}` | Twitch |
 | `first-hello` | command `!hello` | send_message `{username}` `{channel}` (no first-message variable exists — spec fallback) | Any chat |
 | `schedule-announcement` | timer 60m | send_message (static text) | Any |
-| `reward-thanks` | event `rewardredeemed` | send_message `{username}` `{reward}` `{cost}` | Twitch, Kick |
+| `reward-thanks` | event `rewardredeemed` | send_message `{username}` `{reward}` `{cost}` | Twitch, Kick, Vyral currency `!redeem` (all platforms) |
 | `superchat-shoutout` | event `superchat` (YouTube) | send_message `{username}` `{amount}` | YouTube |
 | `mod-warn` | command `!warn` + option `permission=Moderator` | send_message `{username}` `{args}` | Any chat |
 
 Event keys/variables match what `WorkflowTriggerService` actually dispatches
 (`follow`/`subscribe`/`raid`/`rewardredeemed`/`superchat` canonical keys; the
-permission option is enforced by `TryAllowPermission`). Node types used are
+permission option is enforced by `TryAllowPermission`). The `rewardredeemed`
+key is fed by native Twitch/Kick channel-point redeems AND by Vyral currency
+`!redeem`s — the latter only after the charge + redemption row are durably
+saved (immediately for auto-approved rewards, on moderator approval for
+approval-gated ones; see `loyalty-commands.md`). Node types used are
 `send_message`, `play_sound` and `wait` — all in `BlockCatalog`, so imported
 templates also open cleanly in the structured builder and the canvas editor.
 

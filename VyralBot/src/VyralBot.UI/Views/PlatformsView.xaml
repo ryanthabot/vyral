@@ -50,6 +50,16 @@
                          FontSize="14"
                          Foreground="{DynamicResource TextSecondaryBrush}"
                          Margin="0,0,0,24"/>
+
+                <!-- Coming-soon feedback: TikTok card click sets StatusMessage;
+                     collapsed when empty (AutomationView pattern). Facebook/Rumble
+                     cards are disabled Coming Soon with no click handler (#131). -->
+                <TextBlock Text="{Binding StatusMessage}"
+                           FontSize="14"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           TextWrapping="Wrap"
+                           Margin="0,0,0,24"
+                           Visibility="{Binding StatusMessage, Converter={StaticResource StringToVisibilityConverter}}"/>
             </StackPanel>
 
             <!-- Scrollable Platform Grid -->
@@ -238,8 +248,8 @@
                         </StackPanel>
                     </materialDesign:Card>
 
-                    <!-- TikTok Card (coming soon — stream/OAuth connect is stubbed;
-                         TikTok chat still works from Chat Hub) -->
+                    <!-- TikTok Card (coming soon — stream/OAuth connect and chat are
+                         both not implemented; the click shows the coming-soon StatusMessage above) -->
                     <materialDesign:Card Grid.Row="2" Grid.Column="2"
                                         Padding="32"
                                         Background="{DynamicResource CardBackgroundBrush}"
@@ -350,12 +360,15 @@
                         </StackPanel>
                     </materialDesign:Card>
 
-                    <!-- OBS Card -->
+                    <!-- OBS Card (embedded OBS is live in the sidebar — routes to the OBS page) -->
                     <materialDesign:Card Grid.Row="4" Grid.Column="2"
                                         Padding="32"
                                         Background="{DynamicResource CardBackgroundBrush}"
                                         Effect="{DynamicResource CardShadow}"
-                                        Opacity="0.6">
+                                        Cursor="Hand">
+                        <materialDesign:Card.InputBindings>
+                            <MouseBinding Command="{Binding DataContext.NavigateToObsCommand, RelativeSource={RelativeSource AncestorType=Window}}" MouseAction="LeftClick"/>
+                        </materialDesign:Card.InputBindings>
                         <StackPanel HorizontalAlignment="Center">
                             <Image Source="/Resources/Images/obs-logo.png"
                                    Width="64"
@@ -368,27 +381,28 @@
                                      Foreground="{DynamicResource TextPrimaryBrush}"
                                      HorizontalAlignment="Center"
                                      Margin="0,0,0,8"/>
-                            <TextBlock Text="Coming Soon"
+                            <TextBlock Text="Embedded OBS"
                                      FontSize="14"
                                      Foreground="{DynamicResource TextSecondaryBrush}"
                                      HorizontalAlignment="Center"
                                      Margin="0,0,0,16"/>
-                            <TextBlock Text="Not Available"
+                            <TextBlock Text="Open OBS page"
                                      FontSize="12"
                                      Foreground="{DynamicResource TextMutedBrush}"
                                      HorizontalAlignment="Center"/>
                         </StackPanel>
                     </materialDesign:Card>
 
-                    <!-- Facebook Gaming Card (coming soon — informational only) -->
+                    <!-- Facebook Gaming Card (coming soon: disabled, same pattern as
+                         the Settings card and the TikTok card — no click handler) -->
                     <materialDesign:Card Grid.Row="6" Grid.Column="0"
                                         Padding="32"
                                         Background="{DynamicResource CardBackgroundBrush}"
                                         Effect="{DynamicResource CardShadow}"
-                                        Cursor="Hand">
-                        <materialDesign:Card.InputBindings>
-                            <MouseBinding Command="{Binding SelectFacebookCommand}" MouseAction="LeftClick"/>
-                        </materialDesign:Card.InputBindings>
+                                        IsEnabled="False"
+                                        Opacity="0.6"
+                                        ToolTipService.ShowOnDisabled="True"
+                                        ToolTip="Coming Soon — this platform is not available yet">
                         <StackPanel HorizontalAlignment="Center">
                             <materialDesign:PackIcon Kind="ViewDashboard"
                                                      Width="64"
@@ -436,15 +450,16 @@
                         </StackPanel>
                     </materialDesign:Card>
 
-                    <!-- Rumble Card (coming soon — informational only) -->
+                    <!-- Rumble Card (coming soon: disabled, same pattern as
+                         the Settings card and the TikTok card — no click handler) -->
                     <materialDesign:Card Grid.Row="6" Grid.Column="2"
                                         Padding="32"
                                         Background="{DynamicResource CardBackgroundBrush}"
                                         Effect="{DynamicResource CardShadow}"
-                                        Cursor="Hand">
-                        <materialDesign:Card.InputBindings>
-                            <MouseBinding Command="{Binding SelectRumbleCommand}" MouseAction="LeftClick"/>
-                        </materialDesign:Card.InputBindings>
+                                        IsEnabled="False"
+                                        Opacity="0.6"
+                                        ToolTipService.ShowOnDisabled="True"
+                                        ToolTip="Coming Soon — this platform is not available yet">
                         <StackPanel HorizontalAlignment="Center">
                             <materialDesign:PackIcon Kind="PlayCircleOutline"
                                                      Width="64"
@@ -575,21 +590,34 @@
                                      FontWeight="Bold"
                                      Foreground="{DynamicResource TextPrimaryBrush}"
                                      Margin="0,0,0,4"/>
-                            <TextBlock Text="All systems operational"
-                                     FontSize="14"
-                                     Foreground="{DynamicResource SuccessGreenBrush}"/>
+                            <TextBlock Text="{Binding TwitchStatus}" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}"/>
                         </StackPanel>
 
                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse Width="12"
-                                   Height="12"
-                                   Fill="{DynamicResource SuccessGreenBrush}"
-                                   VerticalAlignment="Center"
-                                   Margin="0,0,8,0"/>
-                            <TextBlock Text="Connected"
-                                     FontSize="14"
-                                     Foreground="{DynamicResource TextSecondaryBrush}"
-                                     VerticalAlignment="Center"/>
+                            <Ellipse Width="12" Height="12" VerticalAlignment="Center" Margin="0,0,8,0">
+                                <Ellipse.Style>
+                                    <Style TargetType="Ellipse">
+                                        <Setter Property="Fill" Value="{DynamicResource ErrorRedBrush}"/>
+                                        <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsTwitchConnected}" Value="True">
+                                            <Setter Property="Fill" Value="{DynamicResource SuccessGreenBrush}"/>
+                                        </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Ellipse.Style>
+                            </Ellipse>
+                            <TextBlock FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Text" Value="Not connected"/>
+                                        <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsTwitchConnected}" Value="True">
+                                            <Setter Property="Text" Value="Connected"/>
+                                        </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
                         </StackPanel>
                     </Grid>
 
@@ -638,56 +666,6 @@
                             </Grid>
                         </StackPanel>
                     </Border>
-
-                    <!-- Permissions -->
-                    <TextBlock Text="OAuth Permissions"
-                             FontSize="16"
-                             FontWeight="SemiBold"
-                             Foreground="{DynamicResource TextPrimaryBrush}"
-                             Margin="0,0,0,12"/>
-
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-
-                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                            <TextBlock Text="✓ Chat read/write" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Moderation" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Channel management" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Polls &amp; predictions" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Subscriptions" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Followers" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Bits &amp; donations" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Clips &amp; videos" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-
-                        <StackPanel Grid.Column="1" Margin="0,0,8,0">
-                            <TextBlock Text="✓ Channel rewards" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Raids" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Whispers" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Announcements" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Stream schedule" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Stream key" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Extensions" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Analytics" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="✓ AutoMod" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Blocked users/terms" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ VIPs &amp; moderators" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Shield mode" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Shoutouts" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Guest star" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Ads management" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Emotes &amp; chat color" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-                    </Grid>
-
-                    <!-- Actions -->
                     <Grid Margin="0,24,0,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -768,21 +746,34 @@
                                      FontWeight="Bold"
                                      Foreground="{DynamicResource TextPrimaryBrush}"
                                      Margin="0,0,0,4"/>
-                            <TextBlock Text="All systems operational"
-                                     FontSize="14"
-                                     Foreground="{DynamicResource SuccessGreenBrush}"/>
+                            <TextBlock Text="{Binding KickStatus}" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}"/>
                         </StackPanel>
 
                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse Width="12"
-                                   Height="12"
-                                   Fill="{DynamicResource SuccessGreenBrush}"
-                                   VerticalAlignment="Center"
-                                   Margin="0,0,8,0"/>
-                            <TextBlock Text="Connected"
-                                     FontSize="14"
-                                     Foreground="{DynamicResource TextSecondaryBrush}"
-                                     VerticalAlignment="Center"/>
+                            <Ellipse Width="12" Height="12" VerticalAlignment="Center" Margin="0,0,8,0">
+                                <Ellipse.Style>
+                                    <Style TargetType="Ellipse">
+                                        <Setter Property="Fill" Value="{DynamicResource ErrorRedBrush}"/>
+                                        <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsKickConnected}" Value="True">
+                                            <Setter Property="Fill" Value="{DynamicResource SuccessGreenBrush}"/>
+                                        </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Ellipse.Style>
+                            </Ellipse>
+                            <TextBlock FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Text" Value="Not connected"/>
+                                        <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsKickConnected}" Value="True">
+                                            <Setter Property="Text" Value="Connected"/>
+                                        </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
                         </StackPanel>
                     </Grid>
 
@@ -831,40 +822,6 @@
                             </Grid>
                         </StackPanel>
                     </Border>
-
-                    <!-- Permissions -->
-                    <TextBlock Text="OAuth Permissions"
-                             FontSize="16"
-                             FontWeight="SemiBold"
-                             Foreground="{DynamicResource TextPrimaryBrush}"
-                             Margin="0,0,0,12"/>
-
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-
-                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                            <TextBlock Text="✓ Read user info" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Read channel data" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Write to channel" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-
-                        <StackPanel Grid.Column="1" Margin="0,0,8,0">
-                            <TextBlock Text="✓ Write chat messages" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Read stream key" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Subscribe to events" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="✓ Moderation &amp; bans" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Read kicks" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-                    </Grid>
-
-                    <!-- Actions -->
                     <Grid Margin="0,24,0,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -938,14 +895,34 @@
                                      FontWeight="Bold"
                                      Foreground="{DynamicResource TextPrimaryBrush}"
                                      Margin="0,0,0,4"/>
-                            <TextBlock Text="All systems operational"
-                                     FontSize="14"
-                                     Foreground="{DynamicResource SuccessGreenBrush}"/>
+                            <TextBlock Text="{Binding YoutubeStatus}" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}"/>
                         </StackPanel>
 
                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse Width="12" Height="12" Fill="{DynamicResource SuccessGreenBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                            <TextBlock Text="Connected" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                            <Ellipse Width="12" Height="12" VerticalAlignment="Center" Margin="0,0,8,0">
+                                <Ellipse.Style>
+                                    <Style TargetType="Ellipse">
+                                        <Setter Property="Fill" Value="{DynamicResource ErrorRedBrush}"/>
+                                        <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsYouTubeConnected}" Value="True">
+                                            <Setter Property="Fill" Value="{DynamicResource SuccessGreenBrush}"/>
+                                        </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Ellipse.Style>
+                            </Ellipse>
+                            <TextBlock FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Text" Value="Not connected"/>
+                                        <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsYouTubeConnected}" Value="True">
+                                            <Setter Property="Text" Value="Connected"/>
+                                        </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
                         </StackPanel>
                     </Grid>
 
@@ -969,30 +946,6 @@
                             </Grid>
                         </StackPanel>
                     </Border>
-
-                    <TextBlock Text="OAuth Permissions" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12"/>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                            <TextBlock Text="✓ Read user info" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Read channel data" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Manage live streams" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="1" Margin="0,0,8,0">
-                            <TextBlock Text="✓ Read live chat" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Write chat messages" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Subscribe to events" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="✓ Moderation" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Super Chat" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-                    </Grid>
-
                     <Grid Margin="0,24,0,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -1040,66 +993,18 @@
                                Height="48"
                                VerticalAlignment="Center"/>
                         <StackPanel Grid.Column="1" Margin="16,0,0,0" VerticalAlignment="Center">
-                            <TextBlock Text="{Binding TiktokUsername, StringFormat='Connected as @{0}'}"
+                            <TextBlock Text="TikTok"
                                      FontSize="20"
                                      FontWeight="Bold"
                                      Foreground="{DynamicResource TextPrimaryBrush}"
                                      Margin="0,0,0,4"/>
-                            <TextBlock Text="All systems operational"
-                                     FontSize="14"
-                                     Foreground="{DynamicResource SuccessGreenBrush}"/>
+                            <TextBlock Text="Coming Soon — TikTok chat is not available yet" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}"/>
                         </StackPanel>
 
                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse Width="12" Height="12" Fill="{DynamicResource SuccessGreenBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                            <TextBlock Text="Connected" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                            <TextBlock Text="Coming Soon" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Grid>
-
-                    <Border Background="{DynamicResource BackgroundDarkBrush}" CornerRadius="8" Padding="16" Margin="0,0,0,16">
-                        <StackPanel>
-                            <TextBlock Text="Credentials" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12"/>
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="120"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="8"/>
-                                    <RowDefinition Height="Auto"/>
-                                </Grid.RowDefinitions>
-                                <TextBlock Grid.Row="0" Grid.Column="0" Text="Client ID:" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}"/>
-                                <TextBlock Grid.Row="0" Grid.Column="1" Text="****************************" FontSize="14" Foreground="{DynamicResource TextMutedBrush}" FontFamily="Consolas"/>
-                                <TextBlock Grid.Row="2" Grid.Column="0" Text="Client Secret:" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}"/>
-                                <TextBlock Grid.Row="2" Grid.Column="1" Text="••••••••••••••••••••••••••••" FontSize="14" Foreground="{DynamicResource TextMutedBrush}" FontFamily="Consolas"/>
-                            </Grid>
-                        </StackPanel>
-                    </Border>
-
-                    <TextBlock Text="OAuth Permissions" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12"/>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                            <TextBlock Text="✓ Read user info" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Read live data" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Manage live streams" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="1" Margin="0,0,8,0">
-                            <TextBlock Text="✓ Read live chat" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Write chat messages" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Subscribe to events" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="✓ Moderation" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Gifts &amp; donations" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-                    </Grid>
-
                     <Grid Margin="0,24,0,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -1107,10 +1012,6 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <Button Grid.Column="0" Content="← BACK" Command="{Binding BackToPlatformSelectionCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Height="40" Padding="24,0" VerticalContentAlignment="Center"/>
-                        <StackPanel Grid.Column="2" Orientation="Horizontal">
-                            <Button Content="RECONNECT" Command="{Binding ReconnectTikTokCommand}" Style="{StaticResource MaterialDesignRaisedButton}" Background="{DynamicResource VyralRedBrush}" Margin="0,0,12,0" Height="40" Padding="24,0" VerticalContentAlignment="Center"/>
-                            <Button Content="DISCONNECT" Command="{Binding DisconnectTikTokCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Height="40" Padding="24,0" VerticalContentAlignment="Center"/>
-                        </StackPanel>
                     </Grid>
                 </StackPanel>
             </materialDesign:Card>
@@ -1152,14 +1053,34 @@
                                      FontWeight="Bold"
                                      Foreground="{DynamicResource TextPrimaryBrush}"
                                      Margin="0,0,0,4"/>
-                            <TextBlock Text="All systems operational"
-                                     FontSize="14"
-                                     Foreground="{DynamicResource SuccessGreenBrush}"/>
+                            <TextBlock Text="{Binding DiscordStatus}" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}"/>
                         </StackPanel>
 
                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse Width="12" Height="12" Fill="{DynamicResource SuccessGreenBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                            <TextBlock Text="Connected" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                            <Ellipse Width="12" Height="12" VerticalAlignment="Center" Margin="0,0,8,0">
+                                <Ellipse.Style>
+                                    <Style TargetType="Ellipse">
+                                        <Setter Property="Fill" Value="{DynamicResource ErrorRedBrush}"/>
+                                        <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsDiscordConnected}" Value="True">
+                                            <Setter Property="Fill" Value="{DynamicResource SuccessGreenBrush}"/>
+                                        </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Ellipse.Style>
+                            </Ellipse>
+                            <TextBlock FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Text" Value="Not connected"/>
+                                        <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsDiscordConnected}" Value="True">
+                                            <Setter Property="Text" Value="Connected"/>
+                                        </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
                         </StackPanel>
                     </Grid>
 
@@ -1183,30 +1104,6 @@
                             </Grid>
                         </StackPanel>
                     </Border>
-
-                    <TextBlock Text="Bot Permissions" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,12"/>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
-                            <TextBlock Text="✓ Read messages" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Send messages" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Manage channels" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="1" Margin="0,0,8,0">
-                            <TextBlock Text="✓ Manage roles" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Manage webhooks" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ View audit log" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-                        <StackPanel Grid.Column="2">
-                            <TextBlock Text="✓ Moderation" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                            <TextBlock Text="✓ Voice channels" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
-                        </StackPanel>
-                    </Grid>
-
                     <Grid Margin="0,24,0,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>

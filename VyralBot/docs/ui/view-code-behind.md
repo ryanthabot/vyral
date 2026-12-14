@@ -29,7 +29,6 @@ Code-behind handles:
 | `src/VyralBot.UI/Services/AlertService.cs` | IAlertService implementation for alert display |
 | `src/VyralBot.UI/Services/ProfileAwareDataService.cs` | IDataService wrapper routing to per-profile databases |
 | `src/VyralBot.UI/Services/ProfileSettingsLoader.cs` | Loads profile settings on switch |
-| `src/VyralBot.UI/Services/WebView2EnvironmentManager.cs` | WebView2 runtime management |
 | `src/VyralBot.UI/Services/Chat/DataChatMessageStore.cs` | IChatMessageStore database-backed implementation |
 
 ## MainWindow

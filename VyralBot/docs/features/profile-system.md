@@ -20,18 +20,18 @@ File-based profile management with portable storage. Each profile has its own SQ
   - Navigates up 6 levels from `AppDomain.CurrentDomain.BaseDirectory` to find project root
 - **Public methods:**
   - `GetCurrentProfileName()` — sync, reads `current_profile.txt`
-  - `GetCurrentProfileAsync()` — loads `profile.json`, creates default if missing
+  - `GetCurrentProfileAsync()` — loads `profile.json`, creates default if missing; a contained name that is invalid or differs from the current-profile directory is refused and regenerated from the directory name (issue #167)
   - `GetProfilesAsync()` — enumerates profile directories
   - `CreateProfileAsync(string name, string? displayName, string? pinCode)` — validates alphanumeric name, creates directory + profile.json, auto-sets as current if first profile
-  - `SwitchProfileAsync(string name, string? pinCode)` — validates PIN (SHA256 hash), writes to `current_profile.txt`, publishes `ProfileSwitchedEvent` via EventBus
-  - `DeleteProfileAsync(string name)` — recursive directory delete, clears current if deleted profile was active
+  - `SwitchProfileAsync(string name, string? pinCode)` — validates PIN (SHA256 hash), writes to `current_profile.txt`, synchronously drops profile-scoped caches (`IProfileSwitchCacheRegistry`, issue #389), publishes `ProfileSwitchedEvent` via EventBus
+  - `DeleteProfileAsync(string name)` — recursive directory delete; when the deleted profile was the current one, clears current, synchronously drops profile-scoped caches (`IProfileSwitchCacheRegistry.InvalidateAll()`, issue #457 — mirroring `SwitchProfileAsync`, since the queued bus handler can lag/drop while `ProfileAwareDataService` already serves the no-profile context), then publishes `ProfileSwitchedEvent` with `NewProfileName = string.Empty`
   - `GetProfileDataPath(string name)` → `profiles/{name}/data/`
   - `GetProfileCredentialsPath(string name)` → `profiles/{name}/`
   - `ValidatePinAsync(string name, string pin)` — SHA256 hash comparison
   - `UpdateProfilePinAsync(string name, string? oldPin, string? newPin)`
   - `UpdateProfileAsync(Profile profile)` — saves profile.json
   - `ExportProfileAsync(string name, string exportPath)` — exports profile to ZIP
-  - `ImportProfileAsync(string importPath)` — imports profile from ZIP
+  - `ImportProfileAsync(string importPath)` — imports profile from ZIP; refuses up front (nothing extracted) entries escaping the profile dir, duplicate destinations, file/directory prefix conflicts, all-dot/space segments, and ADS colons (issues #88/#125/#167 — see `docs/services/profile-service.md`)
 
 ### Profile Model
 - **File:** `src/VyralBot.Core/Models/Profile.cs`
@@ -87,6 +87,7 @@ User selects profile → SettingsViewModel.SwitchProfileCommand
   → ProfileService.SwitchProfileAsync(name, pin)
     → ValidatePinAsync (PBKDF2 v2; legacy SHA256 auto-migrates)
     → Write name to current_profile.txt
+    → IProfileSwitchCacheRegistry.InvalidateAll() (synchronous cache drops, issue #389)
     → EventBus.PublishAsync(ProfileSwitchedEvent)
       ↓
 MainViewModel (subscribed) — DisconnectAllPlatformsAsync:
@@ -95,12 +96,20 @@ MainViewModel (subscribed) — DisconnectAllPlatformsAsync:
   Twitch/Kick/YouTube/Discord + all Discord bots
   → disposes Platforms/Chat/Settings VMs+scopes → OnProfileLoadedAsync()
     (reloads settings, reconnects the new profile's platforms)
-Other ProfileSwitchedEvent subscribers (cache invalidation):
-  ChatEventSettingsService, CurrencyService (settings + unified-target
-  caches), SoundService (re-resolves per-profile sounds directory)
+Profile-scoped cache invalidation (primarily the synchronous registry
+above; the ProfileSwitchedEvent subscriptions remain belt-and-braces):
+  ChatEventSettingsService (non-blocking generation-guarded clear:
+  O(1) swap clear + deferred clear for in-flight/starting loads,
+  issues #395/#413/#421), CurrencyService (settings + unified-target caches,
+  generation-guarded fills, issue #395), WatchtimeService (activity
+  stamps), StreamEffectsConfigService (provider TTL cache),
+  SoundService (re-resolves per-profile sounds directory on the
+  registry seam, issue #395)
       ↓
 ProfileAwareDataService.GetCurrentService() detects profile change
-  → Creates new DapperDataService with new DB path
+  → Creates new DapperDataService with new DB path, then publishes the
+    (name, service) pair as one volatile snapshot under a lock (issue #434:
+    never the new name paired with the previous profile's service)
       ↓
 All data operations now use new profile's database
 ```

@@ -59,6 +59,7 @@ public interface IEventBus
 {
     Task PublishAsync<TEvent>(TEvent @event, CancellationToken cancellationToken = default) where TEvent : IEvent;
     Task<Guid> SubscribeAsync<TEvent>(Func<TEvent, Task> handler, CancellationToken cancellationToken = default) where TEvent : IEvent;
+    Guid Subscribe<TEvent>(Func<TEvent, Task> handler) where TEvent : IEvent; // sync; default impl delegates to SubscribeAsync only if already completed
     void Unsubscribe(Guid subscriptionId);
     int SubscriptionCount { get; }
 }
@@ -68,6 +69,7 @@ public interface IEventBus
 |--------|-------------|
 | `PublishAsync<TEvent>` | Writes an event into the internal channel for asynchronous dispatch |
 | `SubscribeAsync<TEvent>` | Registers a handler for `TEvent`, returns a `Guid` subscription ID |
+| `Subscribe<TEvent>` | Synchronous registration returning the `Guid` immediately — use from constructors/sync contexts instead of blocking on `SubscribeAsync` with `.GetAwaiter().GetResult()` (sync-over-async, banned). Shares one registration core with `SubscribeAsync`; the interface default (for legacy hand-written fakes) delegates only when `SubscribeAsync` already completed, otherwise throws `NotSupportedException` and rolls back (unsubscribes) the in-flight registration when it completes, so a fake that registers after an await cannot leave an orphaned subscription the caller holds no ID for (issue #113). The default also gates the handler it passes to `SubscribeAsync`: the wrapper forwards events only after a synchronously-completed success, so a speculative registration cannot fire during the roll-back window, nor ever on the faulted/cancelled/null-task paths where no ID exists to roll back with (issue #147) |
 | `Unsubscribe(Guid)` | Removes a subscription by its ID |
 | `SubscriptionCount` | Total number of active subscriptions across all event types |
 
@@ -75,7 +77,7 @@ public interface IEventBus
 
 ## EventBus Implementation
 
-The concrete `EventBus` class (205 lines) implements `IEventBus` and `IDisposable`.
+The concrete `EventBus` class implements `IEventBus` and `IDisposable`.
 
 ### Internal Architecture
 
@@ -92,6 +94,7 @@ private readonly Channel<(IEvent Event, Type EventType)> _eventChannel;
 private readonly SemaphoreSlim _handlerSemaphore;
 private readonly CancellationTokenSource _cts = new();
 private readonly Task _processingTask;
+private readonly HashSet<Task> _inFlightDispatches = new(); // reader-owned; launched dispatch tasks, pruned as they complete
 ```
 
 ### Channel Configuration
@@ -109,7 +112,7 @@ private readonly Task _processingTask;
 |---------|-------|-------------|
 | `MaxConcurrentHandlers` | `4` | Maximum handlers executing in parallel via `SemaphoreSlim` |
 
-The background `ProcessEventsAsync` loop reads events from the channel, resolves matching subscriptions by event type, and dispatches handlers in parallel using `Task.WhenAll`. Each handler execution is gated by the `SemaphoreSlim` to cap concurrency at 4.
+The background `ProcessEventsAsync` loop reads events from the channel and dispatches each event **without awaiting it** (#13), tracking the dispatch task in `_inFlightDispatches`, so a slow handler for one event cannot head-of-line block later events on any platform. Each dispatch resolves matching subscriptions by event type and launches its handlers in parallel using `Task.WhenAll`. Every handler task acquires the shared `SemaphoreSlim` itself (acquire/release paired in `RunHandlerAsync`, which also contains all handler failures: log + `handler_errors` metric, task never faults), capping executing handlers at 4 across all events. The reader bounds in-flight dispatches to `MaxInFlightEvents` (4 × 4 = 16): beyond that it stops draining the channel until a dispatch completes, leaving burst buffering and `DropOldest` to the channel instead of accumulating waiting tasks.
 
 ### Subscription Storage
 
@@ -121,7 +124,7 @@ ConcurrentDictionary<Type, ConcurrentDictionary<Guid, Delegate>>
      Event type          Subscription ID    Handler delegate
 ```
 
-- `SubscribeAsync` generates a new `Guid`, stores the handler delegate keyed by event type and subscription ID.
+- `Subscribe` / `SubscribeAsync` share one registration core: it generates a new `Guid`, stores the handler delegate keyed by event type and subscription ID. `SubscribeAsync` wraps the core result in `Task.FromResult` (behaviour unchanged for async callers).
 - `Unsubscribe` iterates all type dictionaries to find and remove the matching subscription ID.
 - `SubscriptionCount` sums the count of all inner dictionaries.
 
@@ -130,7 +133,9 @@ ConcurrentDictionary<Type, ConcurrentDictionary<Guid, Delegate>>
 `EventBus` implements `IDisposable`:
 - Cancels the internal `CancellationTokenSource`
 - Completes the channel writer
-- Disposes the `SemaphoreSlim`
+- Waits up to 5 seconds (existing bounded wait) for the processing loop, whose `finally` first drains tracked in-flight dispatches
+- Disposes the `SemaphoreSlim`/`CancellationTokenSource` only if the loop completed; if a handler ignored shutdown (handlers receive no token) and outlived the wait, the primitives are left undisposed rather than disposed underneath the still-running handler, and `Dispose` returns without throwing
+- Post-dispose contract (pinned by `EventBusFloodAndDisposeTests`, issue #114): `PublishAsync` after `Dispose` throws `ChannelClosedException` from the completed writer. Production hot-path publishers already wrap publishes in log-and-swallow helpers (`SafePublishAsync` on Twitch/Kick/Discord, per-publish try/catch on YouTube), so the throw is contained where it matters and surfaces misuse elsewhere instead of silently dropping events
 
 ---
 
@@ -140,7 +145,7 @@ All system events extend `EventBase`.
 
 ### ProfileSwitchedEvent
 
-Raised when the active profile changes.
+Raised when the active profile changes. Note (issue #389): cache invalidation on profile switch does **not** rely on this event alone — `PublishAsync` only enqueues onto the bounded channel, so under saturation the handler can lag arbitrarily (or the event be DropOldest-evicted) while `ProfileAwareDataService` already serves the new profile. Profile-scoped caches drop synchronously via `IProfileSwitchCacheRegistry` on the switch thread, before this event is published; bus subscriptions remain as belt-and-braces. See `docs/services/profile-switch-cache-registry.md`.
 
 ```csharp
 public record ProfileSwitchedEvent : EventBase

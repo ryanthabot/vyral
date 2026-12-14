@@ -423,7 +423,7 @@ public ProfileAwareDataService(IProfileService profileService, ILogger<DapperDat
 
 ### Delegation Pattern
 
-The class maintains a dictionary of `DapperDataService` instances keyed by profile name. On every call, it resolves the current profile and delegates:
+The class caches a single `volatile` snapshot pairing the profile name with its `DapperDataService`. On every call, it resolves the current profile and delegates; a new snapshot is constructed off to the side and published atomically under a lock only once the new service exists (issue #434 — the name is never published ahead of its service, so concurrent callers cannot observe a torn (name, service) pair):
 
 ```
 IDataService call

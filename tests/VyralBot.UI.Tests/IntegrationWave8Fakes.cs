@@ -58,8 +58,24 @@ public class IntegrationWave8DataService : IDataService
     /// <summary>Workflow rows in save order (tests seed via WorkflowJson.ToRow).</summary>
     public List<WorkflowEntity> WorkflowRows { get; } = new();
 
-    /// <summary>Execution-history rows the WorkflowRuntime persisted, in save order.</summary>
-    public List<WorkflowExecution> WorkflowExecutions { get; } = new();
+    // #341 item 2: the execution-history store is private behind
+    // _executionGate (the same lock SaveWorkflowExecutionAsync has
+    // always taken). Every reader — GetWorkflowExecutionsAsync,
+    // DeleteWorkflowExecutionsAsync and the direct WorkflowExecutions
+    // snapshot below — now operates under that lock or on a locked
+    // copy, so a reader can never race the writer's Add/RemoveAll and
+    // throw "collection was modified". The snapshot property keeps the
+    // direct-reader shapes existing tests use (Count / [index] /
+    // FirstOrDefault / Assert.Empty) working: each access returns one
+    // atomic copy.
+    private readonly List<WorkflowExecution> _workflowExecutions = new();
+    private readonly object _executionGate = new();
+
+    /// <summary>Snapshot copy of the execution-history rows, in save order.</summary>
+    public IReadOnlyList<WorkflowExecution> WorkflowExecutions
+    {
+        get { lock (_executionGate) return _workflowExecutions.ToList(); }
+    }
 
     public Task<IEnumerable<WorkflowEntity>> GetWorkflowsAsync()
         => Task.FromResult<IEnumerable<WorkflowEntity>>(WorkflowRows.ToList());
@@ -82,24 +98,71 @@ public class IntegrationWave8DataService : IDataService
     }
 
     public Task<IEnumerable<WorkflowExecution>> GetWorkflowExecutionsAsync(string? workflowId = null, int limit = 50)
-        => Task.FromResult<IEnumerable<WorkflowExecution>>(
-            WorkflowExecutions
-                .Where(e => workflowId == null || e.WorkflowId == workflowId)
-                .Reverse()
-                .Take(limit)
-                .ToList());
+    {
+        lock (_executionGate)
+        {
+            return Task.FromResult<IEnumerable<WorkflowExecution>>(
+                _workflowExecutions
+                    .Where(e => workflowId == null || e.WorkflowId == workflowId)
+                    .Reverse()
+                    .Take(limit)
+                    .ToList());
+        }
+    }
+
+    // #317 item 2: execution-count signal for the Wave17 sentinel.
+    // The runtime persists each execution row via SaveWorkflowExecutionAsync
+    // on its Task.Run thread; waiters complete under the same lock that
+    // guards the Add, so waking on the signal happens-after the row is
+    // visible — no timed poll on the reader side. (_executionGate is
+    // declared with the store above; #341 item 2.)
+    private readonly List<(int Target, TaskCompletionSource Signal)> _executionWaiters = new();
+
+    /// <summary>
+    /// Completes when at least <paramref name="target"/> execution rows
+    /// have been persisted (immediately if already there). Signal-gated
+    /// on this fake's own Save lock; pair with a WaitAsync backstop.
+    /// </summary>
+    public Task WaitForExecutionCountAsync(int target)
+    {
+        lock (_executionGate)
+        {
+            if (_workflowExecutions.Count >= target)
+                return Task.CompletedTask;
+
+            var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _executionWaiters.Add((target, signal));
+            return signal.Task;
+        }
+    }
 
     public Task SaveWorkflowExecutionAsync(WorkflowExecution execution)
     {
-        WorkflowExecutions.Add(execution);
+        lock (_executionGate)
+        {
+            _workflowExecutions.Add(execution);
+            for (var i = _executionWaiters.Count - 1; i >= 0; i--)
+            {
+                if (_workflowExecutions.Count < _executionWaiters[i].Target)
+                    continue;
+                var waiter = _executionWaiters[i];
+                _executionWaiters.RemoveAt(i);
+                waiter.Signal.TrySetResult();
+            }
+        }
+
         return Task.CompletedTask;
     }
 
     public Task DeleteWorkflowExecutionsAsync(string? workflowId = null, DateTime? olderThan = null)
     {
-        WorkflowExecutions.RemoveAll(e =>
-            (workflowId == null || e.WorkflowId == workflowId)
-            && (olderThan == null || e.StartedAt < olderThan.Value));
+        lock (_executionGate)
+        {
+            _workflowExecutions.RemoveAll(e =>
+                (workflowId == null || e.WorkflowId == workflowId)
+                && (olderThan == null || e.StartedAt < olderThan.Value));
+        }
+
         return Task.CompletedTask;
     }
 

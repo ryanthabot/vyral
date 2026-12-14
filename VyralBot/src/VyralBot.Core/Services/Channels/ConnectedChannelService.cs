@@ -31,6 +31,19 @@ public sealed class ConnectedChannelService : IConnectedChannelService
              ChannelPurposes.HasPurpose(c.Purposes, ChannelPurposes.Admin)));
     }
 
+    public async Task<bool> AcceptsStreamEffectCommandsAsync(string botId, string channelId)
+    {
+        // Strict (issue #94): stream effects drive physical devices, so the
+        // legacy rows==0 => true shortcut above must NOT apply here. With
+        // nothing configured this is false; a channel passes only when it is
+        // configured for this bot, monitored, and tagged Moderation or Admin.
+        if (string.IsNullOrWhiteSpace(channelId)) return false;
+        var rows = await _data.GetConnectedChannelsAsync(botId).ConfigureAwait(false);
+        return rows.Any(c => c.ChannelId == channelId && c.MonitoringEnabled &&
+            (ChannelPurposes.HasPurpose(c.Purposes, ChannelPurposes.Moderation) ||
+             ChannelPurposes.HasPurpose(c.Purposes, ChannelPurposes.Admin)));
+    }
+
     public async Task<IReadOnlyList<ConnectedChannel>> GetByPurposeAsync(string botId, string purpose) =>
         (await _data.GetConnectedChannelsAsync(botId).ConfigureAwait(false))
             .Where(c => c.MonitoringEnabled && ChannelPurposes.HasPurpose(c.Purposes, purpose))

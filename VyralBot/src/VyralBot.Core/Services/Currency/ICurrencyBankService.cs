@@ -33,9 +33,19 @@ public interface ICurrencyBankService
     Task<BankSettings> GetBankSettingsAsync();
 }
 
+/// <summary>
+/// One consistent settings snapshot for a bank operation (issue #213):
+/// every field — including <see cref="CurrencyName"/>, used only for the
+/// success message — comes from the single pre-transfer
+/// <see cref="ICurrencyService.GetSettingsAsync"/> read in
+/// <c>CurrencyBankService.GetBankSettingsAsync</c>, so penalty/cooldown/
+/// cap math and the reported currency name can never be swapped by a
+/// trailing re-read after the transfer lands.
+/// </summary>
 public record BankSettings(
     bool Enabled,
     double DailyInterestRate,
     int MaxBankBalance,
     double WithdrawalPenaltyPercent,
-    int WithdrawalCooldownMinutes);
+    int WithdrawalCooldownMinutes,
+    string CurrencyName = "Points");

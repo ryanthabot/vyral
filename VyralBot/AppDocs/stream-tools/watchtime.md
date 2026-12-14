@@ -48,7 +48,7 @@ Times are formatted progressively: `45 minutes`, then `3h 20m`, then `2d 5h`.
 
 Three pieces: `WatchtimeService` (the tracker), `WatchtimeBackgroundService` (the ticker), and `WatchtimeCommandService` (the chat adapter). Registration is at `App.xaml.cs:137-139`, with `WatchtimeBackgroundService` registered via `AddHostedService`.
 
-**Activity recording.** `RecordUserActivityAsync(username, platform, streamId)` (`WatchtimeService.cs:33-71`) upserts a `UserWatchtime` row: new viewers get a row with `IsActive = true`; existing viewers get `LastSeenAt = DateTime.UtcNow` and `IsActive = true`. If a non-null `streamId` differs from the row's `LastStreamId`, the session counter resets — the production call still passes no stream ID, so session resets come from the manual button.
+**Activity recording.** `RecordUserActivityAsync(username, platform, streamId)` (`WatchtimeService.cs:33-71`) upserts a `UserWatchtime` row: new viewers get a row with `IsActive = true`; existing viewers get `LastSeenAt = DateTime.UtcNow` and `IsActive = true`. If a non-null `streamId` differs from the row's `LastStreamId`, the session counter resets — the production call still passes no stream ID, so session resets come from the manual button. Since the issue #91 chat hot-path throttling, the upsert persists **at most once per minute per viewer**: repeat messages inside the window are answered from a bounded in-memory stamp (4096-entry prune) without touching SQLite, while a viewer's **first** message always persists immediately (row creation is never delayed — first-time-chatter detection reads those rows) and a changed non-empty `streamId` bypasses the throttle. A failed persist drops its stamp so the next message retries, and all stamps are cleared when the profile switches, so a first message in a new profile persists against its rows right away. DB `LastSeenAt` can lag real activity by under a minute; the 5-minute inactivity threshold absorbs that.
 
 **The tick.** `WatchtimeBackgroundService.ExecuteAsync` (`WatchtimeBackgroundService.cs:25-59`) loops every **1 minute**, calling `IncrementActiveWatchtimeAsync(1)`, and every **2 minutes** calls `DeactivateInactiveViewersAsync()`. `IncrementActiveWatchtimeAsync` loads every viewer with `IsActive = true`, adds 1 to `TotalMinutes` and `StreamSessionMinutes`, saves each row, and awards currency through the configured earning path: the `CurrencySetting` toggles (`WatchTimeEnabled` / `WatchTimeAmount` / `WatchTimeInterval`) are honored, and the full multiplier stack (platform × boost × tier × role, `Math.Floor`) is applied. The award goes through the currency service rather than a raw `AddCurrencyAsync`, so the enable toggle actually gates it.
 
@@ -104,7 +104,7 @@ public async Task IncrementActiveWatchtimeAsync(int minutes = 1)
 | [ChatViewModel.cs](../../src/VyralBot.UI/ViewModels/ChatViewModel.cs) | The per-message activity call at `ChatViewModel.cs:794` (live) plus the `!watchtime` routing. |
 | [MainViewModel.cs](../../src/VyralBot.UI/ViewModels/MainViewModel.cs) | Navigation: `NavigateToWatchtimeAsync` at `MainViewModel.cs:1195`. |
 
-The activity upsert that runs on every chat message now:
+The activity upsert itself (reached at most once per minute per viewer — see Activity Recording above):
 
 ```csharp
 // WatchtimeService.cs:55-70 — existing viewer path of RecordUserActivityAsync

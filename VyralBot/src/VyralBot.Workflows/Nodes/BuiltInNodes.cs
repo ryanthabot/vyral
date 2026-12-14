@@ -28,6 +28,13 @@ public static class BuiltInNodes
         registry.Register(new WaitResponseNode());
         registry.Register(new HttpRequestNode());
         registry.Register(new PlaySoundNode());
+        registry.Register(new ShowAlertNode());
+
+        // Smart lights (flash + power) through the Core ILightsService the UI
+        // registers over the ILightsClient singleton (same seam the VyralDeck
+        // LightsFlash/LightsPower buttons use).
+        registry.Register(new LightsFlashNode());
+        registry.Register(new LightsPowerNode());
 
         // Stream control (OBS scene/stream/replay + Twitch clip) through the
         // UI-registered IStreamControlWorkflowBridge (see Abstractions).

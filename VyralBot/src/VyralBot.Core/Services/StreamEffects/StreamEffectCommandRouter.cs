@@ -1,7 +1,6 @@
 using VyralBot.Core.Services.EventBus;
 using VyralBot.Core.Services.Moderation;
 using VyralBot.Data;
-using VyralBot.Data.Entities;
 
 namespace VyralBot.Core.Services.StreamEffects;
 
@@ -23,16 +22,16 @@ public sealed record StreamEffectCommandContext(
 /// <summary>
 /// Handles stream-effect commands (flashlights, lightson, lightsoff, streamdeck)
 /// typed with an optional !/. prefix in any Discord channel. Gated by
-/// <see cref="ModTiers"/> via <see cref="IModTierResolver"/>; publishes a
-/// <see cref="StreamEffectEvent"/> on the EventBus and audits every run to the
-/// ModActions table (same insert shape as <see cref="ModCommandEngine"/>).
+/// <see cref="ModTiers"/> via <see cref="IModTierResolver"/>; after the tier
+/// check, validation, audit-before-publish and the event construction are
+/// shared with the ModCommandEngine path in
+/// <see cref="StreamEffectPayloads.DispatchAsync"/> so both entry points
+/// behave (and reply) identically.
 /// </summary>
 public sealed class StreamEffectCommandRouter
 {
     /// <summary>The stream-effect command verbs, matched case-insensitively.</summary>
     public static readonly string[] Verbs = StreamEffectPayloads.Verbs;
-
-    private const string AuditPrefix = "streamfx:";
 
     private readonly IModTierResolver _tiers;
     private readonly IEventBus _eventBus;
@@ -44,6 +43,16 @@ public sealed class StreamEffectCommandRouter
         _eventBus = eventBus ?? throw new ArgumentNullException(nameof(eventBus));
         _data = data ?? throw new ArgumentNullException(nameof(data));
     }
+
+    /// <summary>
+    /// Optional lights guardrail preflight (issue #139): given the verb,
+    /// returns the block reason when the effect must not fire, or null to
+    /// proceed. Set by the DI composition (App.xaml.cs) from the lights
+    /// manager's gate so a gated-off effect replies ⛔ blocked with the
+    /// reason instead of a false "triggered" claim. Null keeps the legacy
+    /// behaviour (the subscriber's manager gate still applies at execution).
+    /// </summary>
+    public Func<string, Task<string?>>? LightsGateCheck { get; set; }
 
     /// <summary>Chat reply when the message is a stream-effect command, or null to fall through to other handlers.</summary>
     public async Task<string?> TryHandleAsync(StreamEffectCommandContext ctx)
@@ -68,38 +77,18 @@ public sealed class StreamEffectCommandRouter
             return $"⛔ {ctx.SenderUsername}, '{verb}' requires {ModTiers.MinimumTier(verb)} tier or higher.";
         }
 
-        var (effectType, payload) = StreamEffectPayloads.Build(verb, tokens);
-        var reply = $"✨ '{verb}' triggered by {ctx.SenderUsername}.";
+        // Shared path: validates arguments (❌ usage reply, nothing published
+        // or audited), audits BEFORE publishing, then publishes. Tier denial
+        // above is unchanged and still runs before any validation.
+        var result = await StreamEffectPayloads.DispatchAsync(
+            _eventBus, _data, verb, tokens,
+            source: "Discord",
+            requestedBy: ctx.SenderUsername,
+            requestedByUserId: ctx.SenderUserId,
+            channelId: ctx.ChannelId,
+            commandPrefix: "!",
+            lightsGateCheck: LightsGateCheck).ConfigureAwait(false);
 
-        // Audit BEFORE publishing so an audit failure can never produce a fired
-        // effect with no audit row (the exception propagates like any other).
-        await AuditAsync(ctx, verb, reply).ConfigureAwait(false);
-
-        await _eventBus.PublishAsync(new StreamEffectEvent
-        {
-            Source = "Discord",
-            EffectType = effectType,
-            Payload = payload,
-            RequestedBy = ctx.SenderUsername,
-            ChannelId = ctx.ChannelId
-        }).ConfigureAwait(false);
-
-        return reply;
-    }
-
-    private async Task AuditAsync(StreamEffectCommandContext ctx, string verb, string reply)
-    {
-        // Mirrors ModCommandEngine's audit insert: ModUsername/ModUserId from the
-        // caller, the channel as the target argument, Details = the chat reply;
-        // Timestamp defaults to UtcNow on the entity.
-        await _data.SaveModActionAsync(new ModAction
-        {
-            ModUsername = ctx.SenderUsername ?? "",
-            ModUserId = ctx.SenderUserId ?? "",
-            TargetUsername = ctx.ChannelId,
-            TargetUserId = "",
-            Action = AuditPrefix + verb,
-            Details = reply
-        }).ConfigureAwait(false);
+        return result.Reply;
     }
 }

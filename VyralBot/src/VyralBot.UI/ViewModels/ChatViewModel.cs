@@ -1581,6 +1581,26 @@ public class ChatViewModel : ViewModelBase
 		}
 	}
 
+	/// <summary>
+	/// Persists a Discord DM to history, logging failures instead of letting
+	/// them fault a discarded task (#44). Safe to fire-and-forget from the sync
+	/// routing/dispatcher paths: it never throws.
+	/// </summary>
+	private async Task SaveDiscordDmMessageSafeAsync(DiscordDmMessage message)
+	{
+		try
+		{
+			if (_dataService != null)
+			{
+				await _dataService.SaveDiscordDmMessageAsync(message);
+			}
+		}
+		catch (Exception ex)
+		{
+			_logger.LogError(ex, "Failed to save Discord DM history message for {Username}", message.Username);
+		}
+	}
+
 	private void RouteDiscordDmToConversation(DiscordChatMessageEvent evt, ChatMessage chatMessage)
 	{
 		string username = evt.Username ?? "Unknown";
@@ -1634,7 +1654,7 @@ public class ChatViewModel : ViewModelBase
 			RememberRoutedDm(evt.MessageId);
 		}
 		AddCappedDmMessage(dmConversation, chatMessage);
-		_ = _dataService?.SaveDiscordDmMessageAsync(new DiscordDmMessage
+		_ = SaveDiscordDmMessageSafeAsync(new DiscordDmMessage
 		{
 			Id = (evt.MessageId ?? Guid.NewGuid().ToString()),
 			BotId = dmConversation.BotId ?? string.Empty,
@@ -1893,7 +1913,7 @@ public class ChatViewModel : ViewModelBase
 			};
 			chatMessage.InitializeBadges();
 			AddCappedDmMessage(conversation, chatMessage);
-			_dataService?.SaveDiscordDmMessageAsync(new DiscordDmMessage
+			_ = SaveDiscordDmMessageSafeAsync(new DiscordDmMessage
 			{
 				BotId = (conversation.BotId ?? string.Empty),
 				BotUsername = (bot.BotUsername ?? "Bot"),
@@ -2840,7 +2860,7 @@ public class ChatViewModel : ViewModelBase
 		}
 		// Stream effects are guild-only: a DM must neither fire an effect nor
 		// produce a tier-denial reply into the bot's selected public channel.
-		if (string.IsNullOrEmpty(evt.GuildId))
+		if (!DiscordDmPredicates.HasGuildId(evt))
 		{
 			return false;
 		}
@@ -2868,12 +2888,15 @@ public class ChatViewModel : ViewModelBase
 	}
 
 	/// <summary>
-	/// True when stream-effect commands may run in this channel: a channel that
-	/// accepts tier-gated commands (channels tagged Mod/Admin; legacy: every
-	/// channel while nothing is configured), or the bot's configured mod
-	/// channel — resolved the same way the !mod engine's channel provider
-	/// resolves it (Config "Mod.ChannelId", falling back to the bot's
-	/// DiscordBots.ModChannelId row).
+	/// True when stream-effect commands may run in this channel (issue #94):
+	/// either a channel configured for the ORIGIN bot, monitored and tagged
+	/// Mod/Admin (strict check — no legacy allow-all when nothing is
+	/// configured, and a missing connected-channel service never allows), or
+	/// that origin bot's configured mod channel. This matches the Discord
+	/// gating in ModCommandEngine, which is mod-channel-only. A missing
+	/// origin bot id never passes (issue #126): without it we cannot know
+	/// whether this channel is configured for the sending bot, and the
+	/// resolver must not fall back to another bot's channel.
 	/// </summary>
 	private async Task<bool> IsStreamEffectChannelAsync(string? botId, string? channelId)
 	{
@@ -2882,18 +2905,23 @@ public class ChatViewModel : ViewModelBase
 			return false;
 		}
 
-		if (_connectedChannels == null ||
-			await _connectedChannels.AcceptsCommandsAsync(botId ?? "", channelId))
+		if (string.IsNullOrWhiteSpace(botId))
+		{
+			return false;
+		}
+
+		if (_connectedChannels != null &&
+			await _connectedChannels.AcceptsStreamEffectCommandsAsync(botId ?? "", channelId))
 		{
 			return true;
 		}
 
-		var modChannelId = await ResolveModChannelIdAsync();
+		var modChannelId = await ResolveModChannelIdAsync(botId);
 		return !string.IsNullOrWhiteSpace(modChannelId) &&
 			string.Equals(channelId.Trim(), modChannelId!.Trim(), StringComparison.OrdinalIgnoreCase);
 	}
 
-	private async Task<string?> ResolveModChannelIdAsync()
+	private async Task<string?> ResolveModChannelIdAsync(string? botId)
 	{
 		if (_dataService == null)
 		{
@@ -2902,17 +2930,11 @@ public class ChatViewModel : ViewModelBase
 
 		try
 		{
-			string? configured = await _dataService.GetConfigValueAsync("Mod.ChannelId");
-			if (!string.IsNullOrWhiteSpace(configured))
-			{
-				return configured;
-			}
-
-			string? primaryBotId = _discordBotManager.Primary?.BotId;
-			IEnumerable<DiscordBot> botRows = await _dataService.GetDiscordBotsAsync();
-			return (!string.IsNullOrWhiteSpace(primaryBotId)
-				? botRows.FirstOrDefault(b => string.Equals(b.Id, primaryBotId, StringComparison.Ordinal))
-				: botRows.FirstOrDefault(b => !string.IsNullOrWhiteSpace(b.ModChannelId)))?.ModChannelId;
+			// Per-origin-bot resolution: the shared resolver returns the
+			// configured Mod.ChannelId when set, otherwise the given bot's
+			// DiscordBots.ModChannelId row — so a non-first bot's mod channel
+			// is matched for messages from that bot.
+			return await ModCommandEngine.ResolveModChannelIdAsync(_dataService, botId);
 		}
 		catch (Exception exception)
 		{
@@ -3255,7 +3277,7 @@ public class ChatViewModel : ViewModelBase
 			discordDmChannelId = discordDmTarget.Value.ChannelId;
 			discordDmBotId = discordDmTarget.Value.BotId;
 		}
-		bool isDiscordDmMessage = discordDmChannelId != null || (string.Equals(evt.Platform, "Discord", StringComparison.OrdinalIgnoreCase) && string.Equals(evt.Channel, "DirectMessage", StringComparison.OrdinalIgnoreCase));
+		bool isDiscordDmMessage = DiscordDmPredicates.IsDiscordDmMessage(evt, discordDmChannelId);
 			if (isDiscordDmMessage)
 			{
 				string dmEntryOriginBotId = discordDmBotId ?? discordBotId;
@@ -3340,6 +3362,39 @@ public class ChatViewModel : ViewModelBase
 				await SendDiscordDmAsync(discordDmChannelId, discordDmBotId ?? discordBotId, "\ud83e\udd16 I connect your accounts across platforms! DM me 'link' to get a code, then type '!link <code>' in the stream chat. 'delink <platform>' removes a link, '!linked' shows your status.", evt.Username);
 			}
 		}
+		// Stream-effect verbs (!flashlights/!lightson/!lightsoff/!streamdeck) are
+		// Discord-mod-channel commands (see TryHandleStreamEffectCommandAsync).
+		// On Twitch/Kick/YouTube they must not fall through silently: reply once
+		// in that platform's chat that the command runs only in Discord mod
+		// channels. Nothing is published, audited or fired here.
+		if ((string.Equals(evt.Platform, "Twitch", StringComparison.OrdinalIgnoreCase)
+				|| string.Equals(evt.Platform, "Kick", StringComparison.OrdinalIgnoreCase)
+				|| string.Equals(evt.Platform, "YouTube", StringComparison.OrdinalIgnoreCase))
+			&& StreamEffectPayloads.TryMatchVerb(evt.Message, out var streamFxVerb))
+		{
+			try
+			{
+				var streamFxReply = StreamEffectPayloads.BuildDiscordOnlyReply(streamFxVerb);
+				if (string.Equals(evt.Platform, "Twitch", StringComparison.OrdinalIgnoreCase))
+				{
+					await _twitchService.SendMessageAsync(streamFxReply);
+				}
+				else if (string.Equals(evt.Platform, "Kick", StringComparison.OrdinalIgnoreCase))
+				{
+					await _kickService.SendMessageAsync(streamFxReply);
+				}
+				else if (string.Equals(evt.Platform, "YouTube", StringComparison.OrdinalIgnoreCase))
+				{
+					await _youtubeService.SendMessageAsync(streamFxReply);
+				}
+				_logger.LogDebug("Stream-effect verb on {Platform} from {Username} replied Discord-only: {Command}", evt.Platform, evt.Username, evt.Message);
+			}
+			catch (Exception ex)
+			{
+				_logger.LogError(ex, "Error replying to stream-effect command on {Platform}: {Command}", evt.Platform, evt.Message);
+			}
+			return;
+		}
 		if (_workflowTriggerService != null && _workflowTriggerService.TryHandleCommand(evt.Platform, evt.Username, evt.Message ?? string.Empty, channel ?? string.Empty, discordBotId, async delegate(string text)
 		{
 			if (string.Equals(evt.Platform, "Twitch", StringComparison.OrdinalIgnoreCase))
@@ -3358,7 +3413,7 @@ public class ChatViewModel : ViewModelBase
 			{
 				await SendDiscordReplyAsync(text, discordBotId, discordDmChannelId, evt.Username);
 			}
-		}, BuildWorkflowRoleList(evt.IsModerator, evt.IsBroadcaster, evt.IsVip, evt.IsSubscriber)))
+		}, BuildWorkflowRoleList(evt.IsModerator, evt.IsBroadcaster, evt.IsVip, evt.IsSubscriber, evt.RoleNames), userId: evt.UserId, discordChannelId: evt.ChannelId))
 		{
 			return;
 		}
@@ -4181,7 +4236,7 @@ public class ChatViewModel : ViewModelBase
 		{
 			return;
 		}
-		_dataService?.SaveDiscordDmMessageAsync(new DiscordDmMessage
+		_ = SaveDiscordDmMessageSafeAsync(new DiscordDmMessage
 		{
 			BotId = (botId ?? string.Empty),
 			BotUsername = (bot.BotUsername ?? "Bot"),
@@ -4227,7 +4282,7 @@ public class ChatViewModel : ViewModelBase
 		});
 	}
 
-	private static string BuildWorkflowRoleList(bool isModerator, bool isBroadcaster, bool isVip, bool isSubscriber)
+	private static string BuildWorkflowRoleList(bool isModerator, bool isBroadcaster, bool isVip, bool isSubscriber, IEnumerable<string>? roleNames = null)
 	{
 		List<string> list = new List<string>(4);
 		if (isBroadcaster)
@@ -4246,7 +4301,20 @@ public class ChatViewModel : ViewModelBase
 		{
 			list.Add("subscriber");
 		}
-		return string.Join(",", list);
+		if (roleNames != null)
+		{
+			foreach (string roleName in roleNames)
+			{
+				string trimmed = roleName?.Trim();
+				if (!string.IsNullOrEmpty(trimmed) && !list.Any(existing => string.Equals(existing, trimmed, StringComparison.OrdinalIgnoreCase)))
+				{
+					list.Add(trimmed);
+				}
+			}
+		}
+		// Delimiter-safe encoding (issue #127): Discord role names may
+		// contain commas; plain joining would break role matching downstream.
+		return UserRolesCodec.Encode(list);
 	}
 
 	private string ResolveChannelName(ChatMessageReceivedEvent evt)
@@ -6147,7 +6215,8 @@ public class ChatViewModel : ViewModelBase
 		}
 		_logger.LogDebug("\ud83d\udce8 ChatViewModel received Discord message from {Username}: {Message}", evt.Username, evt.Message);
 		RememberDiscordBotOrigin(evt.MessageId, evt.BotId);
-		if (string.Equals(evt.Channel, "DirectMessage", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(evt.GuildName))
+		bool isDiscordDm = DiscordDmPredicates.IsDiscordDm(evt);
+		if (isDiscordDm)
 		{
 			RememberDiscordDmOrigin(evt.MessageId, evt.ChannelId, evt.BotId);
 		}
@@ -6161,7 +6230,6 @@ public class ChatViewModel : ViewModelBase
 			_logger.LogDebug("Discord messages filtered out (DiscordFilterEnabled=false)");
 			return;
 		}
-		bool isDiscordDm = string.Equals(evt.Channel, "DirectMessage", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(evt.GuildName);
 		if (!isDiscordDm && await TryAutoModerateAsync(new ModerationIncomingMessage
 		{
 			Platform = "Discord",
@@ -6191,15 +6259,9 @@ public class ChatViewModel : ViewModelBase
 				UpdateConnectedPlatforms();
 			});
 		}
-		string channelName = ((!string.IsNullOrEmpty(evt.Channel)) ? evt.Channel : (evt.ChannelId ?? "Unknown"));
-		try
-		{
-			await _chatStore.AddAsync("Discord", channelName, evt);
-		}
-		catch (Exception exception)
-		{
-			_logger.LogWarning(exception, "Failed to persist Discord chat message from {Username}", evt.Username);
-		}
+		// No inline persistence here (#90): DiscordService enqueues the
+		// message to its bounded DropOldest store consumer from the gateway
+		// callback, so the UI add below no longer waits on the SQLite INSERT.
 		await ((DispatcherObject)Application.Current).Dispatcher.InvokeAsync((Action)delegate
 		{
 			Dictionary<string, string> dictionary = new Dictionary<string, string>();
@@ -6225,7 +6287,7 @@ public class ChatViewModel : ViewModelBase
 				Badges = dictionary
 			};
 			chatMessage.InitializeBadges();
-			if (string.Equals(evt.Channel, "DirectMessage", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(evt.GuildName))
+			if (isDiscordDm)
 			{
 				RouteDiscordDmToConversation(evt, chatMessage);
 			}
