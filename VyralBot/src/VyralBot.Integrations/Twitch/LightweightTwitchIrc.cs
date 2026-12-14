@@ -14,6 +14,17 @@ public sealed class LightweightTwitchIrc : IDisposable
     private readonly ILogger<LightweightTwitchIrc> _logger;
     private WebSocket? _webSocket;
 
+    // Bounded sends (#526, cf. DeckServer's two-phase send #436): the
+    // gate wait and the actual socket send carry SEPARATE bounds, the
+    // wait bound shorter than the send bound so a lock-wait expiry is
+    // reachable while the holder's send is still legitimately in
+    // flight. Without them a holder stalled on a half-open socket (the
+    // send neither completes nor faults) blocked every queued send
+    // forever. The send bound is more generous than DeckServer's 2s
+    // LAN bound because this socket is a WAN connection to Twitch.
+    private static readonly TimeSpan SendGateWaitTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(5);
+
     // Per-socket send gate (#492, cf. the /audio-ws per-client gate #401
     // and DeckServer's send lock #436): a WebSocket allows only one
     // outstanding send, but chat sends, the keep-alive PING and read-loop
@@ -24,6 +35,14 @@ public sealed class LightweightTwitchIrc : IDisposable
     // unmanaged handle (AvailableWaitHandle is never accessed), matching
     // the undisposed counter gate in TwitchEventSubService.
     private readonly SemaphoreSlim _sendGate = new(1, 1);
+
+    // Set when an actual socket send faults/times out (#526, mirroring
+    // DeckServer's _sendFailed): queued senders recheck it after
+    // acquiring the gate and fail honestly instead of paying a second
+    // stall writing to the faulted socket. Reset only when a new
+    // socket is assigned in ConnectAsync. A gate-WAIT timeout never
+    // sets this — lock-wait alone does not condemn the socket.
+    private volatile bool _sendFailed;
     private CancellationTokenSource? _cts;
     private Task? _readTask;
     private Task? _keepAliveTask;
@@ -58,6 +77,9 @@ public sealed class LightweightTwitchIrc : IDisposable
         {
             var webSocket = new ClientWebSocket();
             _webSocket = webSocket;
+            // A fresh socket gets a fresh send-fault slate (#526): the
+            // previous socket's condemnation must not fail this one.
+            _sendFailed = false;
             _cts = new CancellationTokenSource();
 
             // Connect to Twitch IRC WebSocket
@@ -107,6 +129,20 @@ public sealed class LightweightTwitchIrc : IDisposable
     /// queued rechecks socket openness after acquiring the gate, so a
     /// socket that died while it waited fails loudly here instead of
     /// being written to.
+    ///
+    /// Both phases are bounded (#526, cf. DeckServer #436). Phase 1,
+    /// the gate wait, is bounded by <see cref="SendGateWaitTimeout"/>
+    /// linked with the connection lifetime token: a send that waited
+    /// too long drops its frame (loudly, per #458) WITHOUT condemning
+    /// the socket — the holder's own send judges the socket, never
+    /// another sender's queue time. Phase 2, the actual socket send,
+    /// gets a fresh <see cref="SendTimeout"/> measured from gate
+    /// acquisition (queue time never consumes it), linked with the
+    /// same lifetime token so shutdown/dispose still cancels promptly.
+    /// A phase-2 fault or timeout condemns the socket
+    /// (<see cref="CondemnFaultedSocket"/>) before the gate is
+    /// released, so senders queued behind it fail at the recheck
+    /// instead of paying a second stall.
     /// </summary>
     private async Task SendRawAsync(string message)
     {
@@ -118,27 +154,58 @@ public sealed class LightweightTwitchIrc : IDisposable
             throw new InvalidOperationException("Not connected to Twitch IRC.");
         }
 
-        // Serialize sends (#492): one outstanding socket send at a time.
-        // Taken with no token — the holder's own send is the only thing
-        // that can stall the queue (cf. the /audio-ws gate, #401).
-        await _sendGate.WaitAsync();
+        // Capture the lifetime token synchronously, before any await:
+        // this API carries no per-call token, so the connection token
+        // (cancelled by Dispose/Disconnect) is the caller token both
+        // phases link against. Null when no connect ever ran (the
+        // injected-socket tests) — the bounds below still apply.
+        var lifetimeToken = _cts?.Token ?? CancellationToken.None;
+
+        // Phase 1 (#526): bounded gate wait. Serialize sends (#492)
+        // behind a wait that expires instead of hanging forever when
+        // the holder stalls on a half-open socket. Expiry drops only
+        // this frame and faults loudly; it never condemns the socket.
+        var acquired = await _sendGate.WaitAsync(SendGateWaitTimeout, lifetimeToken);
+        if (!acquired)
+        {
+            throw new TimeoutException("Timed out waiting to send to Twitch IRC.");
+        }
+
+        var sendCompleted = false;
         try
         {
             // Recheck after acquiring: the socket may have died (or been
-            // disposed) while this send queued. Fail loudly rather than
-            // writing to a dead socket — queued chat sends keep the #458
+            // disposed) while this send queued, or the holder's send may
+            // have condemned it. Fail loudly rather than writing to a
+            // dead socket — queued chat sends keep the #458
             // honest-failure contract.
-            if (webSocket.State != WebSocketState.Open)
+            if (_sendFailed || webSocket.State != WebSocketState.Open)
             {
                 throw new InvalidOperationException("Not connected to Twitch IRC.");
             }
 
+            // Phase 2 (#526): the actual send, with a fresh budget from
+            // gate acquisition, linked with the lifetime token.
             var bytes = Encoding.UTF8.GetBytes(message + "\r\n");
-            await webSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
+            using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
+            sendCts.CancelAfter(SendTimeout);
+            await webSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, sendCts.Token);
+            sendCompleted = true;
             _lastMessageTime = DateTime.UtcNow;
         }
         finally
         {
+            // Any exit without a completed send (fault, timeout, or the
+            // recheck above) means this socket is faulted: condemn it
+            // BEFORE releasing the gate so the next queued sender drops
+            // its frame at the recheck instead of stalling again. The
+            // fault itself still propagates untouched (#458) — this
+            // finally only records the condemnation, it never swallows.
+            if (!sendCompleted)
+            {
+                CondemnFaultedSocket(webSocket);
+            }
+
             _sendGate.Release();
         }
     }
@@ -160,6 +227,22 @@ public sealed class LightweightTwitchIrc : IDisposable
         {
             _logger.LogWarning(ex, "Failed to send IRC command (best-effort)");
         }
+    }
+
+    /// <summary>
+    /// Marks the socket faulted after an actual send fault/timeout
+    /// (#526) and aborts it best-effort, so the read loop ends (raising
+    /// <see cref="Disconnected"/> for the reconnect path) instead of
+    /// lingering on a half-open connection. Called from
+    /// <see cref="SendRawAsync"/>'s finally BEFORE the gate is released,
+    /// so queued senders observe the condemnation at their recheck.
+    /// </summary>
+    private void CondemnFaultedSocket(WebSocket socket)
+    {
+        _sendFailed = true;
+        // Best-effort: the socket may already be disposed by a racing
+        // Dispose; aborting here must never mask the original send fault.
+        try { socket.Abort(); } catch { }
     }
 
     /// <summary>

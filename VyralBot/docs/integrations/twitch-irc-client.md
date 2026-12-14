@@ -40,7 +40,7 @@ Custom WebSocket-based Twitch IRC client. Replaces TwitchLib.Client for lower ov
 - **`ReadMessagesAsync()`** — continuous read loop using `ArrayPool<byte>` for buffer management
 - **`ProcessIrcMessage(string)`** — parses IRC message format, extracts tags (badges, display-name, mod, subscriber, etc.), handles PRIVMSG, PING (auto PONG), NOTICE
 - **`KeepAliveAsync()`** — sends PING every 60 seconds to maintain connection (best-effort send)
-- **`SendRawAsync(string)`** — throwing raw send: serialized on a per-socket gate (`_sendGate`, #492 — one outstanding `SendAsync` per socket; cf. #401/#436), rechecks socket state before and after acquiring the gate (a queued send whose socket died while waiting fails at the recheck), propagates faults. Used by the connect handshake and chat sends.
+- **`SendRawAsync(string)`** — throwing raw send: serialized on a per-socket gate (`_sendGate`, #492 — one outstanding `SendAsync` per socket; cf. #401/#436), rechecks socket state before and after acquiring the gate (a queued send whose socket died while waiting fails at the recheck), propagates faults. Both phases are bounded (#526, cf. DeckServer #436): the gate wait expires after 2s (queued frame drops honestly — best-effort protocol sends log/drop — without condemning the socket), and the actual send gets a fresh 5s budget from gate acquisition linked with the connection lifetime token; a faulted/timed-out actual send condemns and aborts the socket so queued senders drop their frames at the recheck. Used by the connect handshake and chat sends.
 - **`SendRawBestEffortAsync(string)`** — best-effort variant for PING/PONG only: logs a warning and swallows failures so protocol traffic can never kill the keep-alive/receive loops (#458)
 
 ## TwitchMessageEventArgs
