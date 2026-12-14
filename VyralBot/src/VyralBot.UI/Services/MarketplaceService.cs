@@ -284,13 +284,19 @@ public class MarketplaceService
     public const int MaxFlowJsonChars = 4_000_000;
 
     /// <summary>
-    /// Hard byte ceiling for a downloaded command/rating file (issue #449).
-    /// Comfortably above <see cref="MaxFlowJsonChars"/> (4× headroom for the
-    /// JSON wrapper, escaping and UTF-8 expansion) so legitimate documents are
-    /// unaffected; anything larger is treated as unreadable and never buffered
-    /// whole into memory first.
+    /// Hard byte ceiling for a downloaded command/rating file (issues #449/#493).
+    /// Sized for the worst-case transport size of a largest-legitimate document:
+    /// a flow at <see cref="MaxFlowJsonChars"/> whose every char escapes to
+    /// \uXXXX (6 bytes — the default encoder's worst case, which also bounds
+    /// raw UTF-8 transports at ≤3 bytes/char) is 6 × 4,000,000 = 24,000,000
+    /// bytes, plus a 1 MiB allowance for the remaining ShareDocument fields,
+    /// JSON punctuation and BOM (a typical wrapper is ~150 bytes). Anything
+    /// larger is treated as unreadable and never buffered whole into memory
+    /// first; the decoded flow ceiling in <see cref="ParseShareDocument"/>
+    /// still bounds the payload itself, so a hostile document stays bounded
+    /// at both layers.
     /// </summary>
-    public const int MaxDownloadBytes = 16 * 1024 * 1024;
+    public const int MaxDownloadBytes = MaxFlowJsonChars * 6 + 1024 * 1024;
 
     /// <summary>
     /// Hard byte ceiling for GitHub contents-listing / rating-SHA responses
@@ -559,12 +565,16 @@ public class MarketplaceService
 
         try
         {
+            // One deadline for send + body read (issue #493, mirroring Hue
+            // #424): created before the send so a headers-near-bound trickle
+            // cannot stack a fresh body window on top of the send window.
+            using var deadlineCts = CreateRequestDeadlineCts(cancellationToken);
             using var request = new HttpRequestMessage(HttpMethod.Get, ListApiUrl(settings, CommandsFolder));
             request.Headers.UserAgent.ParseAdd("VyralBot-Marketplace");
             // ResponseHeadersRead is load-bearing (issue #449): the default
             // buffered option would read the whole body before returning,
             // defeating the capped read below.
-            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadlineCts.Token);
             if ((int)response.StatusCode == 404)
             {
                 // Empty/new marketplace repo — normal, cache as empty.
@@ -593,8 +603,7 @@ public class MarketplaceService
             byte[] listingBytes;
             {
                 await using var stream = await response.Content.ReadAsStreamAsync();
-                using var readCts = CreateBodyReadDeadline(cancellationToken);
-                byte[]? bytes = await ReadCappedBytesAsync(stream, MaxListingBytes, readCts.Token);
+                byte[]? bytes = await ReadCappedBytesAsync(stream, MaxListingBytes, deadlineCts.Token);
                 if (bytes == null)
                 {
                     throw new InvalidDataException($"Marketplace listing exceeded {MaxListingBytes} bytes.");
@@ -705,9 +714,11 @@ public class MarketplaceService
         string url = $"https://api.github.com/repos/{settings.GitHubOwner}/{settings.GitHubRepo}/contents/{RatingFilePath(sharecode)}?ref={Uri.EscapeDataString(settings.Branch)}";
         try
         {
+            // One deadline for send + body read (issue #493): see ListAsync.
+            using var deadlineCts = CreateRequestDeadlineCts(cancellationToken);
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.UserAgent.ParseAdd("VyralBot-Marketplace");
-            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadlineCts.Token);
             if ((int)response.StatusCode == 404)
             {
                 return null; // no ratings file yet — BotGhost creates it
@@ -724,8 +735,7 @@ public class MarketplaceService
             byte[] shaBytes;
             {
                 await using var stream = await response.Content.ReadAsStreamAsync();
-                using var readCts = CreateBodyReadDeadline(cancellationToken);
-                byte[]? bytes = await ReadCappedBytesAsync(stream, MaxListingBytes, readCts.Token);
+                byte[]? bytes = await ReadCappedBytesAsync(stream, MaxListingBytes, deadlineCts.Token);
                 if (bytes == null)
                 {
                     throw new InvalidDataException($"Rating SHA response exceeded {MaxListingBytes} bytes.");
@@ -770,6 +780,8 @@ public class MarketplaceService
 
     private static async Task<string?> DownloadStringAsync(string url, CancellationToken ct)
     {
+        // One deadline for send + body read (issue #493): see ListAsync.
+        using var deadlineCts = CreateRequestDeadlineCts(ct);
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.UserAgent.ParseAdd("VyralBot-Marketplace");
         // ResponseHeadersRead is load-bearing (issue #449): the default
@@ -778,7 +790,7 @@ public class MarketplaceService
         // ReadAsStreamAsync() below matters for the same reason — the token
         // overload buffers the entire content to honour the token; ct is
         // instead passed to our own clamped reads.
-        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadlineCts.Token);
         if (!response.IsSuccessStatusCode)
         {
             return null;
@@ -791,8 +803,7 @@ public class MarketplaceService
         }
 
         await using var stream = await response.Content.ReadAsStreamAsync();
-        using var readCts = CreateBodyReadDeadline(ct);
-        byte[]? bytes = await ReadCappedBytesAsync(stream, MaxDownloadBytes, readCts.Token);
+        byte[]? bytes = await ReadCappedBytesAsync(stream, MaxDownloadBytes, deadlineCts.Token);
         if (bytes == null)
         {
             // Over-ceiling: treated as unreadable, exactly like other fetch
@@ -804,15 +815,22 @@ public class MarketplaceService
     }
 
     /// <summary>
-    /// Deadline for a body read started after headers arrived: with
-    /// ResponseHeadersRead the HttpClient timeout no longer covers the body,
-    /// so link the caller's token with one capped at the client timeout.
+    /// The one deadline CTS for a single marketplace request (issue #493,
+    /// mirroring Hue #424): linked to the caller's token with the client
+    /// timeout applied ONCE, at request start — callers create it BEFORE
+    /// the send and pass its token to both <c>SendAsync</c> and the capped
+    /// body read, so the total wait is one window, never send-window plus
+    /// a fresh body-read window restarted after the headers (the pre-#493
+    /// shape stacked to ~2× the intended bound, and with
+    /// ResponseHeadersRead the HttpClient timeout alone no longer covers
+    /// the body). The optional <paramref name="timeout"/> override is a
+    /// test seam for the behavioural deadline tests.
     /// </summary>
-    private static CancellationTokenSource CreateBodyReadDeadline(CancellationToken ct)
+    internal static CancellationTokenSource CreateRequestDeadlineCts(CancellationToken ct, TimeSpan? timeout = null)
     {
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(Http.Timeout);
-        return cts;
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(timeout ?? Http.Timeout);
+        return deadline;
     }
 
     /// <summary>
@@ -898,15 +916,20 @@ public class MarketplaceService
     /// body and truncates to <see cref="MaxErrorBodyChars"/> chars for the log
     /// (issue #449, mirroring WebhookLightsClient): the read is clamped chunk
     /// by chunk so a hostile/broken relay cannot buffer unboundedly or flood
-    /// the log. A deadline keeps a drip-fed body from holding the read open;
-    /// any read failure collapses to empty (status is still logged by caller).
+    /// the log. The read runs under the request's single total deadline
+    /// (<paramref name="deadlineToken"/>, issue #493) with a shorter
+    /// <see cref="ErrorBodyReadTimeout"/> sub-bound linked to it, so a
+    /// drip-fed body can hold neither the read nor the whole request open
+    /// past its one total window; any read failure collapses to empty
+    /// (status is still logged by caller).
     /// </summary>
-    internal static async Task<string> ReadErrorBodyAsync(HttpResponseMessage response)
+    internal static async Task<string> ReadErrorBodyAsync(HttpResponseMessage response, CancellationToken deadlineToken)
     {
         try
         {
             var stream = await response.Content.ReadAsStreamAsync();
-            using var readCts = new CancellationTokenSource(ErrorBodyReadTimeout);
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(deadlineToken);
+            readCts.CancelAfter(ErrorBodyReadTimeout);
             var buffer = new byte[4096];
             using var body = new MemoryStream();
             while (body.Length < MaxErrorBodyBytes)
@@ -985,15 +1008,17 @@ public class MarketplaceService
             };
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", settings.ApiKey);
 
-            // ResponseHeadersRead so the bounded error-body read below is
-            // what actually bounds the bytes pulled (issue #449).
-            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            // One deadline for send + error-body read (issue #493): see
+            // ListAsync. ResponseHeadersRead so the bounded error-body read
+            // below is what actually bounds the bytes pulled (issue #449).
+            using var deadlineCts = CreateRequestDeadlineCts(CancellationToken.None);
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadlineCts.Token);
             if (response.IsSuccessStatusCode)
             {
                 return (true, string.Empty);
             }
 
-            string body = await ReadErrorBodyAsync(response);
+            string body = await ReadErrorBodyAsync(response, deadlineCts.Token);
             if (body.Length > 0)
             {
                 _logger.LogWarning("BotGhost webhook returned {Status}: {Body}", (int)response.StatusCode, body);
