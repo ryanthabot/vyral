@@ -107,6 +107,19 @@ public class ProfileAwareDataServiceTornRepoint434Tests
             // Install A's service.
             Assert.Equal("value-A", await svc.GetConfigValueAsync("marker"));
 
+            // A polling consumer, registered on the switch-cache registry
+            // before the switch (issue #463): its cache is primed with
+            // profile A's value, and the registry callback is the
+            // consumer the staged invalidation below must actually drop.
+            string? polledCache = "value-A";
+            var invalidationRuns = 0;
+            var switchCacheRegistry = new ProfileSwitchCacheRegistry();
+            switchCacheRegistry.Register(() =>
+            {
+                Interlocked.Increment(ref invalidationRuns);
+                polledCache = null;
+            });
+
             // Switch to B and pause T1 inside the repoint window.
             profiles.Current = "ProfileB";
             profiles.ArmGate();
@@ -119,8 +132,12 @@ public class ProfileAwareDataServiceTornRepoint434Tests
             // Stage the switch-thread step from the issue: cache invalidation
             // runs while the repoint is paused mid-window. Any poll after this
             // point is a post-invalidation consumer and must never be served
-            // profile A's data under B's name.
-            new ProfileSwitchCacheRegistry().InvalidateAll();
+            // profile A's data under B's name. The callback must genuinely
+            // fire here (issue #463): invalidating a fresh registry with no
+            // registrations would make this staging step a no-op.
+            switchCacheRegistry.InvalidateAll();
+            Assert.Equal(1, Volatile.Read(ref invalidationRuns));
+            Assert.Null(polledCache);
 
             // T2 polls while T1 is paused mid-repoint (after the switch to B).
             var t2 = Task.Run(() => svc.GetConfigValueAsync("marker"));
