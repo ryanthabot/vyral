@@ -57,6 +57,17 @@ public sealed class DeckServer : IDisposable
     // stalled (half-open or never-reading phone), not slow.
     private static readonly TimeSpan ClientSocketTimeout = TimeSpan.FromSeconds(2);
 
+    // One total stop budget (issue #424, mirroring WebServerService's
+    // #396 teardown budget): StopAsync's phases — client closes, the
+    // run-task wait and the host disposal — SHARE this single monotonic
+    // deadline instead of each spending its own bound sequentially
+    // (2s + 5s + 5s &asymp; 12s before #424, sync-blocked by Dispose).
+    // Whatever remains unsettled at the deadline is abandoned to the
+    // per-port pending-disposal tracking (disposal) or aborted sockets
+    // (closes), exactly as the per-phase bounds behaved — just capped
+    // in total. TickCount64-based, immune to wall-clock adjustments.
+    private static readonly TimeSpan StopTeardownBudget = TimeSpan.FromSeconds(5);
+
     private readonly ILogger<DeckServer> _logger;
     private readonly DeckPairingStore _pairing;
     private readonly DeckLayoutStore _layout;
@@ -293,12 +304,21 @@ public sealed class DeckServer : IDisposable
 
         _isRunning = false;
 
+        // One total monotonic budget for the whole stop (issue #424):
+        // created first so every phase below draws from the same
+        // deadline — closes keep their stricter per-client 2s cap as a
+        // min() inside CloseAsync, the run wait and the host disposal
+        // share whatever remains. Dispose sync-blocks on this path, so
+        // the bounded total is also the worst-case Dispose block.
+        var stopDeadline = NewStopDeadline();
+
         StopStatePump();
 
         // Close concurrently (issue #392): each close is internally
         // bounded, but awaiting them sequentially still let one stalled
         // phone serialize shutdown behind every other client's close.
-        await Task.WhenAll(_clients.Keys.Select(client => client.CloseAsync())).ConfigureAwait(false);
+        await Task.WhenAll(_clients.Keys.Select(client => client.CloseAsync(RemainingStopBudget(stopDeadline))))
+            .ConfigureAwait(false);
         _clients.Clear();
         ClientsChanged?.Invoke(this, 0);
 
@@ -307,7 +327,7 @@ public sealed class DeckServer : IDisposable
         {
             try
             {
-                await run.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                await run.WaitAsync(RemainingStopBudget(stopDeadline)).ConfigureAwait(false);
             }
             catch (Exception)
             {
@@ -326,7 +346,10 @@ public sealed class DeckServer : IDisposable
         var disposalSettled = true;
         if (_app is not null)
         {
-            disposalSettled = await DisposeAppBoundedAsync(_app, port).ConfigureAwait(false);
+            // Within the stop's shared deadline (issue #424): an expired
+            // budget means the disposal is abandoned to pending tracking
+            // immediately rather than earning a fresh 5s.
+            disposalSettled = await DisposeAppBoundedAsync(_app, port, stopDeadline).ConfigureAwait(false);
         }
 
         _cts.Dispose();
@@ -353,12 +376,38 @@ public sealed class DeckServer : IDisposable
     // it settles StartAsync refuses the same port honestly. The timeout/
     // fault warnings here are try/catch-guarded (issue #414) so a throwing
     // logger can never fault shutdown or lose the pending tracking.
+    // Monotonic stop deadline (issue #424): a TickCount64 instant one
+    // full budget ahead; never wall-clock, so a clock adjustment cannot
+    // extend or instantly expire the shared budget.
+    private static long NewStopDeadline()
+    {
+        return Environment.TickCount64 + (long)StopTeardownBudget.TotalMilliseconds;
+    }
+
+    // Time left until a stop deadline, clamped at zero: WaitAsync throws
+    // for negative spans other than the infinite sentinel, and an expired
+    // deadline must mean "time out immediately" (the disposal is then
+    // abandoned to pending tracking), never an exception.
+    private static TimeSpan RemainingStopBudget(long stopDeadline)
+    {
+        var remainingMs = stopDeadline - Environment.TickCount64;
+        return remainingMs <= 0 ? TimeSpan.Zero : TimeSpan.FromMilliseconds(remainingMs);
+    }
+
     private async Task<bool> DisposeAppBoundedAsync(WebApplication app, int port)
+    {
+        // Standalone bounded disposal (one full stop budget); the stop
+        // path calls the deadline variant so closes, the run wait and
+        // this disposal share ONE total budget (issue #424).
+        return await DisposeAppBoundedAsync(app, port, NewStopDeadline()).ConfigureAwait(false);
+    }
+
+    private async Task<bool> DisposeAppBoundedAsync(WebApplication app, int port, long stopDeadline)
     {
         var disposalTask = app.DisposeAsync().AsTask();
         try
         {
-            await disposalTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            await disposalTask.WaitAsync(RemainingStopBudget(stopDeadline)).ConfigureAwait(false);
             return true;
         }
         catch (TimeoutException)
@@ -371,7 +420,7 @@ public sealed class DeckServer : IDisposable
             try
             {
                 _logger.LogWarning(
-                    "VyralDeck host disposal did not complete within 5s; disposal is still pending and the listener on port {Port} may still be held (the abandoned disposal continues in the background and any eventual fault will be logged)",
+                    "VyralDeck host disposal did not complete within the stop budget (5s total shared with closes/run-wait, issue #424); disposal is still pending and the listener on port {Port} may still be held (the abandoned disposal continues in the background and any eventual fault will be logged)",
                     port);
             }
             catch
@@ -1347,7 +1396,16 @@ public sealed class DeckServer : IDisposable
             try { _socket.Dispose(); } catch { }
         }
 
-        public async Task CloseAsync()
+        public async Task CloseAsync() => await CloseAsync(ClientSocketTimeout).ConfigureAwait(false);
+
+        /// <summary>
+        /// Bounded close capped at both the per-client
+        /// <see cref="ClientSocketTimeout"/> and the caller's remaining
+        /// budget (issue #424: StopAsync passes its shared stop deadline's
+        /// remainder, so a stalled close can never eat past the total
+        /// stop budget; the unpair path keeps the plain per-client cap).
+        /// </summary>
+        public async Task CloseAsync(TimeSpan maxDuration)
         {
             try
             {
@@ -1356,7 +1414,8 @@ public sealed class DeckServer : IDisposable
                     // Bounded close (issue #392): an unbounded token
                     // here let one stalled phone hang StopAsync (and
                     // Dispose, which awaits it) indefinitely.
-                    using var closeCts = new CancellationTokenSource(ClientSocketTimeout);
+                    using var closeCts = new CancellationTokenSource();
+                    closeCts.CancelAfter(maxDuration < ClientSocketTimeout ? maxDuration : ClientSocketTimeout);
                     await _socket.CloseAsync(
                         WebSocketCloseStatus.NormalClosure,
                         "Server stopping",

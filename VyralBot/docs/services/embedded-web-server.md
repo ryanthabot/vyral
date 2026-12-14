@@ -80,9 +80,15 @@ actual bound port rather than key `0`; the per-port tracking clear runs
 in a `finally` around the fault logging, so a throwing logger cannot
 strand tracked pending state. Retry/reap (issue #372): the next
 lifecycle call also retries awaiting the tracked per-port disposals
-with a fresh shared bound (stop top / start before the per-port
-refusal) and reaps those that settle, so a disposal settled by the
-next restart attempt no longer refuses its port. Port `0` binds an
+and reaps those that settle, so a disposal settled by the next
+restart attempt no longer refuses its port. Issue #424: the reap no
+longer takes a fresh bound per call — a stop's reap-all runs inside
+the stop's one shared monotonic teardown deadline (reap + run-wait +
+disposal share the single 5s budget under the gate), and a start
+reaps only the requested explicit port (port `0` keeps reap-all, its
+bound predecessor's port being ephemeral), so a hung disposal on an
+unrelated port never delays a start that refusal would not judge on
+that port. Port `0` binds an
 ephemeral IPv4-loopback port atomically (`ListenLocalhost` rejects dynamic
 ports) and `Port` reports the bound port — callers must not probe-and-release
 a guessed free port instead (issue #194).

@@ -32,7 +32,9 @@ namespace VyralBot.Core.Services.Profiles;
 /// I/O for long — a clear that cannot take its lock immediately defers
 /// it and bumps a generation instead, issue #395). <see cref="InvalidateAll"/> isolates failures — a
 /// throwing callback is logged and skipped, never propagated, and never
-/// prevents the remaining callbacks or the switch itself. Registration
+/// prevents the remaining callbacks or the switch itself; the failure log
+/// itself is guarded too (issue #435), so even a throwing logger cannot
+/// break that contract. Registration
 /// is process-lifetime (there is no unregister): every registrant in
 /// production is a DI singleton, and tests construct a fresh registry
 /// per test.
@@ -93,8 +95,20 @@ public sealed class ProfileSwitchCacheRegistry : IProfileSwitchCacheRegistry
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex,
-                    "Profile-switch cache callback failed; continuing with the remaining callbacks");
+                // Guarded (issue #435, same class as WebServer #377 / Deck
+                // #414): a throwing logger must never escape this catch —
+                // it would abort the loop (remaining callbacks stale under
+                // the new profile) and propagate into SwitchProfileAsync,
+                // skipping the ProfileSwitchedEvent publish.
+                try
+                {
+                    _logger.LogWarning(ex,
+                        "Profile-switch cache callback failed; continuing with the remaining callbacks");
+                }
+                catch
+                {
+                    // A logging fault must not break the "Never throws" contract.
+                }
             }
         }
     }
