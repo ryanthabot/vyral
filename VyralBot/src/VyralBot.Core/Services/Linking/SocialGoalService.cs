@@ -273,9 +273,12 @@ public class SocialGoalService : ISocialGoalService
         var goals = await _dataService.GetSocialGoalsAsync();
         foreach (var goal in goals.Where(g => g.IsEnabled))
         {
-            // Idempotent: completions are unique per GoalId+ViewerId.
+            // Idempotent: completions are unique per GoalId+ViewerId. A row
+            // with RewardApplied=true is done; a row with RewardApplied=false
+            // is a previously failed reward credit (issue #466) and falls
+            // through so the reward is retried below.
             var completion = await _dataService.GetViewerGoalCompletionAsync(goal.Id, viewerId);
-            if (completion != null)
+            if (completion?.RewardApplied == true)
             {
                 continue;
             }
@@ -300,9 +303,49 @@ public class SocialGoalService : ISocialGoalService
                     .DefaultIfEmpty(0)
                     .Max();
 
-            if (!GoalEvaluator.IsMet(goal, linkedPlatformCount, followedPlatformCount, subbedPlatformCount, bestSubTier))
+            // An unapplied completion row means the goal was already met and
+            // recorded when its reward credit failed (issue #466) — retry the
+            // reward even if the aggregates have since dropped (e.g. a
+            // delink). A goal with no row must still satisfy IsMet now.
+            if (completion == null && !GoalEvaluator.IsMet(goal, linkedPlatformCount, followedPlatformCount, subbedPlatformCount, bestSubTier))
             {
                 continue;
+            }
+
+            // Credit the currency reward BEFORE persisting RewardApplied=true
+            // (issue #466): AddCurrencyAsync reports failure by returning false
+            // (it never throws), so the bool MUST be checked. On failure the
+            // reward stays unapplied — recorded with RewardApplied=false when
+            // no completion row exists yet, so the next evaluation retries the
+            // credit instead of the reward being lost behind a row claiming it
+            // was already applied — and neither the completion log nor the
+            // completion event fires. The RewardValue > 0 guard short-circuits
+            // zero-cost rewards here; AddCurrencyAsync's <= 0 guard stays for
+            // other callers.
+            var rewardAmount = (int)goal.RewardValue;
+            if (goal.RewardType.Equals(CurrencyRewardType, StringComparison.OrdinalIgnoreCase) && rewardAmount > 0)
+            {
+                var rewardApplied = await _currencyService.AddCurrencyAsync(
+                    username, platform, rewardAmount, "Vyral goal: " + goal.Name, BonusTransactionType);
+                if (!rewardApplied)
+                {
+                    _logger.LogCritical(
+                        "CRITICAL: currency reward of {Amount} for social goal {Goal} was not applied to {Username} ({Platform}, viewer {ViewerId}) — completion recorded with RewardApplied=false and the reward will be retried on the next evaluation",
+                        rewardAmount, goal.Name, username, platform, viewerId);
+                    if (completion == null)
+                    {
+                        await _dataService.SaveViewerGoalCompletionAsync(new ViewerGoalCompletion
+                        {
+                            GoalId = goal.Id,
+                            ViewerId = viewerId,
+                            Username = username,
+                            Platform = platform,
+                            RewardApplied = false
+                        });
+                    }
+
+                    continue;
+                }
             }
 
             await _dataService.SaveViewerGoalCompletionAsync(new ViewerGoalCompletion
@@ -313,12 +356,6 @@ public class SocialGoalService : ISocialGoalService
                 Platform = platform,
                 RewardApplied = true
             });
-
-            if (goal.RewardType.Equals(CurrencyRewardType, StringComparison.OrdinalIgnoreCase) && goal.RewardValue > 0)
-            {
-                await _currencyService.AddCurrencyAsync(
-                    username, platform, (int)goal.RewardValue, "Vyral goal: " + goal.Name, BonusTransactionType);
-            }
 
             // Badge/Multiplier rewards are declarative — no direct action here.
 

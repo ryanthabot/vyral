@@ -414,7 +414,33 @@ public class CurrencyCommandService : ICurrencyCommandService
             // Stake back plus winnings = double. long math + clamp keep a near-max
             // balance from overflowing int.
             var payout = (int)Math.Min((long)amount * 2, int.MaxValue);
-            await _currencyService.AddCurrencyAsync(username, platform, payout, "Gamble win", "Gamble");
+            // AddCurrencyAsync reports failure by returning false (it never
+            // throws) — the bool MUST be checked (issue #466): announcing a win
+            // after a failed payout credit would claim winnings the viewer
+            // never received while the escrowed stake is already gone.
+            var payoutApplied = await _currencyService.AddCurrencyAsync(username, platform, payout, "Gamble win", "Gamble");
+            if (!payoutApplied)
+            {
+                // Compensate: hand the escrowed stake back and say so honestly.
+                // amount >= the minimum bet (> 0) here, so the refund credit
+                // never trips AddCurrencyAsync's <= 0 guard.
+                var stakeRefunded = await _currencyService.AddCurrencyAsync(
+                    username, platform, amount, "Gamble payout failed - stake refund", "Gamble");
+                var failedBalance = await _currencyService.GetBalanceAsync(username, platform);
+                if (stakeRefunded)
+                {
+                    _logger.LogWarning(
+                        "Gamble payout of {Payout} to {Username} ({Platform}) failed; stake of {Stake} refunded",
+                        payout, username, platform, amount);
+                    return $"🎰 @{username}, your gamble payout failed — your {amount:N0} {currencyName} stake was refunded. New balance: {failedBalance:N0}";
+                }
+
+                _logger.LogCritical(
+                    "CRITICAL: gamble payout of {Payout} to {Username} ({Platform}) failed and the {Stake} stake refund also failed — manual adjustment may be needed",
+                    payout, username, platform, amount);
+                return $"🎰 @{username}, your gamble payout failed and your {amount:N0} {currencyName} stake could not be refunded — please tell a moderator. New balance: {failedBalance:N0}";
+            }
+
             var newBalance = await _currencyService.GetBalanceAsync(username, platform);
             return $"🎰 @{username} won {amount:N0} {currencyName}! New balance: {newBalance:N0}";
         }
