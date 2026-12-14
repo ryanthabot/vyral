@@ -94,10 +94,16 @@ restart attempt no longer refuses its port. Issue #424: the reap no
 longer takes a fresh bound per call — a stop's reap-all runs inside
 the stop's one shared monotonic teardown deadline (reap + run-wait +
 disposal share the single 5s budget under the gate), and a start
-reaps only the requested explicit port (port `0` keeps reap-all, its
-bound predecessor's port being ephemeral), so a hung disposal on an
+reaps only the requested explicit port, so a hung disposal on an
 unrelated port never delays a start that refusal would not judge on
-that port. Port `0` binds an
+that port. Issue #440 completes the port-`0` half: an ephemeral start
+sweeps only already-settled pending entries and never waits
+(`completedOnly`) — refusal never judges port `0`, and the ephemeral
+port is assigned atomically at bind so it cannot collide with the
+bound port a hung predecessor still holds; still-hung entries stay
+tracked per port for their own later reap/refusal, so #366/#377
+honesty is unchanged while a hung other-port disposal no longer taxes
+every ephemeral start with a 5s reap-all wait. Port `0` binds an
 ephemeral IPv4-loopback port atomically (`ListenLocalhost` rejects dynamic
 ports) and `Port` reports the bound port — callers must not probe-and-release
 a guessed free port instead (issue #194).

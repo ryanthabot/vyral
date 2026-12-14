@@ -390,7 +390,10 @@ public class Issue433WebServerDisposeAppBoundedThrowingLoggerTests
             ?? throw new InvalidOperationException(
                 "ReapPendingHostDisposalAsync moved — update the #433 tests");
         // Post-#424 signature: ReapPendingHostDisposalAsync(int? onlyPort = null, long? teardownDeadline = null) — reap-all, fresh bound.
-        return (Task<bool>)method.Invoke(server, new object?[] { null, null })!;
+        // Issue #440 appended completedOnly (port-0 sweep) as a third
+        // parameter; reflection does not supply defaults, so pass it
+        // explicitly (false = the waiting reap-all this helper exercises).
+        return (Task<bool>)method.Invoke(server, new object?[] { null, null, false })!;
     }
 
     private static IDictionary PendingDisposals(WebServerService server)
