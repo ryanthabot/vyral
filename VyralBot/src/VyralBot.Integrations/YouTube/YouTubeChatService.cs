@@ -670,14 +670,8 @@ public class YouTubeChatService : IYouTubeService, IDisposable
         if (root.TryGetProperty("nextPageToken", out var nextToken))
             _nextPageToken = nextToken.GetString();
 
-        // Update polling interval from YouTube's recommendation
-        if (root.TryGetProperty("pollingIntervalMillis", out var intervalProp))
-        {
-            _pollingIntervalMs = intervalProp.GetInt32();
-            _logger.LogDebug("YouTube polling interval: {Interval}ms", _pollingIntervalMs);
-        }
-
-        // Process messages
+        // Process messages BEFORE adopting the new polling interval (#460):
+        // a malformed interval must never be able to drop this poll's batch.
         if (root.TryGetProperty("items", out var items))
         {
             foreach (var item in items.EnumerateArray())
@@ -692,6 +686,50 @@ public class YouTubeChatService : IYouTubeService, IDisposable
                 }
             }
         }
+
+        // Adopt YouTube's recommended interval for the NEXT poll only, after the
+        // batch above has been handled (#460). ResolvePollingIntervalMs never
+        // throws: a missing/malformed value keeps the previous interval.
+        var previousIntervalMs = _pollingIntervalMs;
+        _pollingIntervalMs = ResolvePollingIntervalMs(root, _pollingIntervalMs);
+        if (_pollingIntervalMs != previousIntervalMs)
+        {
+            _logger.LogDebug("YouTube polling interval: {Interval}ms", _pollingIntervalMs);
+        }
+    }
+
+    /// <summary>Floor for the adopted poll interval (ms): stops a 0/tiny API value hot-looping quota (#460).</summary>
+    internal const int MinPollingIntervalMs = 1000;
+
+    /// <summary>Ceiling for the adopted poll interval (ms): stops a bogus huge API value stalling chat.</summary>
+    internal const int MaxPollingIntervalMs = 60000;
+
+    /// <summary>
+    /// Resolves the next poll interval from a <c>liveChat/messages</c> response (#460).
+    /// Returns <paramref name="currentIntervalMs"/> unchanged when
+    /// <c>pollingIntervalMillis</c> is absent or not a plain Int32 (string, float,
+    /// bool, null, out-of-range). The ValueKind guard matters:
+    /// <see cref="JsonElement.TryGetInt32"/> itself throws for non-Number kinds,
+    /// so it is only called once the element is known to be a JSON number —
+    /// unlike the previous bare <c>GetInt32()</c> which dropped the whole batch.
+    /// Valid values are clamped to [<see cref="MinPollingIntervalMs"/>,
+    /// <see cref="MaxPollingIntervalMs"/>] so 0 cannot hot-loop and a negative
+    /// cannot make <c>Task.Delay</c> throw in the poll loop.
+    /// </summary>
+    internal static int ResolvePollingIntervalMs(JsonElement root, int currentIntervalMs)
+    {
+        if (!root.TryGetProperty("pollingIntervalMillis", out var intervalProp) ||
+            intervalProp.ValueKind != JsonValueKind.Number)
+        {
+            return currentIntervalMs;
+        }
+
+        if (!intervalProp.TryGetInt32(out var requestedMs))
+        {
+            return currentIntervalMs;
+        }
+
+        return Math.Clamp(requestedMs, MinPollingIntervalMs, MaxPollingIntervalMs);
     }
 
     private async Task ProcessChatMessageAsync(JsonElement item)
