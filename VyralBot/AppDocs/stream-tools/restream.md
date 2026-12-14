@@ -63,7 +63,7 @@ The masked FFmpeg console (last 300 lines) is on the page for diagnosis (Restrea
 - One supervision loop per session: builds the command line from the *active* (enabled, non-excluded) destinations, starts FFmpeg through the shared `ProcessManager` (no direct `Process.Start`), subscribes `Exited` before probing `HasExited` to dodge the disposal race, drains **both** stdout and stderr to EOF so the child never blocks on a full pipe, and races exit against cancellation so a user stop kills the tree instead of waiting (RestreamEngine.cs:181-338).
 - Attribution vs. backoff are deliberately separate: the quick-failure streak only drives the backoff ladder; attribution (which destination an error line names) drives auto-disable and works for slow failures too — platforms that accept the connection and then reject the key kill the session well past the 10 s window (RestreamEngine.cs:377-403).
 - Stats come from a tiny `ProgressParser` that folds FFmpeg's `key=value` progress blocks into fps/bitrate/speed/dropped-frames (RestreamEngine.cs:561-622); state is an immutable `RestreamEngineStatus` record raised on every change, and the ViewModel marshals it to the dispatcher and maps per-destination health onto rows by stable GUID id (RestreamViewModel.cs:638-707).
-- Windows argument escaping is `CommandLineToArgvW`-canonical (quotes on whitespace, backslash-doubling before quotes — RestreamArgumentBuilder.cs:165-210).
+- Windows argument escaping is `CommandLineToArgvW`-canonical (quotes on empty/whitespace/double-quote, backslash runs doubled before a quote and before the closing quote — RestreamArgumentBuilder.cs:165-223).
 
 ## Files & Code
 

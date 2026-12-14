@@ -168,8 +168,12 @@ public static class RestreamArgumentBuilder
 
     /// <summary>
     /// Canonical Windows escaping (CommandLineToArgvW rules): quote when the
-    /// argument is empty or contains whitespace, doubling backslashes that
-    /// precede a quote. FFmpeg re-parses argv itself, so nothing else is needed.
+    /// argument is empty, contains whitespace, or contains a double-quote —
+    /// a bare quote would otherwise toggle quoted-section parsing and corrupt
+    /// argv (e.g. a stream key like <c>abc"def</c>). Backslash runs preceding
+    /// a quote are emitted as 2n+1 backslashes, and a trailing run before the
+    /// closing quote is doubled (2n), so the token round-trips as one argv
+    /// element. FFmpeg re-parses argv itself, so nothing else is needed.
     /// </summary>
     public static string Escape(string argument)
     {
@@ -178,7 +182,7 @@ public static class RestreamArgumentBuilder
             return "\"\"";
         }
 
-        var needsQuotes = argument.Any(char.IsWhiteSpace);
+        var needsQuotes = argument.Any(char.IsWhiteSpace) || argument.Contains('"');
         if (!needsQuotes)
         {
             return argument;
@@ -195,7 +199,7 @@ public static class RestreamArgumentBuilder
             }
             else if (c == '"')
             {
-                builder.Append('\\', backslashes + 1);
+                builder.Append('\\', (backslashes * 2) + 1);
                 backslashes = 0;
                 builder.Append('"');
             }
@@ -212,7 +216,7 @@ public static class RestreamArgumentBuilder
 
         if (backslashes > 0)
         {
-            builder.Append('\\', backslashes);
+            builder.Append('\\', backslashes * 2);
         }
         builder.Append('"');
         return builder.ToString();
