@@ -1,0 +1,71 @@
+  Determining projects to restore...
+C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.Core\VyralBot.Core.csproj : warning NU1510: PackageReference System.Windows.Extensions will not be pruned. Consider removing this package from your dependencies, as it is likely unnecessary. [C:\Users\ourde\.codeden\wt\vyral\29eb38be\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+  All projects are up-to-date for restore.
+C:\Program Files\dotnet\sdk\10.0.100-rc.1.25451.107\Sdks\Microsoft.NET.Sdk\targets\Microsoft.NET.RuntimeIdentifierInference.targets(345,5): message NETSDK1057: You are using a preview version of .NET. See: https://aka.ms/dotnet-support-policy [C:\Users\ourde\.codeden\wt\vyral\29eb38be\tests\VyralBot.UI.Tests\VyralBot.UI.Tests.csproj]
+C:\Program Files\dotnet\sdk\10.0.100-rc.1.25451.107\Sdks\Microsoft.NET.Sdk\targets\Microsoft.NET.RuntimeIdentifierInference.targets(345,5): message NETSDK1057: You are using a preview version of .NET. See: https://aka.ms/dotnet-support-policy [C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.Integrations\VyralBot.Integrations.csproj]
+C:\Program Files\dotnet\sdk\10.0.100-rc.1.25451.107\Sdks\Microsoft.NET.Sdk\targets\Microsoft.NET.RuntimeIdentifierInference.targets(345,5): message NETSDK1057: You are using a preview version of .NET. See: https://aka.ms/dotnet-support-policy [C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.Core\VyralBot.Core.csproj]
+C:\Program Files\dotnet\sdk\10.0.100-rc.1.25451.107\Sdks\Microsoft.NET.Sdk\targets\Microsoft.NET.RuntimeIdentifierInference.targets(345,5): message NETSDK1057: You are using a preview version of .NET. See: https://aka.ms/dotnet-support-policy [C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.Api\VyralBot.Api.csproj]
+C:\Program Files\dotnet\sdk\10.0.100-rc.1.25451.107\Sdks\Microsoft.NET.Sdk\targets\Microsoft.NET.RuntimeIdentifierInference.targets(345,5): message NETSDK1057: You are using a preview version of .NET. See: https://aka.ms/dotnet-support-policy [C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.UI\VyralBot.UI.csproj]
+C:\Program Files\dotnet\sdk\10.0.100-rc.1.25451.107\Sdks\Microsoft.NET.Sdk\targets\Microsoft.NET.RuntimeIdentifierInference.targets(345,5): message NETSDK1057: You are using a preview version of .NET. See: https://aka.ms/dotnet-support-policy [C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.Workflows\VyralBot.Workflows.csproj]
+C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.Core\VyralBot.Core.csproj : warning NU1510: PackageReference System.Windows.Extensions will not be pruned. Consider removing this package from your dependencies, as it is likely unnecessary.
+  VyralBot.Data -> C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.Data\bin\Debug\net10.0-windows\VyralBot.Data.dll
+  VyralBot.Core -> C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.Core\bin\Debug\net10.0-windows\VyralBot.Core.dll
+  VyralBot.Workflows -> C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.Workflows\bin\Debug\net10.0-windows\VyralBot.Workflows.dll
+  VyralBot.Integrations -> C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.Integrations\bin\Debug\net10.0-windows\VyralBot.Integrations.dll
+  VyralBot.Api -> C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.Api\bin\Debug\net10.0-windows\VyralBot.Api.dll
+  VyralBot.UI -> C:\Users\ourde\.codeden\wt\vyral\29eb38be\VyralBot\src\VyralBot.UI\bin\Debug\net10.0-windows\VyralBot.UI.dll
+  VyralBot.UI.Tests -> C:\Users\ourde\.codeden\wt\vyral\29eb38be\tests\VyralBot.UI.Tests\bin\Debug\net10.0-windows\VyralBot.UI.Tests.dll
+Test run for C:\Users\ourde\.codeden\wt\vyral\29eb38be\tests\VyralBot.UI.Tests\bin\Debug\net10.0-windows\VyralBot.UI.Tests.dll (.NETCoreApp,Version=v10.0)
+A total of 1 test files matched the specified pattern.
+[xUnit.net 00:00:04.99]     VyralBot.UI.Tests.Wave16PollCommandsTests.PollStartInline_OptionalDurationMinutes_SetsScheduledEnd [SKIP]
+[xUnit.net 00:00:05.00]     VyralBot.UI.Tests.Wave16PollCommandsTests.PollStartInline_ParsesQuestionAndTwoToSixOptions [SKIP]
+  Skipped VyralBot.UI.Tests.Wave16PollCommandsTests.PollStartInline_OptionalDurationMinutes_SetsScheduledEnd [1 ms]
+  Skipped VyralBot.UI.Tests.Wave16PollCommandsTests.PollStartInline_ParsesQuestionAndTwoToSixOptions [1 ms]
+[xUnit.net 00:00:05.33]     VyralBot.UI.Tests.Wave16PollCommandsTests.VoteAlias_RoutesToActivePoll [SKIP]
+  Skipped VyralBot.UI.Tests.Wave16PollCommandsTests.VoteAlias_RoutesToActivePoll [1 ms]
+  Failed VyralBot.UI.Tests.NgrokProbeIssue152Tests.SettingsProbe_GrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsInstalled [123 ms]
+  Error Message:
+   Assert.Contains() Failure: Sub-string not found
+String:    "Stopped"
+Not found: "Ngrok installed"
+  Stack Trace:
+     at VyralBot.UI.Tests.NgrokProbeIssue152Tests.SettingsProbe_GrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsInstalled() in C:\Users\ourde\.codeden\wt\vyral\29eb38be\tests\VyralBot.UI.Tests\NgrokProbeIssue152Tests.cs:line 263
+--- End of stack trace from previous location ---
+[xUnit.net 00:00:27.09]     VyralBot.UI.Tests.NgrokProbeIssue152Tests.SettingsProbe_GrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsInstalled [FAIL]
+[xUnit.net 00:00:35.32]     VyralBot.UI.Tests.EventBusParallelDispatchTests.Dispose_WithHandlerInFlight_ReturnsWithinBoundedWait_WithoutThrowing [FAIL]
+  Failed VyralBot.UI.Tests.EventBusParallelDispatchTests.Dispose_WithHandlerInFlight_ReturnsWithinBoundedWait_WithoutThrowing [11 s]
+  Error Message:
+   System.TimeoutException : The operation has timed out.
+  Stack Trace:
+     at VyralBot.UI.Tests.EventBusParallelDispatchTests.Dispose_WithHandlerInFlight_ReturnsWithinBoundedWait_WithoutThrowing() in C:\Users\ourde\.codeden\wt\vyral\29eb38be\tests\VyralBot.UI.Tests\EventBusParallelDispatchTests.cs:line 223
+--- End of stack trace from previous location ---
+[xUnit.net 00:00:38.74]     VyralBot.UI.Tests.MarketplaceCappedReadTests.HeadersNearBound_thenTrickleBody_aborts_at_the_single_total_deadline [FAIL]
+  Failed VyralBot.UI.Tests.MarketplaceCappedReadTests.HeadersNearBound_thenTrickleBody_aborts_at_the_single_total_deadline [14 s]
+  Error Message:
+   request took 14325ms; one shared 5s deadline aborts at ~5000ms, a stacked fresh body window would take ~9000ms.
+  Stack Trace:
+     at VyralBot.UI.Tests.MarketplaceCappedReadTests.HeadersNearBound_thenTrickleBody_aborts_at_the_single_total_deadline() in C:\Users\ourde\.codeden\wt\vyral\29eb38be\tests\VyralBot.UI.Tests\MarketplaceCappedReadTests.cs:line 341
+--- End of stack trace from previous location ---
+[xUnit.net 00:00:40.56]     VyralBot.UI.Tests.NgrokProbeIssue152Tests.WizardProbe_GrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsInstalled [FAIL]
+  Failed VyralBot.UI.Tests.NgrokProbeIssue152Tests.WizardProbe_GrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsInstalled [12 s]
+  Error Message:
+   Wizard probe took 12.3s with the version line already captured ΓÇö expected well under the previous ~7s bound (< 5s) (issue #152).
+  Stack Trace:
+     at VyralBot.UI.Tests.NgrokProbeIssue152Tests.WizardProbe_GrandchildHoldsPipe_ReturnsWellUnderPreviousBoundAndReportsInstalled() in C:\Users\ourde\.codeden\wt\vyral\29eb38be\tests\VyralBot.UI.Tests\NgrokProbeIssue152Tests.cs:line 294
+--- End of stack trace from previous location ---
+[xUnit.net 00:00:48.64]     VyralBot.UI.Tests.DeckIssue424Round20Tests.DeckServer_Stop_StalledCloseHungRunHungDisposal_ShareOneTotalBudget_Not2Plus5Plus5 [FAIL]
+[xUnit.net 00:00:48.64]     VyralBot.UI.Tests.DeckIssue440NonCooperativeCloseTests.DeckServer_Stop_NonCooperativeClose_ReleasesWithinTotalBudgetViaAbort [FAIL]
+  Failed VyralBot.UI.Tests.DeckIssue424Round20Tests.DeckServer_Stop_StalledCloseHungRunHungDisposal_ShareOneTotalBudget_Not2Plus5Plus5 [8 s]
+  Error Message:
+   StopAsync took 8475ms; stacked phases would take ~12000ms
+  Stack Trace:
+     at VyralBot.UI.Tests.DeckIssue424Round20Tests.DeckServer_Stop_StalledCloseHungRunHungDisposal_ShareOneTotalBudget_Not2Plus5Plus5() in C:\Users\ourde\.codeden\wt\vyral\29eb38be\tests\VyralBot.UI.Tests\Issue424Round20PerformanceResidualsTests.cs:line 393
+--- End of stack trace from previous location ---
+  Failed VyralBot.UI.Tests.DeckIssue440NonCooperativeCloseTests.DeckServer_Stop_NonCooperativeClose_ReleasesWithinTotalBudgetViaAbort [8 s]
+  Error Message:
+   StopAsync took 8080ms; the shared total budget is ~5s
+  Stack Trace:
+     at VyralBot.UI.Tests.DeckIssue440NonCooperativeCloseTests.DeckServer_Stop_NonCooperativeClose_ReleasesWithinTotalBudgetViaAbort() in C:\Users\ourde\.codeden\wt\vyral\29eb38be\tests\VyralBot.UI.Tests\Issue440FollowUp437Tests.cs:line 144
+--- End of stack trace from previous location ---
+
+Failed!  - Failed:     6, Passed:  4159, Skipped:     3, Total:  4168, Duration: 7 m 12 s - VyralBot.UI.Tests.dll (net10.0)
