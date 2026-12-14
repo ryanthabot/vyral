@@ -1,294 +1,252 @@
-# Testing Kick Webhook Flow - Complete Guide
+# Testing Kick Chat and Webhook Flows
 
-## Current Status
-✅ **Phase 1 Complete**: Kestrel merged into WPF, EventBus shared between UI and API
+> The filename is retained for existing links. The architecture it originally
+> described has changed: **Kick chat no longer arrives via webhook at all.**
+> This guide covers the two transports that exist today — Pusher chat and the
+> webhook events the app still subscribes to.
 
-## What Changed
-Previously, VyralBot ran as **two separate processes**:
-- `VyralBot.exe` (WPF UI) - Had its own EventBus instance
-- `VyralBot.Api.exe` (ASP.NET Core) - Had its own EventBus instance
-- ❌ Events published in API **never reached** the UI
+## Current architecture
 
-Now, VyralBot runs as **one single process**:
-- `VyralBot.exe` - Hosts both WPF UI AND Kestrel web server
-- ✅ EventBus is **shared** - events flow from WebhooksController → ChatViewModel
+Both transports run inside the single desktop process and publish onto the
+shared `IEventBus`.
 
-## Pre-Test Setup
+| Transport | What it carries | Entry point |
+|---|---|---|
+| **Pusher WebSocket** (KickLib) | Chat messages, plus subscription/gift-sub notifications, stream status/host, follower-count changes, reward redemptions and gifted Kicks | `KickLibChatService.ConnectInternalAsync` calls `IKickClient.ListenToChatRoomAsync(chatroomId)` then `ConnectAsync()`; `OnChatMessage` publishes `KickChatMessageEvent` + `ChatMessageReceivedEvent`, which `ChatViewModel.OnKickChatMessageReceivedAsync` displays |
+| **Webhooks** | Only the events `WebhookCoordinatorService.EnableKickWebhooksAsync` subscribes to: `ChannelFollowed` (`channel.followed`) and `ModerationUserBanned` (`moderation.banned`) | `POST /webhooks/kick` on the embedded web server → `KickWebhookValidationMiddleware` (RSA signature, timestamp freshness, replay and body-size checks) → `WebhooksController.KickWebhook` |
 
-### 1. Verify Ngrok is Running
+Things that are **not** true anymore (do not test for them):
+
+- Sending a Kick chat message does **not** produce a webhook. The
+  `chat.message.sent` case in `WebhooksController` only logs
+  `Received chat.message.sent webhook (ignoring - using Pusher WebSocket)`
+  and publishes nothing, and `WebhookCoordinatorService` actively cleans up
+  leftover `ChatMessageSent` subscriptions from older versions.
+- Chat needs **no tunnel and no web server**. The ngrok tunnel and embedded
+  server exist for webhooks (and the Control API / overlays), not for chat.
+- The tunnel is started by the app (`NgrokService`, driven by
+  `WebhookCoordinatorService`), not by hand. Use the in-app webhook server
+  controls described below so the subscription URL matches the tunnel.
+
+Overlap handling: subscriptions, gift subs and follows can be delivered by
+both transports when a matching webhook subscription exists (for example one
+registered manually in the Kick developer portal). `KickEventRouting`
+deduplicates them (15-second window), and while webhook follows are confirmed
+active (`WebhookFollowsActive`) the Pusher count-only follow event — which
+carries no username — is suppressed in favour of the webhook's real username.
+
+`WebhooksController` also handles `channel.unfollowed`/`channel.unfollow`,
+`channel.subscription.new`/`renewal`, `channel.subscription.gifts`,
+`livestream.status.updated`, `kicks.gifted` and
+`livestream.metadata.updated` (acknowledged, no consumer yet) if such a
+webhook is delivered, and acknowledges unknown event types with 200. The
+coordinator does **not** subscribe to those types itself — subscriptions,
+gifts, Kicks and stream status stay on Pusher, which already carries full
+usernames.
+
+## 1. Test Pusher chat (no tunnel needed)
+
+### Build and launch
+
+From `VyralBot/src/` (the app targets `net10.0-windows`):
+
 ```powershell
-# Check if ngrok is running
-Get-Process ngrok -ErrorAction SilentlyContinue
+dotnet build VyralBot.UI/VyralBot.UI.csproj -c Debug
+dotnet run --project VyralBot.UI/VyralBot.UI.csproj -c Debug
 ```
 
-Expected output should show ngrok process. If not running:
-```powershell
-# Start ngrok (from the directory where ngrok.exe is located)
-ngrok http 5000 --authtoken YOUR_TOKEN
-```
+### Connect Kick
 
-Your webhook URL should be: `https://<your-ngrok-subdomain>.ngrok-free.dev/kick/webhook`
+1. Connect Kick from the Platforms/Connections hub and complete the Kick
+   setup so the stored platform has a channel ID and chatroom ID —
+   `KickLibChatService` refuses to connect without them
+   (`Channel ID or Chatroom ID not found in database`).
+2. Open the Chat view so `ChatViewModel` subscribes before messages arrive.
+   Expect a log line containing
+   `Subscribed to KickChatMessageEvent (ID: ...)`.
+3. Expected connection logs (log substrings):
 
-### 2. Verify Kick Webhook is Registered
-- Go to Kick Developer Portal: https://kick.com/dashboard/settings/developers
-- Check that webhook URL is registered
-- Verify it's set to receive `chat_message` events
-
-### 3. Build the Application
-```powershell
-cd "c:\Users\user\OneDrive\Desktop\VyralBot\VyralBot\src\VyralBot.UI"
-dotnet restore
-dotnet build
-```
-
-## Test Execution
-
-### Step 1: Launch VyralBot
-```powershell
-cd "c:\Users\user\OneDrive\Desktop\VyralBot\VyralBot\src\VyralBot.UI\bin\Debug\net9.0-windows"
-.\VyralBot.exe
-```
-
-**Expected Logs** (watch the console/log file):
-```
-🚀 Building application host...
-✅ Application host started successfully - Kestrel is now listening on http://localhost:5000
-🎯 CRITICAL: EventBus is now SHARED between WPF UI and Kestrel webhooks!
-```
-
-### Step 2: Initialize ChatViewModel
-Navigate to the Chat view in the application.
-
-**Expected Logs**:
-```
-🚀 Initializing ChatViewModel...
-✅ Subscribed to KickChatMessageEvent (ID: <some-guid>)
-   📡 Ready to receive Kick webhook events from WebhooksController!
-✅ Subscribed to TwitchChatMessageEvent (ID: <some-guid>)
-✅ Subscribed to GenericChatMessageEvent (ID: <some-guid>)
-🎯 ChatViewModel initialization complete - 3 subscriptions active
-```
-
-### Step 3: Connect to Kick
-1. Go to Settings → Platforms → Kick
-2. Ensure access token is present (if not, run OAuth flow)
-3. Status should show: **Connected** (green)
-
-**Expected Logs**:
-```
-Kick service initialized
-Connected platforms updated: Kick: True, Twitch: <depends on twitch connection>
-```
-
-### Step 4: Send Test Message
-Open your Kick channel in a web browser and send a chat message:
-```
-Hello from Kick! This is a test message.
-```
-
-**Expected Event Flow**:
-
-1. **Ngrok receives webhook** (check ngrok web interface at http://127.0.0.1:4040):
-   - POST request to `/kick/webhook`
-   - Status: 200 OK
-
-2. **WebhooksController receives event**:
    ```
-   Received Kick webhook event: chat_message
-   Chat message: Hello from Kick! This is a test message.
-   📤 Publishing KickChatMessageEvent to EventBus...
-      Event details: Username=<your-username>, Message=Hello from Kick! This is a test message.
-   ✅ KickChatMessageEvent published successfully!
-      🎯 ChatViewModel should receive this event now (shared EventBus)
-   Published Kick chat message event from <your-username>
+   Connecting to Kick using KickLib - Username: ..., Channel: ...
+   Starting to listen to chatroom ID: ...
+   Now listening to chatroom ID: ...
+   Connecting to Pusher WebSocket...
+   Pusher WebSocket connected! IsConnected: True
+   Successfully connected to Kick chat (KickLib) - Chatroom: ...
+   KickLib client connected to Pusher (Socket ID: ...)
    ```
 
-3. **ChatViewModel receives event**:
+   The embedded web server is **not** started by connecting Kick — it starts
+   on demand via the webhook infrastructure (section 2). If the log says
+   `Application host started successfully (the Kestrel web server starts on demand via WebhookCoordinatorService)`,
+   that is normal.
+
+### Send a test message
+
+1. From a **different** Kick account (or a logged-out/second browser
+   session), send a message in the channel, e.g.
+   `Hello from Kick! This is a test message.`
+   Testing as your own broadcaster account is fine too, but note
+   `ChatViewModel` suppresses the echo of your own recently sent message
+   for 10 seconds.
+2. **Success:** the message appears in the Chat view with the sender's
+   username colour and badges, and the Kick platform shows as connected.
+   `OnChatMessage` itself does not log at Information level (the
+   `ChatViewModel` receipt log is Debug), so judge this path by the UI,
+   not by an info-level "message received" line.
+3. Repeat with a second message to confirm the flow is stable, and try a
+   command (e.g. the currency balance command) to confirm the generic
+   `ChatMessageReceivedEvent` pipeline sees Kick too.
+
+## 2. Test webhooks (follows and bans)
+
+Webhook testing needs a public URL Kick can reach, which the app provides:
+`WebhookCoordinatorService` starts the embedded server on the configured
+web-server port (`WebServerSettings.Port` — read the actual port from the
+startup log or Settings → API & Webhooks) and starts the ngrok tunnel for
+that port. Subscriptions are registered against
+`{tunnel public URL}/webhooks/kick`.
+
+### Setup
+
+1. In **Settings → API & Webhooks**, complete ngrok setup if prompted
+   (install ngrok, save the auth token), then start the webhook server —
+   or enable its auto-start-on-launch setting. Expected logs:
+
    ```
-   🎉 ChatViewModel received Kick webhook message!
-      Event details: Username=<your-username>, Message=Hello from Kick! This is a test message., Source=Kick
-      Display Name: <your-username> | Color: <color-hex> | Channel: <channel-slug>
-      Badges: <badge-list> | Reply To: <null or reply-info>
-   ✅ Kick message added to UI: [<timestamp>] <your-username>: Hello from Kick! This is a test message.
-   Connected platforms updated: Kick: True
+   Starting Kestrel web server on port ...
+   Web server started successfully on http://localhost:...
+   Ngrok tunnel started successfully: ...
+   Webhook infrastructure started successfully. Public URL: ...
    ```
 
-4. **UI Updates**:
-   - Message appears in ChatMessages collection
-   - Username is displayed in Kick green (#53FC18) or custom color
-   - Badges appear next to username (subscriber, moderator, verified, etc.)
-   - Timestamp is current time
-   - "Connected Platforms" indicator updates to show Kick as active
+   If ngrok fails to start, the coordinator keeps the local server running
+   and logs that public webhook delivery is unavailable — local-only
+   testing (section 3) still works, real follows will not arrive.
+2. In **Platforms → Kick** settings, turn on **Enable Webhooks** (Webhook
+   Settings section). The toggle requires the webhook server to be running
+   and a stored Kick access token/broadcaster ID; otherwise it reports the
+   problem in the webhook status text instead of enabling. Expected logs:
 
-## Expected Results
+   ```
+   Enabling Kick webhooks for broadcaster ...
+   Subscribing to ChannelFollowed...
+   Subscribed to ... , ID: ...
+   Subscribing to ModerationUserBanned...
+   Subscribed to ... , ID: ...
+   Successfully enabled Kick webhooks with ... subscriptions
+   ```
 
-### ✅ Success Indicators
-- [ ] Kestrel starts on port 5000 (log: "listening on http://localhost:5000")
-- [ ] ChatViewModel subscribes to KickChatMessageEvent (log shows subscription ID)
-- [ ] Webhook POST request succeeds (ngrok shows 200 OK)
-- [ ] WebhooksController publishes event (log: "📤 Publishing KickChatMessageEvent")
-- [ ] ChatViewModel receives event (log: "🎉 ChatViewModel received Kick webhook message!")
-- [ ] Message appears in chat view with correct formatting
-- [ ] Username color is Kick green (#53FC18) or user's custom color
-- [ ] Badges display correctly (subscriber, mod, verified, etc.)
+   Enabling follows also sets `KickEventRouting.WebhookFollowsActive`, so
+   from this point the Pusher side stops publishing count-only
+   `Unknown`-user follows. On later launches, existing active subscriptions
+   in the database are re-enabled automatically
+   (`MainViewModel.AutoEnableKickWebhooksAsync`) provided the webhook
+   server is running.
 
-### ❌ Failure Indicators
-If webhook doesn't reach VyralBot:
-- Check ngrok is running and URL matches Kick developer portal
-- Check ngrok web interface (http://127.0.0.1:4040) for incoming requests
-- Verify firewall isn't blocking port 5000
+### Send a real follow test
 
-If ChatViewModel doesn't receive event:
-- Check EventBus subscription logs (should see subscription ID)
-- Verify WebhooksController published event (log: "📤 Publishing")
-- Check for exceptions in logs
+1. From a second Kick account, follow the channel.
+2. **Success:** logs show
 
-If message doesn't appear in UI:
-- Verify ChatMessages.Add() was called (log: "✅ Kick message added to UI")
-- Check XAML binding in ChatView.xaml
-- Verify ObservableCollection updates on UI thread
+   ```
+   Received Kick webhook: Type=channel.followed, ...
+   Publishing KickFollowEvent: <username> (ID: ...)
+   Follow event published to EventBus
+   ```
 
-## Debugging Tips
+   and the follow alert/notification fires with the real username. The
+   Pusher follower-count update logs
+   `Follower count updated to ... (follow event delivered via webhooks)`
+   and does not publish a second, username-less follow.
+3. Unfollow/refollow from the same account within ~15 seconds may be
+   swallowed by the cross-transport dedup window — wait, or use a different
+   account, before judging a missing alert as a failure.
 
-### Enable Verbose Logging
-Check `appsettings.json` in VyralBot.UI:
-```json
-{
-  "Serilog": {
-    "MinimumLevel": {
-      "Default": "Debug",
-      "Override": {
-        "Microsoft": "Information",
-        "System": "Information"
-      }
-    }
-  }
-}
-```
+A `moderation.banned` delivery follows the same path
+(`Received moderation event ...` → published as a `KickChatMessageEvent`
+system line, `<target> was banned by <moderator>`), but triggering a real
+ban just to test it is usually impractical — prefer the local test below.
 
-### Check EventBus Subscriptions
-Add breakpoint in:
-- `EventBus.PublishAsync()` - Verify event is published
-- `EventBus.SubscribeAsync()` - Verify subscriptions are registered
-- `ChatViewModel.OnKickChatMessageReceivedAsync()` - Verify handler is called
+## 3. Optional: local manual webhook test (developers only)
 
-### Webhook Payload Inspection
-Check ngrok web interface to see full webhook payload:
-1. Navigate to http://127.0.0.1:4040
-2. Click on POST /kick/webhook request
-3. View full JSON payload in request body
+Real webhooks are RSA-SHA256 signed
+(`{messageId}.{timestamp}.{body}` against Kick's published public key) and
+`KickWebhookValidationMiddleware` rejects unsigned deliveries with 401, as
+well as stale timestamps (older than 10 minutes or more than 2 minutes in
+the future), oversized bodies (256 KB cap), and replayed message IDs.
 
-### Manual Webhook Test
-Use curl or Postman to send test webhook:
+For local testing only, the middleware honours an opt-in bypass: when a
+config value `Kick.AllowTestWebhooks` is `true`/`1` (Configs table, via
+`IDataService.SetConfigValueAsync`) **and** the delivery is test-shaped
+(message ID starting with `test-`, or the body containing `"test":true`),
+signature validation is skipped. The flag is cached for 60 seconds, is off
+by default, and must never be left on for a tunnel-exposed instance — while
+it is on, anyone who can reach the public URL can inject forged events.
+All three validation headers (`Kick-Event-Signature`,
+`Kick-Event-Message-Id`, `Kick-Event-Message-Timestamp`) must still be
+present, and the timestamp must be fresh.
+
+With the webhook server running locally and the bypass on, a follow can be
+exercised without a second account:
+
 ```powershell
+$port = <configured web-server port, from the startup log or Settings -> API & Webhooks>
+
 $headers = @{
-    "Content-Type" = "application/json"
+    "Content-Type"                 = "application/json"
+    "Kick-Event-Type"              = "channel.followed"
+    "Kick-Event-Version"           = "v1"
+    "Kick-Event-Signature"         = "test-signature"
+    "Kick-Event-Message-Id"        = "test-follow-001"
+    "Kick-Event-Message-Timestamp" = (Get-Date).ToUniversalTime().ToString("o")
 }
 
 $body = @{
-    event = "chat_message"
-    data = @{
-        message_id = "test-123"
-        content = "Test message"
-        created_at = (Get-Date).ToString("o")
-        sender = @{
-            user_id = 12345
-            username = "testuser"
-            slug = "testuser"
-            is_verified = $false
-            profile_picture = "https://example.com/avatar.jpg"
-            channel_slug = "testchannel"
-            identity = @{
-                username_color = "#53FC18"
-                badges = @()
-            }
-        }
+    follower = @{
+        username = "testfollower"
+        slug     = "testfollower"
+        id       = 12345
     }
-} | ConvertTo-Json -Depth 10
+} | ConvertTo-Json -Depth 5
 
-Invoke-RestMethod -Uri "http://localhost:5000/kick/webhook" -Method POST -Headers $headers -Body $body
+Invoke-RestMethod -Uri "http://localhost:$port/webhooks/kick" -Method POST -Headers $headers -Body $body
 ```
 
-## Next Steps After Successful Test
+Expected: HTTP 200, then `Publishing KickFollowEvent: testfollower`.
+Use a fresh message ID (and, for repeat runs, a fresh username or a wait
+past the 15-second dedup window) on every attempt — the middleware
+acknowledges duplicate message IDs with 200 `Duplicate ignored` without
+reprocessing.
 
-Once webhook flow is verified:
-1. **Phase 2**: Remove obsolete Pusher WebSocket code from KickService.cs
-2. **Phase 3**: Add webhook subscription management in KickService
-3. **Phase 4**: Update database schema to track ProfileId in webhook subscriptions
-4. **Phase 5**: Implement token refresh handling
-5. **Phase 6**: Comprehensive testing (signature validation, edge cases, error handling)
+Negative test — the retired chat path: the same request with
+`Kick-Event-Type: chat.message.sent` returns 200, logs
+`Received chat.message.sent webhook (ignoring - using Pusher WebSocket)`,
+and no chat message appears. That is correct behaviour, not a failure.
 
-## Common Issues
+## Troubleshooting
 
-### Issue: "EventBus has no subscribers"
-**Cause**: ChatViewModel not initialized before webhook received
-**Solution**: Navigate to Chat view first, verify subscription logs appear
+| Symptom | Likely cause / check |
+|---|---|
+| Chat message sent in Kick never appears, connection logs look fine | You are watching the webhook path — chat is Pusher-only. Confirm the `connected to Pusher` / `Now listening to chatroom` logs, that the Chat view was opened before connecting, and that you did not send as the broadcaster within the 10-second own-echo suppression window. |
+| `Channel ID or Chatroom ID not found in database` | Kick platform was never fully set up. Re-run the Kick connection/setup so both IDs are stored, then reconnect. |
+| `KickLib client disconnected from Pusher` | The Pusher socket dropped. Reconnect Kick; chat resumes (there is no webhook fallback for chat). |
+| Follow arrives as `Unknown`, log says `New follower! Total followers: ...` | Webhook follows are not active, so the Pusher count-only fallback published. Start the webhook server and enable **Enable Webhooks** in Kick settings. |
+| Follow alert missing, but log says `follow event delivered via webhooks` / `already delivered` | Expected dedup: the webhook copy (with the real username) already fired, or the same user re-followed inside the 15-second window. |
+| Manual webhook POST returns 401 | Missing validation header, stale timestamp, invalid signature, or the test bypass is off. Check the `Kick.AllowTestWebhooks` config and the log line naming the reason. |
+| Manual webhook POST returns 200 but nothing is published | Duplicate message ID (`Duplicate ignored`), an unknown event type (acknowledged `Acknowledged unknown Kick webhook event type: ...`), `livestream.metadata.updated` (acknowledged, no consumer), or `chat.message.sent` (deliberately ignored). |
+| Enable Webhooks refuses / status says the webhook server is not running | Start the webhook server in Settings → API & Webhooks first; the toggle needs it running plus a stored Kick token and broadcaster ID. |
+| ngrok tunnel URL rotated (free-plan restart) | The coordinator resubscribes Kick webhooks to the new URL automatically; if it logs that recovery failed, toggle **Enable Webhooks** off and on in Kick settings. |
 
-### Issue: "Signature validation failed"
-**Cause**: Webhook signature from Kick doesn't match calculated signature
-**Solution**:
-- Verify signing secret in Kick developer portal matches KickService configuration
-- Check KickWebhookValidationMiddleware is registered in middleware pipeline
-- Ensure raw body is used for signature calculation (not parsed JSON)
+## Success criteria
 
-### Issue: "Message appears but with wrong color"
-**Cause**: Color not extracted from webhook payload
-**Solution**: Check `sender.identity.username_color` in webhook JSON
-
-### Issue: "Badges not displaying"
-**Cause**: Badge parsing failed or XAML binding incorrect
-**Solution**:
-- Verify badges dictionary in KickChatMessageEvent
-- Check ChatView.xaml badge display logic
-- Ensure badge images/icons are available in resources
-
-## Architecture Diagram
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                      VyralBot.exe Process                    │
-│                                                               │
-│  ┌──────────────┐                    ┌──────────────────┐   │
-│  │ WPF UI       │                    │ Kestrel Server   │   │
-│  │              │                    │ (Port 5000)      │   │
-│  │ ChatViewModel│◄───────┐           │                  │   │
-│  │              │        │           │ WebhooksCtrl     │   │
-│  └──────────────┘        │           └──────────────────┘   │
-│                          │                    ▲              │
-│                          │                    │              │
-│                     ┌────▼────┐               │              │
-│                     │EventBus │◄──────────────┘              │
-│                     │(Shared) │                              │
-│                     └─────────┘                              │
-└─────────────────────────────────────────────────────────────┘
-                               ▲
-                               │
-                    ┌──────────┴──────────┐
-                    │  Ngrok Tunnel       │
-                    │  (Public URL)       │
-                    └──────────┬──────────┘
-                               │
-                    ┌──────────▼──────────┐
-                    │  Kick Webhook API   │
-                    │  (kick.com)         │
-                    └─────────────────────┘
-```
-
-## Log Emoji Legend
-
-- 🚀 = Initialization starting
-- ✅ = Success / Completion
-- 📡 = Ready state / Listening
-- 🎯 = Critical information
-- 📤 = Publishing/Sending event
-- 🎉 = Event received
-- ❌ = Error/Failure
-
-## Success Criteria
-
-The test is successful when:
-1. All expected logs appear in correct sequence
-2. Message appears in ChatViewModel.ChatMessages within 1-2 seconds of sending
-3. Message formatting matches Kick style (green color, proper badges)
-4. No exceptions or errors in logs
-5. Subsequent messages also appear (flow is repeatable)
+- [ ] Chat: a message from another Kick account appears in the Chat view
+      with correct colour/badges, repeatedly, with no tunnel or webhook
+      server running.
+- [ ] Webhooks: with the server and tunnel running and **Enable Webhooks**
+      on, a real follow publishes `KickFollowEvent` (real username) exactly
+      once, and the Pusher count-only follow is suppressed.
+- [ ] Negative path: a `chat.message.sent` webhook is acknowledged and
+      ignored — no chat UI message, no error.
+- [ ] No errors in the logs for the flows above, and a second round of
+      each test behaves the same as the first.
