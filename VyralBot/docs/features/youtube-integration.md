@@ -21,6 +21,11 @@ info updates, and structured Super Chat / membership events.
 - Polls `liveChat/messages` on YouTube's recommended interval; discovers the active
   broadcast via `liveBroadcasts` (re-checking every 30s while off-air). Token is
   refreshed on 401 and proactively when close to expiry.
+- **Poll interval adoption (#460):** `pollingIntervalMillis` is adopted via
+  `ResolvePollingIntervalMs` only *after* the poll's items are processed, using
+  `TryGetInt32` (missing/malformed values keep the previous interval, never throw
+  and never drop the batch) and clamped to 1000–60000 ms (0 cannot hot-loop quota;
+  negative cannot fault `Task.Delay`).
 
 ### Live chat message types → EventBus
 | snippet.type | EventBus events | Notes |
