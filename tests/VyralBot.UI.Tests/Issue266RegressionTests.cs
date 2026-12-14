@@ -37,6 +37,14 @@ namespace VyralBot.UI.Tests;
 ///     <c>_audioBroadcast = async …</c> to a local <c>broadcast</c> kept in
 ///     <c>_audioBroadcast</c>; the WebServer pins above are re-pointed at
 ///     the current symbols.)
+///  6. (#516) The same semantic treatment for the
+///     <c>ChatViewModel.cs</c>, <c>DapperDataService.cs</c>,
+///     <c>App.xaml.cs</c>, <c>AppDataRoot.cs</c> and
+///     <c>ProfileService.cs</c> refs in <c>auto-replies.md</c>,
+///     <c>event-reactions.md</c>, <c>data-layer.md</c> and
+///     <c>profiles.md</c>, whose line citations had drifted (event
+///     handlers, schema creation, the startup decision tree and the
+///     AppDataRoot path resolution).
 ///
 /// The parallel-start cleanup half of #266 is pinned in
 /// <see cref="TunnelHostGateFlakeProbeTests"/>
@@ -290,6 +298,145 @@ public class Issue266RegressionTests
     {
         AssertDocLineRefPointsAtDescribedCode(
             docRelativePath, anchor, SoundServiceRelativePath, "SoundService.cs", expectedJoined);
+    }
+
+    // (#516) Semantic two-way covers for the remaining drifted AppDocs
+    // citations: enumerate EVERY ref to the source file in the scoped
+    // docs, locate each described symbol's current line(s) by name
+    // search, and require every symbol occurrence to lie inside some
+    // cited range while every cited range contains a described symbol.
+    [Fact]
+    public void AppDocsChatViewModelRefs_SemanticallyCoverDescribedSymbols() =>
+        AssertAppDocsSemanticCover(
+            "VyralBot/src/VyralBot.UI/ViewModels/ChatViewModel.cs",
+            "ChatViewModel.cs",
+            new[]
+            {
+                "VyralBot/AppDocs/chat-features/auto-replies.md",
+                "VyralBot/AppDocs/chat/event-reactions.md",
+            },
+            new[]
+            {
+                "Task InitializeAsync()",
+                "SubscribeAsync<KickFollowEvent>(OnKickFollowAsync)",
+                "SubscribeAsync<TwitchFollowEvent>(OnTwitchFollowAsync)",
+                "Task OnKickFollowAsync(",
+                "Task OnTwitchFollowAsync(",
+                "Task<string> BuildAutoReplyTextAsync(",
+                "Task AddSystemMessageAsync(",
+                "Task ShowEventAlertAsync(",
+            },
+            minRefs: 10);
+
+    [Fact]
+    public void AppDocsDapperDataServiceRefs_SemanticallyCoverDescribedSymbols() =>
+        AssertAppDocsSemanticCover(
+            "VyralBot/src/VyralBot.Data/DapperDataService.cs",
+            "DapperDataService.cs",
+            new[]
+            {
+                "VyralBot/AppDocs/chat-features/auto-replies.md",
+                "VyralBot/AppDocs/architecture/data-layer.md",
+            },
+            new[]
+            {
+                "public async Task EnsureDatabaseCreatedAsync()",
+                "pragma_table_info('Platforms') WHERE name='KickChatEnabled'",
+                "// Seed default ChatEventSettings if none exist",
+            },
+            minRefs: 4);
+
+    [Fact]
+    public void AppDocsAppRefs_SemanticallyCoverDescribedSymbols() =>
+        AssertAppDocsSemanticCover(
+            "VyralBot/src/VyralBot.UI/App.xaml.cs",
+            "App.xaml.cs",
+            new[] { "VyralBot/AppDocs/getting-started/profiles.md" },
+            new[]
+            {
+                "protected override async void OnStartup",
+                "profiles.Count() == 0",
+                "VyralBot_SingleInstance_Mutex",
+                "AddTransient<ProfileSelectorViewModel>()",
+            },
+            minRefs: 5);
+
+    [Fact]
+    public void AppDocsAppDataRootRefs_SemanticallyCoverDescribedSymbols() =>
+        AssertAppDocsSemanticCover(
+            "VyralBot/src/VyralBot.Core/Services/AppDataRoot.cs",
+            "AppDataRoot.cs",
+            new[]
+            {
+                "VyralBot/AppDocs/architecture/data-layer.md",
+                "VyralBot/AppDocs/getting-started/profiles.md",
+            },
+            new[] { "Environment.SpecialFolder.LocalApplicationData" },
+            minRefs: 2);
+
+    [Fact]
+    public void AppDocsProfileServiceRefs_SemanticallyCoverDescribedSymbols() =>
+        AssertAppDocsSemanticCover(
+            "VyralBot/src/VyralBot.Core/Services/Profiles/ProfileService.cs",
+            "ProfileService.cs",
+            new[]
+            {
+                "VyralBot/AppDocs/architecture/data-layer.md",
+                "VyralBot/AppDocs/getting-started/profiles.md",
+            },
+            new[] { "AppDataRoot.GetRoot()" },
+            minRefs: 2);
+
+    private static void AssertAppDocsSemanticCover(
+        string sourceRelativePath,
+        string sourceFileName,
+        string[] docRelativePaths,
+        string[] describedSymbols,
+        int minRefs)
+    {
+        var sourceLines = ReadRepoFile(sourceRelativePath).Split('\n');
+
+        var refs = new List<(string Doc, int From, int To)>();
+        foreach (var docRelativePath in docRelativePaths)
+        {
+            var doc = ReadRepoFile(docRelativePath);
+            foreach (Match match in Regex.Matches(doc, Regex.Escape(sourceFileName) + @":(\d+)(?:-(\d+))?"))
+            {
+                var from = int.Parse(match.Groups[1].Value);
+                var to = match.Groups[2].Success ? int.Parse(match.Groups[2].Value) : from;
+                Assert.True(from >= 1 && to >= from && to <= sourceLines.Length,
+                    $"{docRelativePath} cites {sourceFileName}:{from}-{to} but the file has {sourceLines.Length} lines");
+                refs.Add((docRelativePath, from, to));
+            }
+        }
+
+        Assert.True(refs.Count >= minRefs,
+            $"Expected at least {minRefs} known {sourceFileName} refs in {string.Join(", ", docRelativePaths)}, found {refs.Count} — enumeration must not pass vacuously (#516).");
+
+        var symbolLines = new HashSet<int>();
+        foreach (var symbol in describedSymbols)
+        {
+            var lines = sourceLines
+                .Select((line, index) => (line, index: index + 1))
+                .Where(x => x.line.Contains(symbol, StringComparison.Ordinal))
+                .Select(x => x.index)
+                .ToList();
+            Assert.True(lines.Count > 0,
+                $"Described {sourceFileName} symbol '{symbol}' not found by name search in {sourceFileName} — docs describing it are stale (#516).");
+            foreach (var line in lines)
+            {
+                symbolLines.Add(line);
+                Assert.True(refs.Any(r => line >= r.From && line <= r.To),
+                    $"Symbol '{symbol}' is now at {sourceFileName}:{line}, which no AppDocs cited range covers — re-pin the AppDocs refs (#516 semantic pin). Cited ranges: " +
+                    string.Join(", ", refs.Select(r => $"{r.Doc}:{r.From}-{r.To}")));
+            }
+        }
+
+        foreach (var (doc, from, to) in refs)
+        {
+            Assert.True(symbolLines.Any(line => line >= from && line <= to),
+                $"{doc} cites {sourceFileName}:{from}-{to}, which contains no described symbol — stale pin (#516).");
+        }
     }
 
     private static void AssertDocLineRefPointsAtDescribedCode(
