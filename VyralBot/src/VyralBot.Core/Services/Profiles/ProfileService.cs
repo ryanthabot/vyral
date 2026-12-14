@@ -318,6 +318,33 @@ public class ProfileService : IProfileService
                         _logger.LogInformation("Cleared current_profile.txt after deleting current profile");
                     }
                     _currentProfile = null;
+
+                    // Issue #457: deleting the current profile is a profile
+                    // switch to "no profile" — mirror SwitchProfileAsync.
+                    // Drop profile-scoped caches SYNCHRONOUSLY, right after
+                    // clearing the current profile: from this instant no
+                    // profile is active, so any cache still holding the
+                    // deleted profile's values is stale on its face, and the
+                    // queued EventBus handler below could lag arbitrarily
+                    // (or be DropOldest-evicted) while those caches keep
+                    // serving the deleted profile until restart/TTL.
+                    // InvalidateAll never throws (per-callback isolation).
+                    _switchCacheRegistry?.InvalidateAll();
+
+                    // Publish profile switched event (NewProfileName empty =
+                    // no successor profile; consumers log + invalidate and
+                    // tolerate it — MainViewModel treats Old != New as a
+                    // teardown/reload, and cache-only subscribers ignore the
+                    // names beyond logging).
+                    if (_eventBus != null)
+                    {
+                        await _eventBus.PublishAsync(new ProfileSwitchedEvent
+                        {
+                            Source = "System",
+                            OldProfileName = name,
+                            NewProfileName = string.Empty
+                        });
+                    }
                 }
             }
             catch (IOException ex)
