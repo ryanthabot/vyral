@@ -346,7 +346,7 @@ public class Issue377WebServerPendingDisposalTests
         // ~1600 chars past TrackPendingDisposal into
         // IsDisposalPendingForPort — whose Remove(port) satisfied the
         // old Contains checks even with the finally clear deleted.
-        var body = ExtractMethodBody(source, "private void TrackPendingDisposal");
+        var body = SourcePin.ExtractMethodBody(source, "private void TrackPendingDisposal");
         Assert.DoesNotContain("IsDisposalPendingForPort", body);
 
         var continueWith = body.IndexOf("ContinueWith", StringComparison.Ordinal);
@@ -574,33 +574,6 @@ public class Issue377WebServerPendingDisposalTests
                 Assert.Fail($"Timed out waiting for {what}.");
             await Task.Delay(25);
         }
-    }
-
-    /// <summary>
-    /// Balanced-brace method-body extraction (Issue413 precedent): the
-    /// substring from the method's opening brace to its matching close,
-    /// so assertions cannot be satisfied by neighbouring methods.
-    /// </summary>
-    private static string ExtractMethodBody(string source, string signature)
-    {
-        var start = source.IndexOf(signature, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"method '{signature}' not found");
-        var openBrace = source.IndexOf('{', start);
-        Assert.True(openBrace >= 0, $"method '{signature}' has no body opening brace");
-
-        var depth = 0;
-        for (var i = openBrace; i < source.Length; i++)
-        {
-            if (source[i] == '{') depth++;
-            else if (source[i] == '}')
-            {
-                depth--;
-                if (depth == 0)
-                    return source.Substring(openBrace, i - openBrace + 1);
-            }
-        }
-        Assert.Fail($"method '{signature}' body never closes");
-        return string.Empty;
     }
 
     private static string ReadWebServerServiceSource()

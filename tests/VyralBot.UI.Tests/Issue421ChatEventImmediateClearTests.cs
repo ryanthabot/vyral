@@ -132,14 +132,14 @@ public class Issue421ChatEventImmediateClearTests
     {
         var source = ReadSource("VyralBot/src/VyralBot.Core/Services/Chat/ChatEventSettingsService.cs");
 
-        var clearLocked = ExtractMethodBody(source, "private void ClearCacheLocked()");
+        var clearLocked = SourcePin.ExtractMethodBody(source, "private void ClearCacheLocked()");
         Assert.True(clearLocked.Contains("_settingsCache = new", StringComparison.Ordinal),
             "ClearCacheLocked must swap in a fresh dictionary (O(1) reference assignment) — " +
             "Dictionary.Clear() on the switch thread costs O(cache capacity) and stalls SwitchProfileAsync as the cache grows");
         Assert.False(clearLocked.Contains("_settingsCache.Clear()", StringComparison.Ordinal),
             "ClearCacheLocked still calls Dictionary.Clear() — the old dictionary must be abandoned to the GC, not cleared inline");
 
-        var invalidate = ExtractMethodBody(source, "public void InvalidateCache()");
+        var invalidate = SourcePin.ExtractMethodBody(source, "public void InvalidateCache()");
         Assert.True(invalidate.Contains("Wait(TimeSpan.Zero)", StringComparison.Ordinal),
             "InvalidateCache must keep its zero-timeout try-lock on the switch path");
         var logIdx = invalidate.IndexOf("LogInformation", StringComparison.Ordinal);
@@ -151,7 +151,7 @@ public class Issue421ChatEventImmediateClearTests
         // Load-start visibility: the in-progress count must be raised
         // BEFORE the loader waits on the semaphore, so a switch racing a
         // starting load can see it and queue the deferred fallback.
-        var ensure = ExtractMethodBody(source, "private async Task EnsureCacheLoadedAsync()");
+        var ensure = SourcePin.ExtractMethodBody(source, "private async Task EnsureCacheLoadedAsync()");
         var incrementIdx = ensure.IndexOf("Increment(ref _cacheLoadInProgress)", StringComparison.Ordinal);
         var waitIdx = ensure.IndexOf("_cacheLock.WaitAsync()", StringComparison.Ordinal);
         Assert.True(incrementIdx >= 0, "EnsureCacheLoadedAsync must count the load in flight (Increment(ref _cacheLoadInProgress))");
@@ -216,26 +216,6 @@ public class Issue421ChatEventImmediateClearTests
             await Task.Delay(10);
         }
         return condition();
-    }
-
-    private static string ExtractMethodBody(string source, string signature)
-    {
-        var start = source.IndexOf(signature, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"method '{signature}' not found");
-
-        var depth = 0;
-        for (var i = source.IndexOf('{', start); i < source.Length; i++)
-        {
-            if (source[i] == '{') depth++;
-            else if (source[i] == '}')
-            {
-                depth--;
-                if (depth == 0)
-                    return source.Substring(source.IndexOf('{', start), i - source.IndexOf('{', start) + 1);
-            }
-        }
-        Assert.Fail($"method '{signature}' body never closes");
-        return string.Empty;
     }
 
     private static string ReadSource(string relativePath)

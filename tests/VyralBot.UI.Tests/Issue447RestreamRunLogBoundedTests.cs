@@ -105,7 +105,7 @@ public class Issue447RestreamRunLogBoundedTests
         var source = File.ReadAllText(Path.Combine(
             root, "VyralBot/src/VyralBot.Integrations/Restream/RestreamEngine.cs"));
 
-        var supervise = ExtractMethodBody(source, "private async Task SuperviseCoreAsync");
+        var supervise = SourcePin.ExtractMethodBody(source, "private async Task SuperviseCoreAsync");
         Assert.Contains("RunLogTailCapacity", supervise);
 
         // The pump must retain a bounded tail (enqueue + evict past the cap),
@@ -190,24 +190,6 @@ public class Issue447RestreamRunLogBoundedTests
         }
 
         public async ValueTask DisposeAsync() => await KillAllProcessesAsync();
-    }
-
-    private static string ExtractMethodBody(string source, string signature)
-    {
-        var start = source.IndexOf(signature, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"method '{signature}' not found");
-        var openBrace = source.IndexOf('{', start);
-        Assert.True(openBrace >= 0, $"method '{signature}' has no body opening brace");
-
-        var depth = 0;
-        for (var i = openBrace; i < source.Length; i++)
-        {
-            if (source[i] == '{') depth++;
-            else if (source[i] == '}') { depth--; if (depth == 0) return source.Substring(openBrace, i - openBrace + 1); }
-        }
-
-        Assert.Fail($"method '{signature}' body never closes");
-        return string.Empty;
     }
 
     private static string? FindRepoRoot()

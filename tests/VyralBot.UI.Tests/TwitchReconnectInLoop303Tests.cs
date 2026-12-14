@@ -156,17 +156,6 @@ public class TwitchReconnectInLoop303Tests
             "Could not locate VyralBot/src/VyralBot.Integrations/Twitch/TwitchService.cs from " + AppContext.BaseDirectory);
     }
 
-    private static string ExtractMethodBody(string source, string signature, string nextSignature, string loopName)
-    {
-        var start = source.IndexOf(signature, StringComparison.Ordinal);
-        Assert.True(start >= 0,
-            $"{loopName} not found in TwitchService.cs — the loop shape changed; update the #303 tests.");
-        var end = source.IndexOf(nextSignature, start, StringComparison.Ordinal);
-        Assert.True(end > start,
-            $"No following method found after {loopName} in TwitchService.cs — the loop shape changed; update the #303 tests.");
-        return source[start..end];
-    }
-
     // The FULL guard condition, all three terms in one `if` (#323): the
     // #303 any-marker fragment checks passed a mutation that deleted a
     // single term (e.g. `|| _disposed`) from one guard, so the pins now
@@ -268,11 +257,9 @@ public class TwitchReconnectInLoop303Tests
     public void RefreshAndReconnectAsync_RechecksCancellationAroundConnect_SourcePin()
     {
         var source = ReadTwitchServiceSource();
-        var body = ExtractMethodBody(
+        var body = SourcePin.ExtractMethodBody(
             source,
-            "private async Task RefreshAndReconnectAsync",
-            "private void OnDisconnected",
-            "RefreshAndReconnectAsync");
+            "private async Task RefreshAndReconnectAsync");
 
         AssertInLoopRechecks(body, "RefreshAndReconnectAsync", "return");
     }
@@ -285,11 +272,9 @@ public class TwitchReconnectInLoop303Tests
     public void ReconnectAsync_RechecksCancellationAroundConnect_SourcePin()
     {
         var source = ReadTwitchServiceSource();
-        var body = ExtractMethodBody(
+        var body = SourcePin.ExtractMethodBody(
             source,
-            "private async Task ReconnectAsync",
-            "private async Task SafePublishAsync",
-            "ReconnectAsync");
+            "private async Task ReconnectAsync");
 
         AssertInLoopRechecks(body, "ReconnectAsync", "break");
     }
@@ -427,11 +412,9 @@ public class TwitchReconnectInLoop303Tests
     public void ReconnectAsync_Tail_RoutesCancelledFinalAttemptToSuppressedOutcome_SourcePin()
     {
         var source = ReadTwitchServiceSource();
-        var body = ExtractMethodBody(
+        var body = SourcePin.ExtractMethodBody(
             source,
-            "private async Task ReconnectAsync",
-            "private void LogReconnectOutcome",
-            "ReconnectAsync");
+            "private async Task ReconnectAsync");
 
         // Tail (from the generic attempt-failure catch) must route the
         // FULL token/_intentionalDisconnect/_disposed recheck into the
@@ -445,11 +428,9 @@ public class TwitchReconnectInLoop303Tests
         Assert.Contains("cancellationToken.IsCancellationRequested || _intentionalDisconnect || _disposed", tail);
         Assert.DoesNotContain("Failed to reconnect to Twitch after", tail);
 
-        var helper = ExtractMethodBody(
+        var helper = SourcePin.ExtractMethodBody(
             source,
-            "private void LogReconnectOutcome",
-            "private async Task SafePublishAsync",
-            "LogReconnectOutcome");
+            "private void LogReconnectOutcome");
         var cancelledIndex = helper.IndexOf("if (cancelled)", StringComparison.Ordinal);
         var failureIndex = helper.IndexOf("Failed to reconnect to Twitch after", StringComparison.Ordinal);
         Assert.True(cancelledIndex >= 0 && failureIndex > cancelledIndex,

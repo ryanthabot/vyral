@@ -471,10 +471,10 @@ public class Issue347WebServerTerminationTests
         // expansion of the Until routine; extraction makes the window
         // moot). Extract the Until routine for the asserts and pin the
         // wrapper forward separately.
-        var wrapperBody = ExtractMethodBody(source, "private async Task<bool> DisposeAppBoundedAsync");
+        var wrapperBody = SourcePin.ExtractMethodBody(source, "private async Task<bool> DisposeAppBoundedAsync");
         Assert.Contains("DisposeAppBoundedUntilAsync(", wrapperBody);
         Assert.Contains("NewTeardownDeadline()", wrapperBody);
-        var helperBody = ExtractMethodBody(source, "private async Task<bool> DisposeAppBoundedUntilAsync");
+        var helperBody = SourcePin.ExtractMethodBody(source, "private async Task<bool> DisposeAppBoundedUntilAsync");
         Assert.Contains("app.DisposeAsync().AsTask()", helperBody);
         Assert.Contains("WaitAsync(RemainingTeardownBudget(teardownDeadline))", helperBody);
         Assert.Contains("LogWarning", helperBody);
@@ -610,34 +610,6 @@ public class Issue347WebServerTerminationTests
                 "Could not locate the repo root from " + AppContext.BaseDirectory);
         return File.ReadAllText(Path.Combine(
             root, "VyralBot/src/VyralBot.Api/Services/WebServerService.cs"));
-    }
-
-    /// <summary>
-    /// Balanced-brace method-body extraction (Issue413 precedent, #423
-    /// item 5): substring from the method's opening brace to its
-    /// matching close, so pin asserts cannot be satisfied by
-    /// neighbouring methods the way fixed-length slices could.
-    /// </summary>
-    private static string ExtractMethodBody(string source, string signature)
-    {
-        var start = source.IndexOf(signature, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"method '{signature}' not found");
-        var openBrace = source.IndexOf('{', start);
-        Assert.True(openBrace >= 0, $"method '{signature}' has no body opening brace");
-
-        var depth = 0;
-        for (var i = openBrace; i < source.Length; i++)
-        {
-            if (source[i] == '{') depth++;
-            else if (source[i] == '}')
-            {
-                depth--;
-                if (depth == 0)
-                    return source.Substring(openBrace, i - openBrace + 1);
-            }
-        }
-        Assert.Fail($"method '{signature}' body never closes");
-        return string.Empty;
     }
 
     private static List<int> FindAll(string source, string needle)
