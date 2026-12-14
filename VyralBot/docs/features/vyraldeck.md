@@ -24,6 +24,15 @@ through PIN pairing.
 
 - TCP port **5199** by default (configurable; port is probed for availability
   before start), bound on all interfaces — LAN only by design.
+- **Start honesty (issue #485):** `StartAsync` keeps its 300ms bind grace,
+  but only claims running when the run task has NOT completed inside that
+  window. A host that faults during startup (e.g. the port grabbed between
+  the probe releasing it and Kestrel binding) logs the failure, tears the
+  failed start down (state pump + discovery responder stopped, host
+  disposed through the same bounded per-port-tracked path as `StopAsync`,
+  generation fields cleared), fires no `IsRunningChanged(true)`, leaves
+  `IsRunning` false and returns `false` — instead of overwriting the dead
+  host's state with a false "Server running".
 - On connect the server sends a `welcome` message: current `layout`, live
   `state` (`Twitch`/`Kick`/`YouTube` keys stay PascalCase — the phone looks
   them up by .NET spelling) and the full action `catalog` (so the mobile
@@ -193,7 +202,11 @@ reuses the socket and drops it on any failure so the next press reconnects.
   broadcast drops its frame without a second send);
   `Issue461DeckServerSyncThrowDisposalTests.cs` (synchronous-throw host
   disposal is a settled fault: bounded `StopAsync` cleanup, guarded fault
-  warning, no pending entry; timeout still tracks pending before logging).
+  warning, no pending entry; timeout still tracks pending before logging);
+  `Issue485DeckServerStartHonestyTests.cs` (port grabbed after the probe
+  faults Kestrel inside the bind grace: `StartAsync` returns `false`, no
+  running event/state, failed-start teardown clears the generation; plus
+  normal start/stop/restart and the occupied-port probe path).
 - Mobile: `mobile/vyral_deck/test/widget_test.dart` (`flutter test`);
   `mobile/vyral_deck/test/deck_connection_test.dart` (live-state parsing +
   #448 connect/close timeout and failure-mapping tests + #476 stalled-close
