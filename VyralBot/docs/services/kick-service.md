@@ -35,6 +35,7 @@ KickLib-based chat service implementing `IKickService`. Manages WebSocket chat c
   - `TimeoutUserAsync/BanUserAsync/DeleteMessageAsync` (Wave 9) — best-effort moderation via `KickApi.Moderation` / `KickApi.Chat` (never throw, return false + log on failure); shared `EnsureFreshAccessTokenAsync` refreshes expiring tokens first, reasons truncate to 100 chars
   - `Dispose()` — unsubscribes events, disconnects
 - **Chat-store writes (since #54):** `SafeStoreAsync` is a non-blocking TryWrite enqueue onto a bounded (1024) DropOldest channel drained serially, in arrival order, by one background consumer task (`StoreWritesLoopAsync`, started only when an `IChatMessageStore` is present); store faults are caught and logged by the consumer. `Dispose()` completes the queue and cancels the consumer without waiting for it, and disposes the shutdown CTS (`_storeShutdownCts`) — immediately with no consumer, otherwise on consumer completion without waiting — exactly once on every dispose path, including faulted exits (#156, mirroring the #115 YouTube fix).
+- **Connection-state publishing (since #529):** all four sites — manual `ConnectInternalAsync`/`DisconnectAsync` and the Pusher `OnConnected`/`OnDisconnected` auto-reconnect callbacks — route through `SetConnectionState(bool)` (mirroring `DiscordService`), which publishes `PlatformConnectionChangedEvent` (Platform "Kick", Channel/BotUsername from the manual-connect fields) only on a real transition (tri-state `_publishedConnectionState`: -1 never published, so a first manual disconnect still publishes false as before). `DisconnectAsync` sets `_intentionalDisconnect`, suppressing a racing Pusher reconnect until the next manual connect clears it, so an intentional disconnect cannot flap back to Connected.
 - **Follower-count writes (since #64):** `OnFollowersUpdated` is a non-blocking TryWrite enqueue onto a capacity-1 DropOldest channel drained serially by one background consumer (`FollowerCountWritesLoopAsync`); the count is a gauge, so a still-pending older count is coalesced away when a newer one arrives and the persisted `kick-followercount` always converges to the latest value (never a per-event `Task.Run` racing the row). Write faults are caught and logged by the consumer; `Dispose()` completes the queue and cancels the consumer without waiting for it, and disposes the shutdown CTS (`_followerCountShutdownCts`) the same way (exactly once, on every dispose path) (#156).
 
 ### Event Handler Mappings
@@ -50,7 +51,7 @@ KickLib-based chat service implementing `IKickService`. Manages WebSocket chat c
 | `OnStreamHost` | Host event | Chat message only |
 | `OnUserBanned/Unbanned` | Moderation | Logging only |
 | `OnMessageDeleted` | Message deleted | Logging only |
-| `OnConnected/Disconnected` | Connection | Logging only |
+| `OnConnected/Disconnected` | Connection | `PlatformConnectionChangedEvent` (Connected=true/false) since #529 — see connection-state bullet below |
 
 ## All Files
 | File | Description |

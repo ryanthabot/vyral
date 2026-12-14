@@ -38,8 +38,8 @@ KickLib-based Kick chat integration. Uses the KickLib NuGet package for WebSocke
 | `OnUserBanned` | (logging only) | |
 | `OnUserUnbanned` | (logging only) | |
 | `OnMessageDeleted` | (logging only) | |
-| `OnConnected` | (logging only) | |
-| `OnDisconnected` | (logging only) | |
+| `OnConnected` | `PlatformConnectionChangedEvent` (Connected=true) | Pusher (re)connected — since #529; suppressed after an intentional `DisconnectAsync` until the next manual connect |
+| `OnDisconnected` | `PlatformConnectionChangedEvent` (Connected=false) | Pusher dropped, auto-reconnect pending — since #529, so Chat Hub/Chat/Home do not keep showing a stale Connected |
 
 ### OAuth: KickLibOAuthService
 - **File:** `src/VyralBot.Integrations/Kick/KickLibOAuthService.cs` (~178 lines)
