@@ -279,10 +279,17 @@ public class Issue392DeckServerBroadcastStallTests
         Assert.True(fanOutIndex < 0 || encodeIndex < fanOutIndex,
             $"payload must be encoded before the per-client fan-out: {region}");
 
-        // No unbounded send: CancellationToken.None must not appear, and
-        // each per-client send carries its own bounded timeout.
-        Assert.DoesNotContain("CancellationToken.None", region);
-        Assert.Contains("CancellationTokenSource", region);
+        // No unbounded send (issue #436 shape): the broadcast itself no
+        // longer creates a per-client CTS — that budget covered the
+        // send-lock wait AND the socket send and evicted healthy
+        // clients whose lock queue time consumed it. The broadcast
+        // passes CancellationToken.None and DeckClientConnection.
+        // SendRawAsync imposes the bounded timeout at the socket layer
+        // (fresh budget after lock acquisition; pinned in
+        // Issue402DeckServerBoundedPathsTests.BoundedPaths_SourcePins
+        // and behaviourally in Issue436DeckServerSendLockWaitTests).
+        Assert.Contains("SendRawAsync(segment, CancellationToken.None)", region);
+        Assert.DoesNotContain("new CancellationTokenSource(ClientSocketTimeout)", region);
 
         // The close path at the end of the file is bounded the same way.
         var closeStart = source.IndexOf("public async Task CloseAsync()", StringComparison.Ordinal);
