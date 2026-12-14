@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Primitives;
 using System.Net;
 using System.Net.Sockets;
 
@@ -598,17 +599,21 @@ public class WebServerService : IDisposable
             // Sounds now default to the current profile's data folder (migrated from
             // wwwroot/sounds), so serve /sounds from there first; the wwwroot provider
             // below remains the fallback for files left in the legacy app-global path.
-            var soundsPath = _parentServices
-                .GetService<VyralBot.Core.Services.Audio.ISoundService>()
-                ?.GetSoundsDirectory();
-            if (!string.IsNullOrEmpty(soundsPath) && Directory.Exists(soundsPath))
+            // The root is resolved per request, not captured here (issue #528):
+            // SoundService re-points its sounds directory on every profile switch
+            // (#395 registry seam + ProfileSwitchedEvent), and a PhysicalFileProvider
+            // rooted at the directory resolved at host-build time kept serving the
+            // previous profile's library — 404ing the new profile's sounds — until
+            // the host restarted. The delegating provider below re-reads
+            // ISoundService.GetSoundsDirectory() on each lookup and answers NotFound
+            // when there is no current directory (service absent, or its folder not
+            // created yet), so misses still fall through to the legacy wwwroot
+            // provider exactly as before.
+            _app.UseStaticFiles(new StaticFileOptions
             {
-                _app.UseStaticFiles(new StaticFileOptions
-                {
-                    RequestPath = "/sounds",
-                    FileProvider = new PhysicalFileProvider(soundsPath)
-                });
-            }
+                RequestPath = "/sounds",
+                FileProvider = new CurrentSoundsDirectoryFileProvider(_parentServices)
+            });
 
             _app.UseStaticFiles(new StaticFileOptions
             {
@@ -1499,6 +1504,75 @@ public class WebServerService : IDisposable
             // validates the range up front, but this probe must never
             // throw for an out-of-range port either.
             return false;
+        }
+    }
+
+    // Per-request sounds-root provider (issue #528): delegates every lookup
+    // to a PhysicalFileProvider rooted at the sounds directory that is
+    // current AT LOOKUP TIME, so a profile switch (SoundService re-points
+    // its directory on the #395 registry seam) is followed by the /sounds
+    // surface without restarting the host. All static-file semantics
+    // (content types, range/conditional requests, subpath containment,
+    // NotFound fall-through to the legacy wwwroot provider) stay with
+    // PhysicalFileProvider/UseStaticFiles — this type only picks WHICH
+    // root. One provider is cached per resolved directory under a lock;
+    // a provider replaced by a switch is deliberately not disposed (a
+    // Dispose racing an in-flight request that already captured it could
+    // fault that request's watcher, and profile switches are rare,
+    // user-initiated events — the replaced watcher's FileSystemWatcher
+    // is left to GC finalization, the same no-dispose treatment the
+    // previously captured build-time provider always had).
+    private sealed class CurrentSoundsDirectoryFileProvider : IFileProvider
+    {
+        private readonly IServiceProvider _parentServices;
+        private readonly object _providerLock = new();
+        private string? _providerRoot;
+        private PhysicalFileProvider? _provider;
+
+        public CurrentSoundsDirectoryFileProvider(IServiceProvider parentServices)
+        {
+            _parentServices = parentServices;
+        }
+
+        public IFileInfo GetFileInfo(string subpath)
+        {
+            var provider = ResolveCurrentProvider();
+            return provider?.GetFileInfo(subpath) ?? new NotFoundFileInfo(subpath);
+        }
+
+        public IDirectoryContents GetDirectoryContents(string subpath)
+        {
+            var provider = ResolveCurrentProvider();
+            return provider?.GetDirectoryContents(subpath) ?? new NotFoundDirectoryContents();
+        }
+
+        public IChangeToken Watch(string filter)
+        {
+            var provider = ResolveCurrentProvider();
+            return provider?.Watch(filter) ?? NullChangeToken.Singleton;
+        }
+
+        private PhysicalFileProvider? ResolveCurrentProvider()
+        {
+            var soundsDirectory = _parentServices
+                .GetService<VyralBot.Core.Services.Audio.ISoundService>()
+                ?.GetSoundsDirectory();
+            if (string.IsNullOrEmpty(soundsDirectory) || !Directory.Exists(soundsDirectory))
+            {
+                return null;
+            }
+
+            lock (_providerLock)
+            {
+                if (_provider == null
+                    || !string.Equals(_providerRoot, soundsDirectory, StringComparison.OrdinalIgnoreCase))
+                {
+                    _providerRoot = soundsDirectory;
+                    _provider = new PhysicalFileProvider(soundsDirectory);
+                }
+
+                return _provider;
+            }
         }
     }
 

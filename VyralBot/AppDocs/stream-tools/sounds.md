@@ -22,7 +22,7 @@ Open **Stream Tools → Sounds Management** in the sidebar (also the "Sounds" ca
 
 ### Where your files live (and the automatic migration)
 
-Uploaded sounds are stored in **`<profile data folder>\sounds`** — the profile is the app's user-data boundary, so sounds survive alongside the profile's database and travel with profile exports. On first run after the change, SoundService performs a **one-time best-effort migration**: files from the legacy app-global sounds folder are copied into the profile folder (never overwritten, originals never deleted), and once the profile folder has any sound file it is authoritative — later launches don't re-migrate. The web server serves `/sounds/*` from the profile folder first, with the legacy app-global location kept as a fallback.
+Uploaded sounds are stored in **`<profile data folder>\sounds`** — the profile is the app's user-data boundary, so sounds survive alongside the profile's database and travel with profile exports. On first run after the change, SoundService performs a **one-time best-effort migration**: files from the legacy app-global sounds folder are copied into the profile folder (never overwritten, originals never deleted), and once the profile folder has any sound file it is authoritative — later launches don't re-migrate. The web server serves `/sounds/*` from the current profile's folder first (resolved per request, so switching profiles mid-stream repoints browser sources at the new profile's library with no server restart — issue #528), with the legacy app-global location kept as a fallback.
 
 ### Uploading sounds
 

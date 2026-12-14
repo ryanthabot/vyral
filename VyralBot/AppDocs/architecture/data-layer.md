@@ -43,9 +43,9 @@ There is no connection string swap, no per-call parameter — the swap happens i
 
 ### Schema creation and migration
 
-`DapperDataService.EnsureDatabaseCreatedAsync()` (`DapperDataService.cs:3556+`) creates **50 tables** with `CREATE TABLE IF NOT EXISTS` — Platforms, DiscordBots, Configs, Triggers, Actions, EventLogs, WebServerSettings, WebhookSubscriptions, ChatMessages, ChatEventSettings, AutoReplyRules, EventStatistics, the Currency family (settings, user currency, transactions, rewards, redemptions, linked accounts, streaks, loyalty tiers, game settings, perks, boosts, auctions, auction bids, bank accounts), Giveaways + entries, Polls + votes, UserWatchtime, Variables, Commands, CommandCooldowns, Quotes, Workflows + WorkflowExecutions, moderation tables and more — plus 88 indexes. It runs at startup on the profile-aware service.
+`DapperDataService.EnsureDatabaseCreatedAsync()` (`DapperDataService.cs:3557+`) creates **50 tables** with `CREATE TABLE IF NOT EXISTS` — Platforms, DiscordBots, Configs, Triggers, Actions, EventLogs, WebServerSettings, WebhookSubscriptions, ChatMessages, ChatEventSettings, AutoReplyRules, EventStatistics, the Currency family (settings, user currency, transactions, rewards, redemptions, linked accounts, streaks, loyalty tiers, game settings, perks, boosts, auctions, auction bids, bank accounts), Giveaways + entries, Polls + votes, UserWatchtime, Variables, Commands, CommandCooldowns, Quotes, Workflows + WorkflowExecutions, moderation tables and more — plus 88 indexes. It runs at startup on the profile-aware service.
 
-There is no migration framework. Column additions are handled inline: `pragma_table_info` checks followed by `ALTER TABLE ADD COLUMN` (for example the per-platform chat-enabled flags, `DapperDataService.cs:3600+`). Adding a column means editing this method; there is no version table.
+There is no migration framework. Column additions are handled inline: `pragma_table_info` checks followed by `ALTER TABLE ADD COLUMN` (for example the per-platform chat-enabled flags, `DapperDataService.cs:3601+`). Adding a column means editing this method; there is no version table.
 
 ### What lives where
 
@@ -95,7 +95,7 @@ For the full table-by-table reference see [Database Reference](../reference/data
 | File | Role |
 |---|---|
 | [IDataService.cs](../../src/VyralBot.Data/IDataService.cs) | The facade interface |
-| [DapperDataService.cs](../../src/VyralBot.Data/DapperDataService.cs) | The repository and schema (`EnsureDatabaseCreatedAsync` starts at DapperDataService.cs:3556) |
+| [DapperDataService.cs](../../src/VyralBot.Data/DapperDataService.cs) | The repository and schema (`EnsureDatabaseCreatedAsync` starts at DapperDataService.cs:3557) |
 | [ProfileAwareDataService.cs](../../src/VyralBot.UI/Services/ProfileAwareDataService.cs) | The decorator — short and worth reading in full |
 | [ProfileService.cs](../../src/VyralBot.Core/Services/Profiles/ProfileService.cs) | appdata layout, current-profile file, profile CRUD/switch |
 | [WebServerEntities.cs](../../src/VyralBot.Data/Entities/WebServerEntities.cs) | Example entities (`WebServerSettings`, `WebhookSubscription`) |
