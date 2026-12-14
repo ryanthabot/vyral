@@ -46,6 +46,7 @@ public class Issue466DiscardedCreditFailureTests
             Id = c.Id, GoalId = c.GoalId, ViewerId = c.ViewerId,
             Username = c.Username, Platform = c.Platform,
             CompletedAt = c.CompletedAt, RewardApplied = c.RewardApplied,
+            RewardCreditPending = c.RewardCreditPending,
         };
 
         public ViewerGoalCompletion? StoredCompletion(Guid goalId, string viewerId)

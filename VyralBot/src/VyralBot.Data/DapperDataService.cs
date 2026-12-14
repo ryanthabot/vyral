@@ -1362,15 +1362,16 @@ public class DapperDataService : IDataService
                     Username = @Username,
                     Platform = @Platform,
                     CompletedAt = @CompletedAt,
-                    RewardApplied = @RewardApplied
+                    RewardApplied = @RewardApplied,
+                    RewardCreditPending = @RewardCreditPending
                 WHERE GoalId = @GoalId AND ViewerId = @ViewerId", completion);
         }
         else
         {
             completion.CompletedAt = DateTime.UtcNow;
             await conn.ExecuteAsync(@"
-                INSERT INTO ViewerGoalCompletions (Id, GoalId, ViewerId, Username, Platform, CompletedAt, RewardApplied)
-                VALUES (@Id, @GoalId, @ViewerId, @Username, @Platform, @CompletedAt, @RewardApplied)", completion);
+                INSERT INTO ViewerGoalCompletions (Id, GoalId, ViewerId, Username, Platform, CompletedAt, RewardApplied, RewardCreditPending)
+                VALUES (@Id, @GoalId, @ViewerId, @Username, @Platform, @CompletedAt, @RewardApplied, @RewardCreditPending)", completion);
         }
     }
 
@@ -4091,10 +4092,14 @@ public class DapperDataService : IDataService
                 Platform TEXT NOT NULL,
                 CompletedAt TEXT NOT NULL,
                 RewardApplied INTEGER NOT NULL DEFAULT 0,
+                RewardCreditPending INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(GoalId, ViewerId)
             );
             CREATE INDEX IF NOT EXISTS IX_ViewerGoalCompletions_GoalId ON ViewerGoalCompletions(GoalId);
         ");
+
+        // Issue #518: durable write-ahead pending-credit marker on existing databases.
+        await AddColumnIfNotExistsAsync(conn, "ViewerGoalCompletions", "RewardCreditPending", "INTEGER NOT NULL DEFAULT 0");
 
         // Create ViewerStreaks table for attendance tracking
         await conn.ExecuteAsync(@"
