@@ -12,9 +12,8 @@ namespace VyralBot.UI.Tests;
 ///
 ///  1. No stale references to the deleted WebView2EnvironmentManager remain
 ///     in live docs, the historical docs that were scrubbed, or the
-///     tools/context-db seed script. (The frozen _backup_before_fixes
-///     snapshot and WebView2PrewarmRegressionTests deliberately keep the
-///     name and are out of scope here.)
+///     tools/context-db seed script. (WebView2PrewarmRegressionTests
+///     deliberately keeps the name and is out of scope here.)
 ///  2. discord-bot-runtime.md describes publishing via the
 ///     SafePublishAsync helper (#60), not inline PublishAsync calls.
 ///  3. No stray '&lt;' characters at line starts in flow-editor-canvas.md /
