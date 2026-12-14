@@ -14,8 +14,18 @@ public class ProfileAwareDataService : IDataService
 {
     private readonly IProfileService _profileService;
     private readonly ILogger<DapperDataService> _logger;
-    private DapperDataService? _currentService;
-    private string? _currentProfileName;
+
+    // Issue #434: the (profile name, service) pair is published as ONE volatile
+    // snapshot, installed under _sync only after the new service is fully
+    // constructed. No thread can observe name B with profile A's service (nor
+    // a name whose service has not been built yet): the fast path returns the
+    // snapshot only on an exact name match, and any mismatch takes _sync,
+    // where the profile name is re-resolved and a matching service is built
+    // and published before returning.
+    private readonly object _sync = new();
+    private volatile CurrentService? _snapshot;
+
+    private sealed record CurrentService(string ProfileName, DapperDataService Service);
 
     public ProfileAwareDataService(IProfileService profileService, ILogger<DapperDataService> logger)
     {
@@ -25,24 +35,48 @@ public class ProfileAwareDataService : IDataService
 
     private DapperDataService GetCurrentService()
     {
-        var profileName = _profileService.GetCurrentProfileName() ?? "temp";
-
-        // If profile changed, recreate the service with new database path
-        if (_currentService == null || _currentProfileName != profileName)
+        while (true)
         {
-            _currentProfileName = profileName;
+            var profileName = _profileService.GetCurrentProfileName() ?? "temp";
 
-            var profileDataPath = _profileService.GetProfileDataPath(profileName);
-            Directory.CreateDirectory(profileDataPath);
+            // Fast path: lock-free, and only an exact (name, service) pair match.
+            var snapshot = _snapshot;
+            if (snapshot != null && snapshot.ProfileName == profileName)
+                return snapshot.Service;
 
-            var dbPath = Path.Combine(profileDataPath, "vyralbot.db");
-            var connectionString = $"Data Source={dbPath}";
+            lock (_sync)
+            {
+                // Re-resolve under the lock: the profile may have changed while
+                // this thread was waiting, and another thread may already have
+                // published the service for the now-current profile.
+                profileName = _profileService.GetCurrentProfileName() ?? "temp";
+                snapshot = _snapshot;
+                if (snapshot != null && snapshot.ProfileName == profileName)
+                    return snapshot.Service;
 
-            _logger.LogInformation("Switching to database for profile: {ProfileName} at {DbPath}", profileName, dbPath);
-            _currentService = new DapperDataService(connectionString, _logger);
+                // Construct the new service completely BEFORE publishing
+                // anything, so the name is never visible ahead of its service.
+                var profileDataPath = _profileService.GetProfileDataPath(profileName);
+                Directory.CreateDirectory(profileDataPath);
+
+                var dbPath = Path.Combine(profileDataPath, "vyralbot.db");
+                var connectionString = $"Data Source={dbPath}";
+                var service = new DapperDataService(connectionString, _logger);
+
+                _logger.LogInformation("Switching to database for profile: {ProfileName} at {DbPath}", profileName, dbPath);
+
+                // Publish only if this profile is still current; if the profile
+                // changed during construction, discard the stale service and
+                // resolve the new profile instead of caching the wrong pair.
+                if ((_profileService.GetCurrentProfileName() ?? "temp") == profileName)
+                {
+                    _snapshot = new CurrentService(profileName, service);
+                    return service;
+                }
+            }
+            // Profile changed during construction: loop and resolve the
+            // now-current profile (its service is never the stale one above).
         }
-
-        return _currentService;
     }
 
     /// <summary>
@@ -50,15 +84,22 @@ public class ProfileAwareDataService : IDataService
     /// </summary>
     public void ClearConnection()
     {
-        _currentService = null;
-        _currentProfileName = null;
+        // Same discipline as GetCurrentService (#434): clearing happens under
+        // _sync, so a repoint paused mid-construction cannot republish a stale
+        // (name, service) pair after the cache was cleared — it either
+        // publishes before the clear (and is then nulled here) or constructs
+        // after it (with pools already cleared).
+        lock (_sync)
+        {
+            _snapshot = null;
 
-        // Force close all SQLite connection pools to release file locks
-        SqliteConnection.ClearAllPools();
+            // Force close all SQLite connection pools to release file locks
+            SqliteConnection.ClearAllPools();
 
-        // Force garbage collection to release any remaining handles
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
+            // Force garbage collection to release any remaining handles
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
 
         _logger.LogInformation("Cleared database connection cache and SQLite pools");
     }

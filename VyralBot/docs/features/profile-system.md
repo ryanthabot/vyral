@@ -107,7 +107,9 @@ above; the ProfileSwitchedEvent subscriptions remain belt-and-braces):
   registry seam, issue #395)
       ↓
 ProfileAwareDataService.GetCurrentService() detects profile change
-  → Creates new DapperDataService with new DB path
+  → Creates new DapperDataService with new DB path, then publishes the
+    (name, service) pair as one volatile snapshot under a lock (issue #434:
+    never the new name paired with the previous profile's service)
       ↓
 All data operations now use new profile's database
 ```

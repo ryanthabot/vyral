@@ -33,13 +33,13 @@ Related pages: [Profiles](../getting-started/profiles.md) for the user-facing mo
 
 1. Ask `IProfileService.GetCurrentProfileName()` (reads `appdata/current_profile.txt`).
 2. If no profile is selected, fall back to the literal profile name `"temp"` — this is why an `appdata/profiles/temp/data/vyralbot.db` appears on disk after running without a profile.
-3. If the resolved name differs from the cached one, build a fresh `DapperDataService` pointed at `appdata/profiles/<Name>/data/vyralbot.db` (creating the directory).
+3. If the resolved name differs from the cached one, build a fresh `DapperDataService` pointed at `appdata/profiles/<Name>/data/vyralbot.db` (creating the directory) and publish the (name, service) pair as one volatile snapshot under a lock — the new service is fully constructed before anything is published, so no thread can observe the new name paired with the previous profile's service (issue #434).
 
 There is no connection string swap, no per-call parameter — the swap happens implicitly because *every* call re-checks the profile name. Profile switching therefore "just works" for the database, whatever code does the reading.
 
 ### `ClearConnection` — deleting a profile's database
 
-`ClearConnection()` (`ProfileAwareDataService.cs:48-64`) exists for one purpose: releasing SQLite's file locks so a profile directory can be deleted. It nulls the cached service, calls `SqliteConnection.ClearAllPools()`, and forces `GC.Collect()` + `WaitForPendingFinalizers()`. The Settings page's delete flow calls it, waits 200 ms, GCs again, and only then recursively deletes the directory.
+`ClearConnection()` (`ProfileAwareDataService.cs:85`) exists for one purpose: releasing SQLite's file locks so a profile directory can be deleted. Under the same lock as the repoint above, it nulls the cached snapshot, calls `SqliteConnection.ClearAllPools()`, and forces `GC.Collect()` + `WaitForPendingFinalizers()` — so an in-flight repoint cannot republish a stale pair after the clear. The Settings page's delete flow calls it, waits 200 ms, GCs again, and only then recursively deletes the directory.
 
 ### Schema creation and migration
 

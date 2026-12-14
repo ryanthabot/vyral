@@ -63,7 +63,9 @@ SQLite-based data access layer using Dapper ORM. `IDataService` defines 80+ meth
 - **Class:** `ProfileAwareDataService : IDataService`
 - **Constructor:** `IProfileService`, `ILogger<DapperDataService>`
 - **Pattern:** All IDataService methods delegate to `GetCurrentService()` which returns a DapperDataService pointed at `profiles/{currentProfile}/data/vyralbot.db`
-- **`ClearConnection()`** — disposes current service, clears SQLite pool, forces GC
+- **Atomic repoint (issue #434):** the (profile name, service) pair lives in a single `volatile` snapshot record, published under one lock only after the new `DapperDataService` is fully constructed (and only if that profile is still current). The lock-free fast path returns the snapshot only on an exact name match, so no thread can ever observe the new profile's name paired with the previous profile's service. `ClearConnection()` nulls the snapshot under the same lock.
+- **`ClearConnection()`** — nulls the cached snapshot (under the repoint lock), clears SQLite pool, forces GC
+- **Tests:** `tests/VyralBot.UI.Tests/ProfileAwareDataServiceTornRepoint434Tests.cs` (gated torn-repoint reproducer + ClearConnection lock pin)
 
 ## Architecture
 ```
