@@ -39,6 +39,22 @@ public class CurrencyService : ICurrencyService
     // or wholly after (and its in-lock check fails). Leaf lock only: never
     // held across an await or an external call.
     private readonly object _profileCacheLock = new();
+    // Issue #424 single-flight load gates: on a cold/TTL-expired/
+    // post-switch miss, every concurrent caller used to issue its own
+    // SQLite read (and its own default-create save for settings). The
+    // first caller now loads while the rest wait on the gate, then
+    // double-check the cache (and re-capture the generation) inside the
+    // gate — the generation check+write stays atomic under
+    // _profileCacheLock above (issues #395/#413 unchanged). Each gate is
+    // held only across its own data-service read(s): loads never nest
+    // (settings load never reads the unified config and vice versa —
+    // callers sequence GetSettings before ResolveUnifiedTarget), and
+    // profile invalidation never takes a gate (it bumps+clears under
+    // _profileCacheLock only), so a switch can never deadlock a loader:
+    // the in-flight fill simply observes the generation change, loops,
+    // and re-reads against the new profile while still holding the gate.
+    private readonly SemaphoreSlim _settingsLoadGate = new(1, 1);
+    private readonly SemaphoreSlim _unifiedConfigLoadGate = new(1, 1);
     private readonly Func<DateTime> _utcNow;
 
     // Issue #91: the generic chat handler calls AwardChatActivityAsync and
@@ -135,68 +151,96 @@ public class CurrencyService : ICurrencyService
         }
     }
 
+    // Cache-hit probe under the lock (issue #413): generation capture
+    // and the cached-field reads are atomic w.r.t. the bump+clear, so a
+    // hit can never serve the previous profile. Returns the cached
+    // settings on a fresh hit, else null (generation still captured).
+    private CurrencySetting? TryGetCachedSettings(out long generation)
+    {
+        lock (_profileCacheLock)
+        {
+            generation = Volatile.Read(ref _profileCacheGeneration);
+            var cached = _cachedSettings;
+            if (cached != null && DateTime.UtcNow - _settingsCacheTime < _settingsCacheDuration)
+            {
+                return cached;
+            }
+        }
+
+        return null;
+    }
+
     public async Task<CurrencySetting?> GetSettingsAsync()
     {
-        while (true)
+        // Fast path (no gate when the cache is warm).
+        if (TryGetCachedSettings(out _) is { } warmed)
         {
-            // Cache-hit probe under the lock (issue #413): generation
-            // capture and the cached-field reads are atomic w.r.t. the
-            // bump+clear, so a hit can never serve the previous profile.
-            long generation;
-            CurrencySetting? cachedHit = null;
-            lock (_profileCacheLock)
+            return warmed;
+        }
+
+        // Single-flight load (issue #424): exactly one caller performs
+        // the SQLite read (and any default-create save) per miss epoch;
+        // concurrent callers wait here, then double-check the cache
+        // inside the gate and serve the fill without touching SQLite.
+        await _settingsLoadGate.WaitAsync();
+        try
+        {
+            while (true)
             {
-                generation = Volatile.Read(ref _profileCacheGeneration);
-                var cached = _cachedSettings;
-                if (cached != null && DateTime.UtcNow - _settingsCacheTime < _settingsCacheDuration)
+                // Double-check inside the gate, capturing the generation
+                // fresh: a waiter queued across a profile switch probes
+                // the NEW profile's (empty) cache instead of serving or
+                // discarding against the stale generation captured
+                // before the wait.
+                if (TryGetCachedSettings(out var generation) is { } cachedHit)
                 {
-                    cachedHit = cached;
+                    return cachedHit;
                 }
-            }
 
-            if (cachedHit != null)
-            {
-                return cachedHit;
-            }
+                var fetched = await _dataService.GetCurrencySettingsAsync();
 
-            var fetched = await _dataService.GetCurrencySettingsAsync();
+                // Issue #395: a profile switch landed while this read was in
+                // flight; its row belongs to the previous profile. Discard
+                // and re-read against the new profile instead of caching it.
+                if (Volatile.Read(ref _profileCacheGeneration) != generation)
+                    continue;
 
-            // Issue #395: a profile switch landed while this read was in
-            // flight; its row belongs to the previous profile. Discard
-            // and re-read against the new profile instead of caching it.
-            if (Volatile.Read(ref _profileCacheGeneration) != generation)
-                continue;
-
-            // If no settings exist, create defaults
-            if (fetched == null)
-            {
-                fetched = new CurrencySetting
+                // If no settings exist, create defaults — under the gate,
+                // so the default-create save also happens exactly once.
+                if (fetched == null)
                 {
-                    CurrencyName = "Points",
-                    CurrencySymbol = "⭐"
-                };
-                await _dataService.SaveCurrencySettingsAsync(fetched);
-            }
-
-            // Issue #413: re-check the generation and write atomically
-            // under _profileCacheLock — a switch landing between the
-            // checks above and this write must not leave the stale row
-            // cached under the new profile.
-            bool stale;
-            lock (_profileCacheLock)
-            {
-                stale = Volatile.Read(ref _profileCacheGeneration) != generation;
-                if (!stale)
-                {
-                    _cachedSettings = fetched;
-                    _settingsCacheTime = DateTime.UtcNow;
+                    fetched = new CurrencySetting
+                    {
+                        CurrencyName = "Points",
+                        CurrencySymbol = "⭐"
+                    };
+                    await _dataService.SaveCurrencySettingsAsync(fetched);
                 }
+
+                // Issue #413: re-check the generation and write atomically
+                // under _profileCacheLock — a switch landing between the
+                // checks above and this write must not leave the stale row
+                // cached under the new profile.
+                bool stale;
+                lock (_profileCacheLock)
+                {
+                    stale = Volatile.Read(ref _profileCacheGeneration) != generation;
+                    if (!stale)
+                    {
+                        _cachedSettings = fetched;
+                        _settingsCacheTime = DateTime.UtcNow;
+                    }
+                }
+
+                if (stale)
+                    continue;
+
+                return fetched;
             }
-
-            if (stale)
-                continue;
-
-            return fetched;
+        }
+        finally
+        {
+            _settingsLoadGate.Release();
         }
     }
 
@@ -274,48 +318,66 @@ public class CurrencyService : ICurrencyService
     private static readonly long UnifiedCacheSweepIntervalTicks = TimeSpan.FromMinutes(1).Ticks;
     private static long _nextUnifiedCacheSweepTicksUtc;
 
+    // Unified-config cache probe under the lock (issues #413/#424):
+    // generation capture and the cached-value reads are atomic w.r.t.
+    // the bump+clear. Returns true on a fresh hit (value in
+    // <paramref name="enabled"/>), else false (generation still captured).
+    private bool TryGetUnifiedConfigCached(out long generation, out bool enabled)
+    {
+        lock (_profileCacheLock)
+        {
+            generation = Volatile.Read(ref _profileCacheGeneration);
+            enabled = _unifiedConfigEnabled;
+            return DateTime.UtcNow - _unifiedConfigCheckedAtUtc < UnifiedConfigCacheTtl;
+        }
+    }
+
     private async Task<bool> IsUnifiedBalancesEnabledAsync()
     {
-        while (true)
+        // Fast path (no gate when the config cache is warm).
+        if (TryGetUnifiedConfigCached(out _, out var warmed))
         {
-            long generation;
-            bool hit = false;
-            bool hitValue = true;
-            lock (_profileCacheLock)
+            return warmed;
+        }
+
+        // Single-flight load (issue #424), same shape as the settings
+        // load: one SQLite config read per miss epoch; waiters
+        // double-check inside the gate with a fresh generation.
+        await _unifiedConfigLoadGate.WaitAsync();
+        try
+        {
+            while (true)
             {
-                generation = Volatile.Read(ref _profileCacheGeneration);
-                if (DateTime.UtcNow - _unifiedConfigCheckedAtUtc < UnifiedConfigCacheTtl)
+                if (TryGetUnifiedConfigCached(out var generation, out var hitValue))
                 {
-                    hit = true;
-                    hitValue = _unifiedConfigEnabled;
+                    return hitValue;
                 }
-            }
 
-            if (hit)
-            {
-                return hitValue;
-            }
+                var raw = await _dataService.GetConfigValueAsync("Linking.UnifiedBalances");
+                var enabled = raw == null || !bool.TryParse(raw, out var parsed) || parsed;
 
-            var raw = await _dataService.GetConfigValueAsync("Linking.UnifiedBalances");
-            var enabled = raw == null || !bool.TryParse(raw, out var parsed) || parsed;
-
-            // Issue #395 + #413: discard a pre-switch answer, and make the
-            // generation check+write atomic under _profileCacheLock.
-            bool stale;
-            lock (_profileCacheLock)
-            {
-                stale = Volatile.Read(ref _profileCacheGeneration) != generation;
-                if (!stale)
+                // Issue #395 + #413: discard a pre-switch answer, and make the
+                // generation check+write atomic under _profileCacheLock.
+                bool stale;
+                lock (_profileCacheLock)
                 {
-                    _unifiedConfigEnabled = enabled;
-                    _unifiedConfigCheckedAtUtc = DateTime.UtcNow;
+                    stale = Volatile.Read(ref _profileCacheGeneration) != generation;
+                    if (!stale)
+                    {
+                        _unifiedConfigEnabled = enabled;
+                        _unifiedConfigCheckedAtUtc = DateTime.UtcNow;
+                    }
                 }
+
+                if (stale)
+                    continue;
+
+                return enabled;
             }
-
-            if (stale)
-                continue;
-
-            return enabled;
+        }
+        finally
+        {
+            _unifiedConfigLoadGate.Release();
         }
     }
 

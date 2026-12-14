@@ -389,7 +389,8 @@ public class Issue433WebServerDisposeAppBoundedThrowingLoggerTests
                 "ReapPendingHostDisposalAsync", BindingFlags.NonPublic | BindingFlags.Instance)
             ?? throw new InvalidOperationException(
                 "ReapPendingHostDisposalAsync moved — update the #433 tests");
-        return (Task<bool>)method.Invoke(server, null)!;
+        // Post-#424 signature: ReapPendingHostDisposalAsync(int? onlyPort = null, long? teardownDeadline = null) — reap-all, fresh bound.
+        return (Task<bool>)method.Invoke(server, new object?[] { null, null })!;
     }
 
     private static IDictionary PendingDisposals(WebServerService server)

@@ -70,8 +70,9 @@ public class WebServerService : IDisposable
     // start) on port B — the former single global slot lost A's
     // tracking the moment B timed out too. The next lifecycle call
     // under the gate (Stop/Start) also retries awaiting the tracked
-    // tasks with a fresh bound and reaps them when they complete
-    // (issue #372, ReapPendingHostDisposalAsync).
+    // tasks (Stop: reap-all within its shared teardown deadline;
+    // Start: only the requested explicit port — issue #424) and reaps
+    // them when they complete (issue #372, ReapPendingHostDisposalAsync).
     private readonly Dictionary<int, Task> _pendingDisposals = new();
     // Shutdown signal (issue #396; per-start and also completed by a
     // public StopAsync since issue #409): Dispose completes this FIRST
@@ -237,19 +238,27 @@ public class WebServerService : IDisposable
     // Retry/reap of the tracked pending disposals at the top of the next
     // lifecycle call (issue #372, on the #366/#377 per-port pending
     // slots): awaits the SAME abandoned tasks (the underlying disposals
-    // were never cancelled by their first bounds — only the waits were)
-    // under one fresh 5s bound for the whole snapshot. Returns false
-    // only on timeout, keeping the entries tracked for a later retry
-    // (the track-time continuations
+    // were never cancelled by their first bounds — only the waits were).
+    // Issue #424: the bound is no longer a fresh 5s per call site.
+    // StopAsyncCore passes the stop's shared monotonic teardown deadline
+    // (so reap + run-wait + disposal share ONE budget under the gate,
+    // mirroring issue #396), and StartAsyncCore passes onlyPort = the
+    // requested explicit port (port 0 keeps reap-all, since any bound
+    // port could be the ephemeral predecessor) so a hung disposal on an
+    // unrelated port no longer delays a start that refusal would never
+    // judge on that port. Returns false only on timeout, keeping the
+    // entries tracked for a later retry (the track-time continuations
     // still reap/log each whenever it eventually completes, and
     // StartAsync's per-port refusal then applies to whichever port is
     // still pending).
-    private async Task<bool> ReapPendingHostDisposalAsync()
+    private async Task<bool> ReapPendingHostDisposalAsync(int? onlyPort = null, long? teardownDeadline = null)
     {
         List<(int Port, Task Pending)> snapshot;
         lock (_stateLock)
         {
-            snapshot = _pendingDisposals.Select(entry => (entry.Key, entry.Value)).ToList();
+            snapshot = _pendingDisposals
+                .Where(entry => onlyPort is null || entry.Key == onlyPort.Value)
+                .Select(entry => (entry.Key, entry.Value)).ToList();
         }
 
         if (snapshot.Count == 0)
@@ -257,10 +266,13 @@ public class WebServerService : IDisposable
             return true;
         }
 
+        var bound = teardownDeadline is { } deadline
+            ? RemainingTeardownBudget(deadline)
+            : TimeSpan.FromSeconds(5);
         try
         {
             await Task.WhenAll(snapshot.Select(entry => entry.Pending))
-                .WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                .WaitAsync(bound).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
@@ -377,10 +389,12 @@ public class WebServerService : IDisposable
         // longer applies and the port probe sees the released listener.
         // Reap first, refuse second — the retry makes a settled-by-now
         // disposal honestly startable instead of refused on a stale
-        // pending entry. (One shared bound for all tracked ports: a
-        // still-hung entry on another port costs this start that bound,
-        // then the per-port refusal below judges only this port.)
-        await ReapPendingHostDisposalAsync().ConfigureAwait(false);
+        // pending entry. (Issue #424: reap only the requested explicit
+        // port — refusal below judges only that port, so a still-hung
+        // entry on another port must not cost this start its bound.
+        // Port 0 keeps reap-all: the bound predecessor's port is an
+        // ephemeral value no explicit port matches ahead of binding.)
+        await ReapPendingHostDisposalAsync(onlyPort: port == 0 ? null : port).ConfigureAwait(false);
 
         // Pending-disposal refusal (issue #366, bugs-3; per-port, bound-port
         // keyed since issue #377): a previous generation's timed-out host
@@ -1127,13 +1141,21 @@ public class WebServerService : IDisposable
 
     private async Task StopAsyncCore()
     {
+        // One total teardown budget for the whole stop (issues #396/#424):
+        // created BEFORE the reap so the reap, the run-task wait and the
+        // host disposal below all share this single monotonic deadline
+        // instead of the reap spending a fresh bound ahead of it
+        // (5s reap + 5s teardown = ~10s under the gate before #424).
+        var teardownDeadline = NewTeardownDeadline();
+
         // Retry/reap a pending disposal left by an earlier timed-out
         // teardown (issue #372) BEFORE the nothing-to-tear-down bail
         // below: that bail is exactly where a cleared-fields stop would
         // otherwise skip the reap forever. Runs under the gate like
-        // every lifecycle step here; its own 5s bound keeps a still-hung
-        // disposal from re-blocking the gate.
-        await ReapPendingHostDisposalAsync().ConfigureAwait(false);
+        // every lifecycle step here; bounding it by the shared deadline
+        // keeps a still-hung disposal from re-blocking the gate beyond
+        // the stop's one budget.
+        await ReapPendingHostDisposalAsync(teardownDeadline: teardownDeadline).ConfigureAwait(false);
 
         // Capture this generation's handles up front (issue #311) and act
         // only on them: every await below is a point where the shared
@@ -1168,12 +1190,12 @@ public class WebServerService : IDisposable
             // deadlocks (Host.StopAsync is not re-entrant).
             try { cts?.Cancel(); } catch { }
 
-            // One total teardown budget (issue #396): the run-task wait and
-            // the host disposal below share this single deadline instead of
-            // stacking two 5s bounds sequentially under the gate (~10s),
-            // even though a timed-out disposal can be abandoned safely to
-            // the pending-disposal machinery (issue #366).
-            var teardownDeadline = NewTeardownDeadline();
+            // The run-task wait and the host disposal below share the
+            // stop's single teardown deadline created at the top of this
+            // method (issues #396/#424 — reap included): one budget under
+            // the gate instead of stacked per-phase bounds, even though a
+            // timed-out disposal can be abandoned safely to the
+            // pending-disposal machinery (issue #366).
 
             // Wait for RunAsync to finish its internal shutdown
             if (runTask != null)
