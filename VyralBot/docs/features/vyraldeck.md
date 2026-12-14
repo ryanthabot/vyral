@@ -113,7 +113,7 @@ message the desktop status line / mobile app can show.
 | Chat (1) | `ChatSend` (p1=message, p2=twitch/kick/youtube, default twitch) |
 | Twitch (8) | `TwitchClip`, `TwitchMarker` (p1=description), `TwitchRaid` (p1=channel), `TwitchStopRaid`, `TwitchClearChat`, `TwitchEmoteOnlyToggle`, `TwitchFollowerOnlyToggle`, `TwitchShieldToggle` (toggles read current chat settings then flip) |
 | Kick (4) | `KickClearChat`, `KickEmoteOnly`, `KickFollowerOnly`, `KickSlowMode` (p2=on/off) |
-| Audio (2) | `SoundPlay` (p1=file, p2=volume 0.0–1.0 clamped), `AlertShow` (p1=title, p2=message) |
+| Audio (2) | `SoundPlay` (p1=file, p2=volume 0.0–1.0 clamped; fails honestly when the file is missing/invalid or nothing played — both sound outputs off / no audio output), `AlertShow` (p1=title, p2=message; fails when the alert is not accepted, via `TryShowAlertAsync`) |
 | Automation (1) | `WorkflowRun` (p1=workflow name or id; runs via `WorkflowRuntime`, Platform="StreamDeck") |
 | Smart home (2) | `LightsFlash` (p1=hex color, p2=times 1–10 default 3), `LightsPower` (p2=on/off) |
 | Advanced (1) | `UriLaunch` (p1=uri) |

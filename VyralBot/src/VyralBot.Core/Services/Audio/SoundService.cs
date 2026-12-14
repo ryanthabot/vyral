@@ -327,29 +327,41 @@ public class SoundService : ISoundService
         }
     }
 
-    public async Task PlaySoundFileAsync(string soundFile, float volume = 1.0f)
+    public async Task<bool> PlaySoundFileAsync(string soundFile, float volume = 1.0f)
     {
+        // True once the sound has been dispatched to at least one enabled
+        // output. Reported to callers that need an honest result (deck
+        // buttons, workflow nodes); fire-and-forget callers ignore it.
+        // Never throws — failures log and come back as false (#459).
+        var played = false;
         try
         {
             var filePath = ResolveSoundPath(soundFile);
             if (filePath is null)
             {
                 _logger.LogWarning("Rejected invalid sound file name: {SoundFile}", soundFile);
-                return;
+                return false;
             }
 
             if (!File.Exists(filePath))
             {
                 _logger.LogWarning("Sound file not found: {SoundFile}", soundFile);
-                return;
+                return false;
             }
 
             var settings = await GetAudioSettingsAsync();
+
+            if (!settings.StreamerSoundsEnabled && !settings.StreamSoundsEnabled)
+            {
+                _logger.LogDebug("All sounds disabled - skipping playback of {SoundFile}", soundFile);
+                return false;
+            }
 
             // Play locally for streamer
             if (settings.StreamerSoundsEnabled)
             {
                 _ = Task.Run(() => PlayLocalSoundAsync(filePath, volume));
+                played = true;
             }
 
             // Send to browser source for stream
@@ -375,6 +387,7 @@ public class SoundService : ISoundService
                 if (broadcastAsync != null)
                 {
                     await broadcastAsync(json);
+                    played = true;
                 }
                 else
                 {
@@ -382,12 +395,18 @@ public class SoundService : ISoundService
                 }
             }
 
-            _logger.LogDebug("🔊 Played sound: {SoundFile} (Volume: {Volume}, Streamer: {Streamer}, Stream: {Stream})",
-                soundFile, volume, settings.StreamerSoundsEnabled, settings.StreamSoundsEnabled);
+            if (played)
+            {
+                _logger.LogDebug("🔊 Played sound: {SoundFile} (Volume: {Volume}, Streamer: {Streamer}, Stream: {Stream})",
+                    soundFile, volume, settings.StreamerSoundsEnabled, settings.StreamSoundsEnabled);
+            }
+
+            return played;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error playing sound file: {SoundFile}", soundFile);
+            return played;
         }
     }
 

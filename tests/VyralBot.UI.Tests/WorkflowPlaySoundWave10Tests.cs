@@ -158,11 +158,36 @@ public class WorkflowPlaySoundWave10Tests
         Assert.Equal("subscribe.wav", soundNode.Config["SoundName"]);
     }
 
+    [Fact]
+    public async Task Wave10_PlaySoundNode_Fails_WhenNothingPlayed()
+    {
+        // #459: an existing file whose playback dispatched nowhere (both
+        // sound outputs off / no broadcaster) must fail the node, not
+        // report success.
+        var (provider, sounds) = Harness();
+        await using var lease = provider;
+        sounds.Existing.Add("subscribe.wav");
+        sounds.PlayResult = false;
+        var ctx = new ExecutionContext(provider);
+
+        var result = await new PlaySoundNode().ExecuteAsync(
+            Node("play_sound", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["SoundName"] = "subscribe.wav"
+            }), ctx);
+
+        Assert.False(result.Succeeded);
+        Assert.Single(sounds.Plays); // playback was attempted, but reported as not played
+    }
+
     /// <summary>In-memory ISoundService: records plays, membership-driven file existence.</summary>
     private sealed class FakeSoundService : ISoundService
     {
         public List<(string Name, float Volume)> Plays { get; } = new();
         public HashSet<string> Existing { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>What PlaySoundFileAsync reports (false = nothing played anywhere).</summary>
+        public bool PlayResult { get; set; } = true;
 
         public Task<List<string>> GetSoundFilesAsync() =>
             Task.FromResult(Existing.OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList());
@@ -176,10 +201,10 @@ public class WorkflowPlaySoundWave10Tests
         public Task PlayEventSoundAsync(string eventType, string platform) =>
             throw new NotSupportedException("not used by play_sound tests");
 
-        public Task PlaySoundFileAsync(string soundFile, float volume = 1.0f)
+        public Task<bool> PlaySoundFileAsync(string soundFile, float volume = 1.0f)
         {
             Plays.Add((soundFile, volume));
-            return Task.CompletedTask;
+            return Task.FromResult(PlayResult);
         }
 
         public bool SoundFileExists(string fileName) => Existing.Contains(fileName);
