@@ -19,13 +19,15 @@ namespace VyralBot.Integrations.Lights;
 /// propagate <see cref="OperationCanceledException"/> from that token
 /// instead of returning a failure string (an HttpClient timeout, whose
 /// token is not cancelled, still collapses to the generic failure string).
-/// The error-body read additionally carries its own 5s deadline linked
-/// with the caller's token (issue #372, mirroring the Hue whole-body
-/// deadline from #351): deck/chat callers pass
+/// One linked 5s deadline CTS per request covers send + error-body
+/// read (issue #440, mirroring Hue's #424 shape; the read-side bound
+/// itself is from #372/#351): deck/chat callers pass
 /// <see cref="CancellationToken.None"/>, and the HttpClient timeout does
 /// not cover a <c>ResponseHeadersRead</c> body read, so without it a
 /// drip-fed error body would hold the call — and, through
 /// <c>LightsManager</c>, the shared one-effect lock — indefinitely.
+/// The deadline is NOT restarted for the body read, so headers arriving
+/// near the bound plus a trickling body cannot stack a second window.
 /// <see cref="GetLightsAsync"/> has no discovery endpoint and returns an
 /// empty list.
 /// </summary>
@@ -63,16 +65,36 @@ public sealed class WebhookLightsClient(
     private const int MaxErrorBodyBytes = MaxErrorBodyChars * 4;
 
     /// <summary>
-    /// Whole-read deadline for the bounded error-body read (issue #372):
-    /// mirrors the 5s HttpClient timeout and Hue's
-    /// <c>ResponseBodyReadTimeout</c> (#351) so a headers-first response
-    /// cannot trickle its error body forever — including when deck/chat
-    /// callers pass <see cref="CancellationToken.None"/> and
-    /// <c>LightsManager</c> holds the shared effect lock across this call.
-    /// Expiry surfaces as the numeric status alone (the generic catch in
-    /// <see cref="ReadErrorBodyAsync"/>), never as caller cancellation.
+    /// Per-request deadline covering BOTH the send (headers) and the
+    /// bounded error-body read (issues #372/#351 for the read-side bound,
+    /// #440 mirroring Hue's #424 <c>ResponseBodyReadTimeout</c>): one
+    /// linked CTS per request (<see cref="CreateRequestDeadlineCts"/>)
+    /// applied ONCE at request start, so a webhook that answers headers
+    /// at 4.9s and then trickles its error body cannot stack a fresh
+    /// body window on top of the send window (~10s/request before #440).
+    /// Covers callers passing <see cref="CancellationToken.None"/> while
+    /// <c>LightsManager</c> holds the shared effect lock. Expiry during
+    /// the body read surfaces as the numeric status alone (the generic
+    /// catch in <see cref="ReadErrorBodyAsync"/>), never as caller
+    /// cancellation; expiry during the send collapses through the
+    /// callers' generic transport-failure string.
     /// </summary>
-    private static readonly TimeSpan ErrorBodyReadTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan RequestDeadlineTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The one deadline CTS for a single webhook request (issue #440,
+    /// mirroring Hue's <c>CreateRequestDeadlineCts</c> from #424):
+    /// linked to the caller's token with
+    /// <see cref="RequestDeadlineTimeout"/> applied ONCE, at request
+    /// start. The same token drives the send and the error-body read.
+    /// Callers dispose it when the request (send + body) is done.
+    /// </summary>
+    private static CancellationTokenSource CreateRequestDeadlineCts(CancellationToken ct)
+    {
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(RequestDeadlineTimeout);
+        return deadline;
+    }
 
     // Fail fast against an unreachable endpoint (default HttpClient timeout is 100s).
     private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
@@ -169,12 +191,17 @@ public sealed class WebhookLightsClient(
         };
         if (!string.IsNullOrWhiteSpace(token))
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        // One per-request deadline for send + body (issue #440): the
+        // same linked token drives the send and the error-body read, so
+        // the total wait is one 5s window — never the send window plus
+        // a fresh body window stacked on top of it.
+        using var deadlineCts = CreateRequestDeadlineCts(ct);
         // ResponseHeadersRead is load-bearing for the bounded error-body
         // read (issue #270): the default ResponseContentRead buffers the
         // ENTIRE response body into memory inside SendAsync (LoadIntoBuffer)
         // before control returns here, which would reintroduce the unbounded
         // read the cap in ReadErrorBodyAsync exists to prevent.
-        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadlineCts.Token)
             .ConfigureAwait(false);
         if (response.IsSuccessStatusCode) return;
 
@@ -183,13 +210,24 @@ public sealed class WebhookLightsClient(
         // webhook analog of Hue's error-in-200 descriptions). The
         // server-supplied reason phrase is never read — it is free text
         // a hostile/buggy endpoint controls outright.
-        var body = await ReadErrorBodyAsync(response, ct).ConfigureAwait(false);
+        var body = await ReadErrorBodyAsync(response, deadlineCts.Token, ct).ConfigureAwait(false);
         throw new WebhookEndpointException(
             (int)response.StatusCode,
             LightsFailureSanitizer.ScrubDescription(ExtractErrorDescription(body)));
     }
 
-    private static async Task<string?> ReadErrorBodyAsync(HttpResponseMessage response, CancellationToken ct)
+    /// <summary>
+    /// Bounded error-body read (#270 cap; #372 deadline) on the shared
+    /// per-request deadline token from <see cref="PostAsync"/> (#440):
+    /// <paramref name="deadlineToken"/> started at request initiation
+    /// and is deliberately NOT restarted here — restarting it stacked a
+    /// second 5s on top of the send window (~10s/request). The catches
+    /// key on <paramref name="ct"/> (the caller's token) alone, so a
+    /// deadline expiry collapses to the numeric status alone while
+    /// genuine caller cancellation still propagates (#309).
+    /// </summary>
+    private static async Task<string?> ReadErrorBodyAsync(
+        HttpResponseMessage response, CancellationToken deadlineToken, CancellationToken ct)
     {
         try
         {
@@ -202,23 +240,22 @@ public sealed class WebhookLightsClient(
             // ReadAsStreamAsync() is load-bearing here: the CancellationToken
             // overload buffers the entire content into memory to honour the
             // token, which would defeat the cap before the loop starts —
-            // ct is instead passed to our own clamped reads below.
+            // the shared deadline token is instead passed to our own
+            // clamped reads below.
             var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
-            // Whole-read deadline (issue #372): linked with the caller's
-            // token and cancelled after ErrorBodyReadTimeout, exactly as
-            // Hue's bounded body read does (#351), so a drip-fed body
-            // cannot hold this read — or LightsManager's shared effect
-            // lock above it — past the bound when callers pass None. A
-            // deadline expiry is not caller cancellation: the catches
-            // below key on ct alone, so it collapses to the status alone.
-            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            readCts.CancelAfter(ErrorBodyReadTimeout);
+            // Shared per-request deadline token (#440): started at
+            // request initiation in PostAsync and NOT restarted here, so
+            // a drip-fed body cannot hold this read — or LightsManager's
+            // shared effect lock above it — past the one request bound
+            // when callers pass None. A deadline expiry is not caller
+            // cancellation: the catches below key on ct alone, so it
+            // collapses to the status alone.
             var buffer = new byte[4096];
             using var body = new MemoryStream();
             while (body.Length < MaxErrorBodyBytes)
             {
                 var toRead = (int)Math.Min(buffer.Length, MaxErrorBodyBytes - body.Length);
-                var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), readCts.Token).ConfigureAwait(false);
+                var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), deadlineToken).ConfigureAwait(false);
                 if (read == 0) break;
                 body.Write(buffer, 0, read);
             }

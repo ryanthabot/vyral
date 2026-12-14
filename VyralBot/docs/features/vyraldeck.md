@@ -63,6 +63,11 @@ through PIN pairing.
   `min()` inside `CloseAsync`), the run-task wait and the host disposal all
   draw from ONE shared 5s monotonic stop budget (mirroring WebServer #396),
   so a fully stalled stop caps at ~5s total instead of ~12s even though
+  Issue #440: the per-client close cap is now also non-cooperative — the
+  close task itself is awaited under the cap, so a socket whose
+  `CloseAsync` ignores its token is aborted/disposed at cap expiry (the
+  abandoned close observed by a continuation that owns the close CTS)
+  instead of hanging the stop past the shared budget forever.
   `Dispose` sync-blocks on the same path; on timeout it warns, tracks the abandoned
   disposal per port (continuation observes any eventual fault), refuses a
   same-port restart until it settles, and does not claim a clean

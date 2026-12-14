@@ -489,13 +489,16 @@ public class Issue347WebServerTerminationTests
         // disposal through ReapPendingHostDisposalAsync. Issue #424: the
         // Stop site passes the shared teardown deadline (created before
         // the reap) and the Start site passes onlyPort (requested
-        // explicit port, null/reap-all for port 0) — neither site may
-        // revert to a fresh unbounded-by-sharing parameterless reap.
+        // explicit port) — neither site may revert to a fresh
+        // unbounded-by-sharing parameterless reap. Issue #440 supersedes
+        // the port-0 half: port 0 passes completedOnly (sweep settled
+        // entries, never wait on a hung other-port disposal) instead of
+        // the old reap-all wait.
         var reapSites = FindAll(source, "ReapPendingHostDisposalAsync(");
         Assert.True(reapSites.Count >= 2,
             $"expected at least 2 ReapPendingHostDisposalAsync sites (stop + start), found {reapSites.Count}");
         Assert.Contains("ReapPendingHostDisposalAsync(teardownDeadline: teardownDeadline)", source);
-        Assert.Contains("ReapPendingHostDisposalAsync(onlyPort: port == 0 ? null : port)", source);
+        Assert.Contains("onlyPort: port == 0 ? null : port, completedOnly: port == 0", source);
     }
 
     // ------------------------------------------------------------------

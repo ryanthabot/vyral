@@ -73,6 +73,11 @@ public class WebServerService : IDisposable
     // tasks (Stop: reap-all within its shared teardown deadline;
     // Start: only the requested explicit port — issue #424) and reaps
     // them when they complete (issue #372, ReapPendingHostDisposalAsync).
+    // Port-0 starts sweep completed entries only and never wait on a
+    // still-hung disposal (issue #440): refusal never judges port 0 and
+    // the newly bound ephemeral listener cannot collide with the port a
+    // hung predecessor still holds, so the entries simply stay tracked
+    // for their own port's later reap/refusal.
     private readonly Dictionary<int, Task> _pendingDisposals = new();
     // Shutdown signal (issue #396; per-start and also completed by a
     // public StopAsync since issue #409): Dispose completes this FIRST
@@ -243,15 +248,22 @@ public class WebServerService : IDisposable
     // StopAsyncCore passes the stop's shared monotonic teardown deadline
     // (so reap + run-wait + disposal share ONE budget under the gate,
     // mirroring issue #396), and StartAsyncCore passes onlyPort = the
-    // requested explicit port (port 0 keeps reap-all, since any bound
-    // port could be the ephemeral predecessor) so a hung disposal on an
-    // unrelated port no longer delays a start that refusal would never
-    // judge on that port. Returns false only on timeout, keeping the
-    // entries tracked for a later retry (the track-time continuations
-    // still reap/log each whenever it eventually completes, and
-    // StartAsync's per-port refusal then applies to whichever port is
-    // still pending).
-    private async Task<bool> ReapPendingHostDisposalAsync(int? onlyPort = null, long? teardownDeadline = null)
+    // requested explicit port so a hung disposal on an unrelated port
+    // no longer delays a start that refusal would never judge on that
+    // port. Issue #440 completes the port-0 half of that independence:
+    // StartAsyncCore passes completedOnly for port 0, which sweeps only
+    // entries that have ALREADY settled and never waits — refusal never
+    // judges port 0 (#366/#377), and the ephemeral listener is assigned
+    // atomically at bind time, so it cannot collide with the bound port
+    // a hung predecessor disposal still holds. The pre-#440 reap-all
+    // waited the full 5s on a hung other-port entry before every
+    // ephemeral start for no honesty gain; still-hung entries simply
+    // stay tracked (their track-time continuations reap/log them when
+    // they eventually settle, and a later explicit-port start reaps or
+    // refuses its own port exactly as before). Returns false only on a
+    // timed-out wait, keeping the entries tracked for a later retry.
+    private async Task<bool> ReapPendingHostDisposalAsync(
+        int? onlyPort = null, long? teardownDeadline = null, bool completedOnly = false)
     {
         List<(int Port, Task Pending)> snapshot;
         lock (_stateLock)
@@ -266,43 +278,47 @@ public class WebServerService : IDisposable
             return true;
         }
 
-        var bound = teardownDeadline is { } deadline
-            ? RemainingTeardownBudget(deadline)
-            : TimeSpan.FromSeconds(5);
-        try
+        if (!completedOnly)
         {
-            await Task.WhenAll(snapshot.Select(entry => entry.Pending))
-                .WaitAsync(bound).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            // Guarded (issue #433, same class as the bounded-disposal
-            // warnings below and the #418 reap guards): a throwing
-            // logger must not fault this reap/lifecycle call — the
-            // still-pending entries stay tracked and the reap reports
-            // pending regardless. This log sits on StartAsync's
-            // refusal path (before its try), so an unguarded throw
-            // faulted StartAsync instead of returning honest false.
+            var bound = teardownDeadline is { } deadline
+                ? RemainingTeardownBudget(deadline)
+                : TimeSpan.FromSeconds(5);
             try
             {
-                _logger.LogWarning(
-                    "Pending web server host disposal(s) still did not complete within timeout on retry — remain tracked for the next lifecycle call");
+                await Task.WhenAll(snapshot.Select(entry => entry.Pending))
+                    .WaitAsync(bound).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // Guarded (issue #433, same class as the bounded-disposal
+                // warnings below and the #418 reap guards): a throwing
+                // logger must not fault this reap/lifecycle call — the
+                // still-pending entries stay tracked and the reap reports
+                // pending regardless. This log sits on StartAsync's
+                // refusal path (before its try), so an unguarded throw
+                // faulted StartAsync instead of returning honest false.
+                try
+                {
+                    _logger.LogWarning(
+                        "Pending web server host disposal(s) still did not complete within timeout on retry — remain tracked for the next lifecycle call");
+                }
+                catch
+                {
+                    // A logging fault must not fault the lifecycle call;
+                    // the entries remain tracked either way.
+                }
+
+                return false;
             }
             catch
             {
-                // A logging fault must not fault the lifecycle call;
-                // the entries remain tracked either way.
+                // A fault observed by this await as well; the track-time
+                // continuation owns the fault log line, so no duplicate here.
+                // Entries that have not completed yet stay tracked below.
             }
-
-            return false;
-        }
-        catch
-        {
-            // A fault observed by this await as well; the track-time
-            // continuation owns the fault log line, so no duplicate here.
-            // Entries that have not completed yet stay tracked below.
         }
 
+        var reapedAny = false;
         lock (_stateLock)
         {
             foreach (var (port, pending) in snapshot)
@@ -310,29 +326,36 @@ public class WebServerService : IDisposable
                 // Identity- and completion-guarded: only entries this
                 // reap actually observed settled are removed — a newer
                 // disposal tracked for the same port, or a still-running
-                // sibling when a fault short-circuited WhenAll, keeps
-                // its tracking.
+                // sibling when a fault short-circuited WhenAll (or a
+                // completedOnly sweep that never waited), keeps its
+                // tracking.
                 if (pending.IsCompleted
                     && _pendingDisposals.TryGetValue(port, out var tracked)
                     && ReferenceEquals(tracked, pending))
                 {
                     _pendingDisposals.Remove(port);
+                    reapedAny = true;
                 }
             }
         }
 
+        // A completedOnly sweep that settled nothing is not a reap and
+        // must not log one; the waiting paths keep their log line.
         // Guarded (issue #433, same class as above): a throwing logger
         // must not fault this reap/lifecycle call — the settled
         // entries were already pruned above and the reap reports
         // cleared regardless of the logging outcome.
-        try
+        if (!completedOnly || reapedAny)
         {
-            _logger.LogInformation("Reaped pending web server host disposal(s)");
-        }
-        catch
-        {
-            // A logging fault must not fault the lifecycle call; the
-            // settled pruning above already stands.
+            try
+            {
+                _logger.LogInformation("Reaped pending web server host disposal(s)");
+            }
+            catch
+            {
+                // A logging fault must not fault the lifecycle call; the
+                // settled pruning above already stands.
+            }
         }
 
         return true;
@@ -392,9 +415,14 @@ public class WebServerService : IDisposable
         // pending entry. (Issue #424: reap only the requested explicit
         // port — refusal below judges only that port, so a still-hung
         // entry on another port must not cost this start its bound.
-        // Port 0 keeps reap-all: the bound predecessor's port is an
-        // ephemeral value no explicit port matches ahead of binding.)
-        await ReapPendingHostDisposalAsync(onlyPort: port == 0 ? null : port).ConfigureAwait(false);
+        // Issue #440 completes the port-0 half: port 0 sweeps
+        // already-settled entries only and never waits (completedOnly)
+        // — refusal never judges port 0, and the ephemeral port is
+        // assigned atomically at bind, so it cannot collide with the
+        // bound port a hung predecessor still holds; the entries stay
+        // tracked per port for their own later reap/refusal.)
+        await ReapPendingHostDisposalAsync(
+            onlyPort: port == 0 ? null : port, completedOnly: port == 0).ConfigureAwait(false);
 
         // Pending-disposal refusal (issue #366, bugs-3; per-port, bound-port
         // keyed since issue #377): a previous generation's timed-out host
