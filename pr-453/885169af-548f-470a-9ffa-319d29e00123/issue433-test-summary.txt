@@ -1,0 +1,11 @@
+=== Issue433 focused + affected suites (post-merge with #437) ===
+dotnet test --filter Issue433|Issue377|Issue366|Issue347|Issue396|Issue409|Issue266|Issue424
+Passed!  - Failed:     0, Passed:    63, Skipped:     0, Total:    63, Duration: 1 m 55 s
+=== dotnet build VyralBot/src/VyralBot.sln -c Debug ===
+Build succeeded.    0 Error(s)
+=== Full suite: dotnet test tests/VyralBot.UI.Tests (6m57s) ===
+Failed!  - Failed:     6, Passed:  3889, Skipped:     3, Total:  3898, Duration: 6 m 57 s - VyralBot.UI.Tests.dll (net10.0)
+=== The 6 full-suite failures re-run isolated ===
+Passed!  - Failed:     0, Passed:     6, Skipped:     0, Total:     6 (DeckServer_Stop_StalledClose, EventBus Dispose_WithHandlerInFlight, Issue372 SetPower_DripFed, DiscordDispose, Issue402 DisconnectDevice, NgrokProbeIssue224)
+=== Reproduction (pre-fix, from factory_report_reproduction) ===
+TimeoutPath FAIL InvalidOperationException throwing logger fault at DisposeAppBoundedUntilAsync line 1262; FaultPath FAIL same at line 1270; SourcePin FAIL creation outside try. Failed: 3, Passed: 0
