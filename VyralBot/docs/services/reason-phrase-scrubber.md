@@ -20,9 +20,10 @@ multi-encoded `?`/`#`/`@` delimiters and `\uXXXX` escapes added by
 issue #369; quadruple-encoded backslash (`%5C`) letter budget
 corrected by issue #383; continuation re-arm narrowed to run/wrapped
 shapes by issue #372 and extended to bare sensitive key names and
-non-final bare-tail segments by issue #432; bare-userinfo delimiter
-picks the last '@' so an encoded '@' inside the password cannot leak
-it, issue #431).
+non-final bare-tail segments by issue #432; the plain-glued-segment
+junk over-skip bound of that rule pinned as accepted risk by
+issue #452; bare-userinfo delimiter picks the last '@' so an encoded
+'@' inside the password cannot leak it, issue #431).
 
 ## Overview
 
@@ -371,6 +372,26 @@ benign encoded-'@' words with no userinfo colon (`Bad%40Request`,
 `ScrubDescription` path delegates to `Scrub`, so it is pinned by the
 same cases.
 
+Issue #452 pins the over-skip bound of the #432 junk rule as accepted
+risk (low severity; no behaviour change). A **plain** glued segment
+after a bare-sensitive tail (`foo:access_token;hunter2 trailing`) is
+junk by the same suffix scan, so the following benign word is dropped
+fail-closed even when the glued segment was the credential value. A
+plain segment cannot be distinguished from attacker-inserted junk
+hiding a spaced credential (`foo:access_token;bar <value>`, #432) —
+any shape rule over the glued segment (digit-containing, length,
+dictionary word) is evadable by the server controlling the phrase —
+so the bound is pinned from both sides in
+`ReasonPhraseScrubbing452Tests`: the same glued segment drops a
+benign following word, and redacts a spaced secret following it while
+keeping the word after the secret, at the standalone site and both
+consumed-token re-arm sites. Value-less junk (empty, separator-run,
+empty-value assignment `bar:`) is junk under every reading, and the
+glued-value counterexamples (`Bearer:SECRET …`,
+`foo:access_token;SECRET… trailing`, `foo:access_token;bar=baz …`)
+keep their benign words — mirroring the #307/#370 accepted-risk pin
+pattern, so tightening or loosening the bound signals in tests.
+
 ## Callers
 
 | Caller | Echo |
@@ -575,6 +596,17 @@ while literal raw text mentioning the property is not.
   glued-value counterexamples, the trailing-delimiter pin, and the
   assignment-bearing following-segment guard
   (`foo:access_token;bar=baz …`) stay green.
+- `tests/VyralBot.UI.Tests/ReasonPhraseScrubbing452Tests.cs` — #452
+  bound pin (started as the reproduction probe: the benign-word
+  expectations failed before the pin): a plain glued segment after a
+  bare-sensitive tail (`foo:access_token;hunter2 trailing`, `&hunter2`,
+  `;bar;baz`, consumed `Authorization:`/spaced-key forms) drops the
+  following word fail-closed, while the same segment with a spaced
+  secret after it (`;hunter2 SECRET… trailing`, `;bar SECRET…`,
+  empty-value `;bar: SECRET…`) redacts the secret and keeps the
+  trailing word; glued-value counterexamples and the `;bar=baz` guard
+  stay green. No behaviour change — the pin records the accepted-risk
+  bound so any future tightening/loosening signals here.
 - `tests/VyralBot.UI.Tests/Issue372LateResidualsTests.cs` — #372 direct
   helper tests: the narrowed re-arm keeps the benign word after a
   consumed trailing-delimiter token at all three re-arm sites (including the `\u`-escaped bare-key site, review round)
