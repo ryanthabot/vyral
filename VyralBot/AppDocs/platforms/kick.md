@@ -58,7 +58,7 @@ A thin wrapper over KickLib's `KickOAuthGenerator` (the class doc notes it repla
 
 The file header documents the architecture — **chat via Pusher WebSocket, channel events via official webhooks** — chosen to avoid duplicate events (the split was formalized after the WEBHOOK_DUPLICATE_AUDIT work):
 
-- **Chat:** `ListenToChatRoomAsync(chatroomId)` then `ConnectAsync()` (`KickLibChatService.cs:131-144`). Connect fails fast with "please run the setup wizard again" if `ChannelId`/`ChatroomId` are missing from the DB (lines 119-123).
+- **Chat:** `ListenToChatRoomAsync(chatroomId)` then `ConnectAsync()` (`KickLibChatService.cs:131-144`). Connect fails fast with "please run the setup wizard again" if `ChannelId`/`ChatroomId` are missing from the DB (lines 119-123). KickLib re-subscribes every channel left in its dictionary on reconnect, so connecting to a **different** chatroom first unsubscribes the previous one (`StopListeningToChatRoomAsync`), and disconnecting unsubscribes the current room (#530) — the old room's messages never arrive under the new channel.
 - **Channel events:** the [Web Server & ngrok](../settings/web-server-ngrok.md) stack. The receiving pipeline is `WebhooksController` (`POST /webhooks/kick`, dispatched on the `Kick-Event-Type` header) → signature middleware → [Event Bus](../architecture/event-bus.md).
 
 **Duplicate prevention in `WebhookCoordinatorService.EnableKickWebhooksAsync`** (lines 195-305): it first deactivates all existing DB subscriptions and **unsubscribes everything server-side**, then subscribes only to the **webhook-only** event types — `LivestreamMetadataUpdated` and `ModerationUserBanned` (`WebhookCoordinatorService.cs:249-264`):
