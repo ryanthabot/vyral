@@ -42,7 +42,15 @@ Custom WebSocket-based Twitch IRC client. Replaces TwitchLib.Client for lower ov
   #492) — a WebSocket allows only one outstanding send, and chat/PING/PONG
   senders run on independent paths — and a queued send rechecks socket
   openness after acquiring the gate, so one that waited on a dying socket
-  fails honestly at the recheck instead of being written to it.
+  fails honestly at the recheck instead of being written to it. Both
+  phases are bounded (#526, two-phase like DeckServer #436): the gate
+  wait expires after 2s — the queued frame drops and faults honestly
+  (best-effort protocol sends just log/drop) without condemning the
+  socket on lock-wait alone — and the actual socket send gets a fresh
+  5s budget from gate acquisition (linked with the connection lifetime
+  token); a send fault/timeout there condemns and aborts the socket, so
+  senders queued behind it drop their frames at the recheck instead of
+  paying a second stall.
 - `Disconnect()` — cancels background tasks, disposes
 - `Dispose()` — closes WebSocket gracefully (CloseOutputAsync)
 
@@ -50,7 +58,7 @@ Custom WebSocket-based Twitch IRC client. Replaces TwitchLib.Client for lower ov
 - `ReadMessagesAsync()` — continuous read loop using `ArrayPool<byte>` for buffer management
 - `ProcessIrcMessage(string)` — parses IRC message format, extracts tags (badges, display-name, mod, subscriber, etc.), handles PRIVMSG, PING (sends PONG), NOTICE
 - `KeepAliveAsync()` — sends PING every 60 seconds to maintain connection (best-effort send, #458)
-- `SendRawAsync(string)` — throwing raw send (serialized on `_sendGate`, rechecks socket state before and after acquiring the gate, propagates faults)
+- `SendRawAsync(string)` — throwing raw send (serialized on `_sendGate` with a 2s bounded gate wait; actual send bounded at 5s from gate acquisition, linked with the connection lifetime token; rechecks socket state/fault flag before and after acquiring the gate; a faulted/timed-out actual send condemns+aborts the socket via `CondemnFaultedSocket` before the gate is released, while a gate-wait timeout only drops that frame; faults otherwise propagate)
 - `SendRawBestEffortAsync(string)` — best-effort raw send for PING/PONG only (logs a warning and swallows)
 
 ### TwitchMessageEventArgs
