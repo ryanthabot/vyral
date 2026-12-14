@@ -33,7 +33,9 @@ ViewModels for specific settings areas: web server, audio, sounds, alerts, varia
   reader).
 - **Test Sound** plays the first library sound through the real pipeline
   (`PlaySoundFileAsync` honors the persisted toggles and the current slider
-  volume); with an empty library it shows guidance instead.
+  volume); with an empty library it shows guidance instead. The success log
+  is gated on the returned bool (#490): a test that starts nowhere logs a
+  warning instead of "Test sound played".
 - **Live status:** `IsServerRunning` from `WebhookCoordinatorService.StatusChanged`
   (unsubscribed on `Dispose`), `ConnectedClients` polled every 2 s from
   `AudioWebSocketBroadcaster.ConnectedClientCount`.
