@@ -90,6 +90,18 @@ public class KickLibChatService : IKickService, IDisposable
     private Platform? _platform;
     private int _chatroomId;
     private int _channelId;
+
+    // Chatroom this service is currently listening to (0 = none) (#530).
+    // KickLib's Pusher client re-subscribes every channel still in its
+    // dictionary on every Connected transition, and only
+    // StopListeningToChatRoomAsync removes a channel — so a reconnect to a
+    // different chatroom must unsubscribe the previous one first, or the
+    // old room's messages keep arriving and are processed under the new
+    // channel. Tracked separately from _chatroomId (which is overwritten
+    // with the new id before Listen runs) and cleared only when the
+    // unsubscribe succeeds, so a failed unsubscribe at Disconnect is
+    // retried on the next connect/disconnect instead of being forgotten.
+    private int _subscribedChatroomId;
     private string? _currentChannel;
     private string? _botUsername;
     private bool _disposed;
@@ -231,10 +243,23 @@ public class KickLibChatService : IKickService, IDisposable
             _logger.LogInformation("🔌 Using channel ID: {ChannelId}, chatroom ID: {ChatroomId}",
                 _channelId, _chatroomId);
 
+            // Switching chatrooms (channel/profile change) must unsubscribe
+            // the previous room first (#530): KickLib re-subscribes every
+            // channel left in its dictionary on Connected, so without this
+            // the old room stays subscribed alongside the new one. A
+            // same-room reconnect skips the unsubscribe (no churn).
+            if (_subscribedChatroomId != 0 && _subscribedChatroomId != _chatroomId)
+            {
+                _logger.LogInformation("🔌 Unsubscribing from previous chatroom ID: {PreviousChatroomId} before switching to {ChatroomId}",
+                    _subscribedChatroomId, _chatroomId);
+                await StopListeningToChatRoomSafeAsync(_subscribedChatroomId);
+            }
+
             // Listen to chatroom events (messages only - other events handled via webhooks)
             _logger.LogInformation("🔌 Subscribing to chatroom events (chat messages)...");
             _logger.LogInformation("📡 Starting to listen to chatroom ID: {ChatroomId}", _chatroomId);
             await _kickClient.ListenToChatRoomAsync(_chatroomId);
+            _subscribedChatroomId = _chatroomId;
             _logger.LogInformation("✅ Now listening to chatroom ID: {ChatroomId}", _chatroomId);
 
             // NOTE: Channel events (follows, subs, stream status, etc.) are now handled via official Kick webhooks
@@ -275,6 +300,24 @@ public class KickLibChatService : IKickService, IDisposable
         }
     }
 
+    /// <summary>
+    /// Unsubscribes a chatroom without throwing (#530): a failed unsubscribe
+    /// is logged and the tracked id is not cleared, but it must never block
+    /// leaving or joining a room.
+    /// </summary>
+    private async Task StopListeningToChatRoomSafeAsync(int chatroomId)
+    {
+        try
+        {
+            await _kickClient.StopListeningToChatRoomAsync(chatroomId);
+            _subscribedChatroomId = 0;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "⚠️ Failed to unsubscribe from Kick chatroom ID: {ChatroomId}", chatroomId);
+        }
+    }
+
     public async Task DisconnectAsync()
     {
         try
@@ -302,6 +345,17 @@ public class KickLibChatService : IKickService, IDisposable
             // rechecks before reopening, so it stays dead. The flag drops
             // any callback that still races through (#527).
             _disconnectRequested = true;
+
+            // Unsubscribe while still connected (#530): disconnecting the
+            // socket alone leaves the room in KickLib's dictionary, so the
+            // next Connect would silently re-subscribe it. Runs after the
+            // #527 flag (so any callback racing the unsubscribe is dropped)
+            // but before the transport disconnect below.
+            if (_subscribedChatroomId != 0)
+            {
+                await StopListeningToChatRoomSafeAsync(_subscribedChatroomId);
+            }
+
             _logger.LogInformation("🔌 Disconnecting from Kick chat...");
             await _kickClient.DisconnectAsync();
             _logger.LogInformation("✅ Disconnected from Kick chat");
