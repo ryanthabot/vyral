@@ -24,7 +24,7 @@ File-based profile management with portable storage. Each profile has its own SQ
   - `GetProfilesAsync()` — enumerates profile directories
   - `CreateProfileAsync(string name, string? displayName, string? pinCode)` — validates alphanumeric name, creates directory + profile.json, auto-sets as current if first profile
   - `SwitchProfileAsync(string name, string? pinCode)` — validates PIN (SHA256 hash), writes to `current_profile.txt`, synchronously drops profile-scoped caches (`IProfileSwitchCacheRegistry`, issue #389), publishes `ProfileSwitchedEvent` via EventBus
-  - `DeleteProfileAsync(string name)` — recursive directory delete, clears current if deleted profile was active
+  - `DeleteProfileAsync(string name)` — recursive directory delete; when the deleted profile was the current one, clears current, synchronously drops profile-scoped caches (`IProfileSwitchCacheRegistry.InvalidateAll()`, issue #457 — mirroring `SwitchProfileAsync`, since the queued bus handler can lag/drop while `ProfileAwareDataService` already serves the no-profile context), then publishes `ProfileSwitchedEvent` with `NewProfileName = string.Empty`
   - `GetProfileDataPath(string name)` → `profiles/{name}/data/`
   - `GetProfileCredentialsPath(string name)` → `profiles/{name}/`
   - `ValidatePinAsync(string name, string pin)` — SHA256 hash comparison

@@ -152,15 +152,29 @@ public class CurrencyGameService : ICurrencyGameService, IDisposable
             // wrap.
             var winnings = (long)amount * multiplier;
             var payout = (int)Math.Min(winnings - amount, int.MaxValue);
-            await _currencyService.AddCurrencyAsync(username, platform, payout, "Slots win", "Gamble");
+            // AddCurrencyAsync reports failure by false (never throws): a
+            // discarded result would announce a win that never landed (#456).
+            var paidOut = await _currencyService.AddCurrencyAsync(username, platform, payout, "Slots win", "Gamble");
             var newBalance = await _currencyService.GetBalanceAsync(username, platform);
+            if (!paidOut)
+            {
+                _logger.LogWarning("Slots payout of {Payout} to {Username} on {Platform} failed", payout, username, platform);
+                return new GameResult(false, 0,
+                    $"🎰 {display} — @{username} spun a {multiplier}x win for {winnings:N0} {currencyName}, but the payout failed and no points were credited. Balance: {newBalance:N0}");
+            }
             return new GameResult(true, payout,
                 $"🎰 {display} — @{username} won {winnings:N0} {currencyName} ({multiplier}x)! Balance: {newBalance:N0}");
         }
         else
         {
-            await _currencyService.RemoveCurrencyAsync(username, platform, amount, "Slots loss", "Gamble");
+            var charged = await _currencyService.RemoveCurrencyAsync(username, platform, amount, "Slots loss", "Gamble");
             var newBalance = await _currencyService.GetBalanceAsync(username, platform);
+            if (!charged)
+            {
+                _logger.LogWarning("Slots loss debit of {Amount} from {Username} on {Platform} failed", amount, username, platform);
+                return new GameResult(false, 0,
+                    $"🎰 {display} — @{username}'s loss could not be applied. Balance: {newBalance:N0}");
+            }
             return new GameResult(false, -amount,
                 $"🎰 {display} — @{username} lost {amount:N0} {currencyName}. Balance: {newBalance:N0}");
         }
@@ -235,7 +249,29 @@ public class CurrencyGameService : ICurrencyGameService, IDisposable
                 $"⚔️ The duel was voided — @{loser} can no longer cover the {duel.Amount:N0} stake.");
         }
 
-        await _currencyService.AddCurrencyAsync(winner, platform, duel.Amount, $"Duel win vs {loser}", "Gamble");
+        // AddCurrencyAsync reports failure by false (never throws). The loser
+        // debit above already landed, so a failed winner credit must refund
+        // the loser's stake instead of announcing a win paid with destroyed
+        // points (#456).
+        var credited = await _currencyService.AddCurrencyAsync(winner, platform, duel.Amount, $"Duel win vs {loser}", "Gamble");
+        if (!credited)
+        {
+            _logger.LogWarning(
+                "Duel winner credit of {Amount} to {Winner} on {Platform} failed; refunding loser {Loser}",
+                duel.Amount, winner, platform, loser);
+            var refunded = await _currencyService.AddCurrencyAsync(
+                loser, platform, duel.Amount, $"Duel refund vs {winner}", "Gamble");
+            if (!refunded)
+            {
+                _logger.LogError(
+                    "Duel winner credit and loser stake refund both failed: loser {Loser}, winner {Winner}, amount {Amount}, platform {Platform}",
+                    loser, winner, duel.Amount, platform);
+                return new GameResult(false, 0,
+                    $"⚔️ The duel was voided — @{winner}'s winnings could not be paid and @{loser}'s {duel.Amount:N0} stake refund could not be applied either. Please ask a moderator to check @{loser}'s balance.");
+            }
+            return new GameResult(false, 0,
+                $"⚔️ The duel was voided — @{winner}'s winnings could not be paid, and @{loser}'s {duel.Amount:N0} stake was refunded.");
+        }
 
         var settings = await _currencyService.GetSettingsAsync();
         var currencyName = settings?.CurrencyName ?? "Points";
@@ -402,20 +438,65 @@ public class CurrencyGameService : ICurrencyGameService, IDisposable
                 $"🏦 The heist failed! All {participants.Count} participants lost their bets.");
         }
 
-        // Distribute total pot evenly among winners (proportional to bet)
+        // Distribute total pot evenly among winners (proportional to bet).
+        // AddCurrencyAsync reports failure by false (never throws): a failed
+        // winner share must not be claimed as paid — refund the winner's
+        // stake instead and say so in the announcement (#456).
+        var paidWinners = new List<HeistParticipant>();
+        var refundedWinners = new List<HeistParticipant>();
+        var unrefundedWinners = new List<HeistParticipant>();
         var winnerTotalBet = winners.Sum(w => w.Amount);
         foreach (var winner in winners)
         {
             var share = (int)((double)winner.Amount / winnerTotalBet * totalPot);
-            if (share > winner.Amount)
+            if (share <= winner.Amount)
             {
-                await _currencyService.AddCurrencyAsync(winner.Username, platform, share - winner.Amount, "Heist win", "Gamble");
+                paidWinners.Add(winner); // no credit needed to settle this share
+                continue;
+            }
+
+            var paid = await _currencyService.AddCurrencyAsync(winner.Username, platform, share - winner.Amount, "Heist win", "Gamble");
+            if (paid)
+            {
+                paidWinners.Add(winner);
+                continue;
+            }
+
+            _logger.LogWarning(
+                "Heist winner share credit of {Profit} to {Username} on {Platform} failed; refunding stake {Stake}",
+                share - winner.Amount, winner.Username, platform, winner.Amount);
+            var refunded = await _currencyService.AddCurrencyAsync(
+                winner.Username, platform, winner.Amount, "Heist stake refund", "Gamble");
+            if (refunded)
+            {
+                refundedWinners.Add(winner);
+            }
+            else
+            {
+                _logger.LogError(
+                    "Heist winner share credit and stake refund both failed: winner {Username}, stake {Stake}, platform {Platform}",
+                    winner.Username, winner.Amount, platform);
+                unrefundedWinners.Add(winner);
             }
         }
 
-        var winnerNames = string.Join(", ", winners.Select(w => $"@{w.Username}"));
-        return new HeistResult(true, participants.Count, winners.Count,
-            $"🏦 Heist complete! {winners.Count}/{participants.Count} survived! Winners: {winnerNames} split {totalPot:N0} {currencyName}!");
+        var message = $"🏦 Heist complete! {winners.Count}/{participants.Count} survived!";
+        if (paidWinners.Count > 0)
+        {
+            var paidNames = string.Join(", ", paidWinners.Select(w => $"@{w.Username}"));
+            message += $" Winners: {paidNames} split {totalPot:N0} {currencyName}!";
+        }
+        if (refundedWinners.Count > 0)
+        {
+            var names = string.Join(", ", refundedWinners.Select(w => $"@{w.Username}"));
+            message += $" Payouts to {names} failed — their stakes were refunded.";
+        }
+        if (unrefundedWinners.Count > 0)
+        {
+            var names = string.Join(", ", unrefundedWinners.Select(w => $"@{w.Username}"));
+            message += $" Payouts to {names} failed and their stake refunds could not be applied either — please ask a moderator to check.";
+        }
+        return new HeistResult(true, participants.Count, winners.Count, message);
     }
 
     public async Task<GameResult> PlayRouletteAsync(string username, string platform, int amount, string betType)
@@ -467,15 +548,29 @@ public class CurrencyGameService : ICurrencyGameService, IDisposable
             // large bets. Clamp the payout delta at int.MaxValue.
             var winnings = (long)amount * multiplier;
             var payout = (int)Math.Min(winnings - amount, int.MaxValue);
-            await _currencyService.AddCurrencyAsync(username, platform, payout, "Roulette win", "Gamble");
+            // AddCurrencyAsync reports failure by false (never throws): a
+            // discarded result would announce a win that never landed (#456).
+            var paidOut = await _currencyService.AddCurrencyAsync(username, platform, payout, "Roulette win", "Gamble");
             var newBalance = await _currencyService.GetBalanceAsync(username, platform);
+            if (!paidOut)
+            {
+                _logger.LogWarning("Roulette payout of {Payout} to {Username} on {Platform} failed", payout, username, platform);
+                return new GameResult(false, 0,
+                    $"🎡 {colorEmoji} {result}! @{username} hit a {multiplier}x win for {winnings:N0} {currencyName}, but the payout failed and no points were credited. Balance: {newBalance:N0}");
+            }
             return new GameResult(true, payout,
                 $"🎡 {colorEmoji} {result}! @{username} won {winnings:N0} {currencyName} ({multiplier}x)! Balance: {newBalance:N0}");
         }
         else
         {
-            await _currencyService.RemoveCurrencyAsync(username, platform, amount, "Roulette loss", "Gamble");
+            var charged = await _currencyService.RemoveCurrencyAsync(username, platform, amount, "Roulette loss", "Gamble");
             var newBalance = await _currencyService.GetBalanceAsync(username, platform);
+            if (!charged)
+            {
+                _logger.LogWarning("Roulette loss debit of {Amount} from {Username} on {Platform} failed", amount, username, platform);
+                return new GameResult(false, 0,
+                    $"🎡 {colorEmoji} {result}! @{username}'s loss could not be applied. Balance: {newBalance:N0}");
+            }
             return new GameResult(false, -amount,
                 $"🎡 {colorEmoji} {result}! @{username} lost {amount:N0} {currencyName}. Balance: {newBalance:N0}");
         }

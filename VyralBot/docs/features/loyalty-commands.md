@@ -51,6 +51,24 @@ through `CurrencyGameService` (`MarkPlayed`); `!gamble` registers its own when
 a `Gamble` game-settings row exists, else falls back to the legacy min-bet-10
 path with no cooldown.
 
+## Game payouts (`!slots` / `!duel` / `!heist` / `!roulette`) — checked results
+
+`ICurrencyService.AddCurrencyAsync`/`RemoveCurrencyAsync` report failure by
+returning `false` (they never throw for DB faults), so every balance move in
+`CurrencyGameService` checks its result (issue #456):
+
+- **Slots/roulette win payout fails:** chat is told the payout failed and no
+  points were credited (`GameResult.Won == false`, amount change 0) — the win
+  is never announced as paid.
+- **Slots/roulette loss debit fails:** chat is told the loss could not be
+  applied; no charge is claimed.
+- **Duel winner credit fails (loser debit already landed):** the duel is
+  voided and the loser's stake is refunded; if the refund also fails, the
+  message says so and points at a moderator instead of announcing a win.
+- **Heist winner share credit fails:** that winner is excluded from the paid
+  split announcement and their stake is refunded (also honestly reported if
+  the refund fails).
+
 ## Redeem behavior (`!redeem`) — atomic + workflow fan-out
 
 `CurrencyRewardsService.RedeemRewardAsync` (the `!redeem` path) is atomic and
