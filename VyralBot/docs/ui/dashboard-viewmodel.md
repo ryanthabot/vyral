@@ -18,9 +18,6 @@ the Quick Actions bar (one-click streamer power tools).
   button instead of breaking Home.
 
 ## Observable Properties
-- `int ActiveTriggerCount`
-- `int TotalActionCount`
-- `int ConnectedPlatformCount`
 - `string Status`
 - `bool IsGettingStartedDismissed` — Home strip dismiss state
 - Quick-action availability (service presence): `CanQuickTwitch`,
