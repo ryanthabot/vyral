@@ -44,7 +44,7 @@ Complete listing of all service interfaces in the application.
 | Interface | File | Key Methods |
 |---|---|---|
 | `IAudioWebSocketServer` | `src/VyralBot.Core/Services/Audio/IAudioWebSocketServer.cs` | `StartAsync`, `StopAsync`, `SendAudioEventAsync`, `IsRunning`, `ConnectedClients` |
-| `ISoundService` | `src/VyralBot.Core/Services/Audio/ISoundService.cs` | `GetSoundFilesAsync`, `UploadSoundAsync`, `DeleteSoundAsync`, `PlayEventSoundAsync`, `PlaySoundFileAsync` → `Task<bool>` (true only when dispatched to ≥1 enabled output; false = invalid/missing/both outputs off/no broadcaster/failure; never throws — fire-and-forget callers ignore it, deck + `play_sound` node map false to failure, #459), `GetSoundsDirectory`, `InitializeDefaultSoundsAsync` |
+| `ISoundService` | `src/VyralBot.Core/Services/Audio/ISoundService.cs` | `GetSoundFilesAsync`, `UploadSoundAsync`, `DeleteSoundAsync`, `PlayEventSoundAsync`, `PlaySoundFileAsync` → `Task<bool>` (true only when started on ≥1 enabled output — local player opened + playing and/or broadcast dispatched; false = invalid/missing/both outputs off/no broadcaster/local start failure (MediaFailed/exception/no-start within 5 s, #490); never throws — fire-and-forget callers ignore it, deck + `play_sound` node + test/preview buttons map false to failure/warning, #459), `GetSoundsDirectory`, `InitializeDefaultSoundsAsync` |
 
 ### Stream Effects
 | Interface | File | Key Methods |

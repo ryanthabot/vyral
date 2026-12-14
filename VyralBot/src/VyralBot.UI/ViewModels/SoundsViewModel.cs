@@ -621,7 +621,13 @@ public partial class SoundsViewModel : ViewModelBase, IDisposable
         {
             _logger.LogInformation("Playing sound file: {FileName}", fileName);
             // Apply master volume like the live path so previews are not louder
-            await _soundService.PlaySoundFileAsync(fileName, (float)_masterVolume);
+            var played = await _soundService.PlaySoundFileAsync(fileName, (float)_masterVolume);
+            if (!played)
+            {
+                // Honest preview outcome (#490): nothing started (toggles
+                // off, no broadcaster, or local start failure).
+                _logger.LogWarning("Sound did not play: {FileName} - check the Streamer/Stream sound toggles and the local audio output", fileName);
+            }
         }
         catch (Exception ex)
         {
@@ -1153,7 +1159,11 @@ public partial class SoundsViewModel : ViewModelBase, IDisposable
                 mapping.Platform, mapping.EventType, mapping.SoundFile, mapping.Volume);
 
             // Multiply by master volume like the live path (SoundService: master * per-event)
-            await _soundService.PlaySoundFileAsync(mapping.SoundFile, (float)(mapping.Volume * _masterVolume));
+            var played = await _soundService.PlaySoundFileAsync(mapping.SoundFile, (float)(mapping.Volume * _masterVolume));
+            if (!played)
+            {
+                _logger.LogWarning("Tested event sound did not play: {SoundFile} - check the Streamer/Stream sound toggles and the local audio output", mapping.SoundFile);
+            }
         }
         catch (Exception ex)
         {
