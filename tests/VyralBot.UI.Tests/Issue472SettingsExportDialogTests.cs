@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -173,6 +174,73 @@ public class Issue472SettingsExportDialogTests
 
         Assert.Equal(new[] { first, second },
             fake.ExportCalls.Select(c => c.DestinationPath).ToArray());
+    }
+
+    // ── Behavioural: real ProfileService, same-path re-export ──────────
+
+    [Fact]
+    public async Task ProfileService_ExportTwiceToSamePath_SecondSucceedsAndReflectsUpdatedContents()
+    {
+        // Regression (review of #512): ZipFile.CreateFromDirectory throws
+        // IOException when the destination .zip already exists, so the
+        // normal second-export flow — accept the dialog default
+        // <name>_backup.zip, confirm the overwrite prompt, confirm the DPAPI
+        // warning — still failed. The service must replace an existing
+        // destination (via temp-file + move) instead. Exercised against a
+        // real isolated ProfileService, not the recording fake above.
+        var root = Path.Combine(Path.GetTempPath(),
+            "vyral-472-same-path-" + Guid.NewGuid().ToString("N"));
+        var profilesRoot = Path.Combine(root, "profiles");
+        var currentProfilePath = Path.Combine(root, "current_profile.txt");
+        var profileDir = Path.Combine(profilesRoot, "probe");
+        Directory.CreateDirectory(profileDir);
+        File.WriteAllText(Path.Combine(profileDir, "profile.json"),
+            "{\"Name\":\"probe\",\"DisplayName\":\"Probe\"}");
+        File.WriteAllText(Path.Combine(profileDir, "payload.txt"), "v1");
+        try
+        {
+            var svc = CreateRealProfileService(profilesRoot, currentProfilePath);
+            var zipPath = Path.Combine(root, "exports", "probe_backup.zip");
+
+            var first = await svc.ExportProfileAsync("probe", zipPath);
+            Assert.Equal(zipPath, first);
+            Assert.Equal("v1", ReadZipEntryText(zipPath, "payload.txt"));
+
+            File.WriteAllText(Path.Combine(profileDir, "payload.txt"), "v2-updated");
+
+            // Previously: IOException "...already exists".
+            var second = await svc.ExportProfileAsync("probe", zipPath);
+            Assert.Equal(zipPath, second);
+            Assert.Equal("v2-updated", ReadZipEntryText(zipPath, "payload.txt"));
+
+            // The temp-file-then-move replace must not leave litter behind.
+            Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(zipPath)!, "*.tmp"));
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    private static ProfileService CreateRealProfileService(string profilesRoot, string currentProfilePath)
+    {
+        // Same pattern as ProfileOnDiskNameValidationTests.CreateIsolatedService.
+        var svc = (ProfileService)RuntimeHelpers.GetUninitializedObject(typeof(ProfileService));
+        SetField(svc, "_logger", NullLogger<ProfileService>.Instance);
+        SetField(svc, "_profilesRootPath", profilesRoot);
+        SetField(svc, "_currentProfilePath", currentProfilePath);
+        return svc;
+    }
+
+    private static string ReadZipEntryText(string zipPath, string entryName)
+    {
+        using var archive = ZipFile.OpenRead(zipPath);
+        var entry = archive.GetEntry(entryName)
+            ?? throw new InvalidOperationException(
+                $"zip entry '{entryName}' not found in {zipPath}: " +
+                string.Join(", ", archive.Entries.Select(e => e.FullName)));
+        using var reader = new StreamReader(entry.Open());
+        return reader.ReadToEnd();
     }
 
     // ── Helpers ────────────────────────────────────────────────────────
