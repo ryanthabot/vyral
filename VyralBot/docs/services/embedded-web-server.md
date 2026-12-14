@@ -78,7 +78,16 @@ on two ports are tracked and clear independently, an unrelated port
 starts freely, and an ephemeral predecessor (requested `0`) blocks its
 actual bound port rather than key `0`; the per-port tracking clear runs
 in a `finally` around the fault logging, so a throwing logger cannot
-strand tracked pending state. Retry/reap (issue #372): the next
+strand tracked pending state. The bounded-disposal timeout/fault
+warnings themselves are likewise guarded and track-before-log
+(issue #433, mirroring DeckServer #414): pending tracking runs before
+the timeout warning, both warnings are try/catch-guarded, and the
+`DisposeAsync()` task creation sits inside the try — so a throwing
+logger can never skip tracking, fault a failed start instead of
+returning honest `false`, or let a later start bind over a still-held
+listener. The reap timeout/clean-reaped logs and the pending-disposal
+refusal warning are guarded likewise, so a throwing logger cannot
+fault the lifecycle call that reaps or refuses. Retry/reap (issue #372): the next
 lifecycle call also retries awaiting the tracked per-port disposals
 and reaps those that settle, so a disposal settled by the next
 restart attempt no longer refuses its port. Issue #424: the reap no

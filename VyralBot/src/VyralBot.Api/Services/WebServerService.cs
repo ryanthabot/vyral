@@ -276,8 +276,24 @@ public class WebServerService : IDisposable
         }
         catch (TimeoutException)
         {
-            _logger.LogWarning(
-                "Pending web server host disposal(s) still did not complete within timeout on retry — remain tracked for the next lifecycle call");
+            // Guarded (issue #433, same class as the bounded-disposal
+            // warnings below and the #418 reap guards): a throwing
+            // logger must not fault this reap/lifecycle call — the
+            // still-pending entries stay tracked and the reap reports
+            // pending regardless. This log sits on StartAsync's
+            // refusal path (before its try), so an unguarded throw
+            // faulted StartAsync instead of returning honest false.
+            try
+            {
+                _logger.LogWarning(
+                    "Pending web server host disposal(s) still did not complete within timeout on retry — remain tracked for the next lifecycle call");
+            }
+            catch
+            {
+                // A logging fault must not fault the lifecycle call;
+                // the entries remain tracked either way.
+            }
+
             return false;
         }
         catch
@@ -305,7 +321,20 @@ public class WebServerService : IDisposable
             }
         }
 
-        _logger.LogInformation("Reaped pending web server host disposal(s)");
+        // Guarded (issue #433, same class as above): a throwing logger
+        // must not fault this reap/lifecycle call — the settled
+        // entries were already pruned above and the reap reports
+        // cleared regardless of the logging outcome.
+        try
+        {
+            _logger.LogInformation("Reaped pending web server host disposal(s)");
+        }
+        catch
+        {
+            // A logging fault must not fault the lifecycle call; the
+            // settled pruning above already stands.
+        }
+
         return true;
     }
 
@@ -377,9 +406,22 @@ public class WebServerService : IDisposable
         // this start.
         if (port != 0 && IsDisposalPendingForPort(port))
         {
-            _logger.LogWarning(
-                "Web server start on port {Port} refused: a previous host disposal for that port is still pending and may still hold the listener.",
-                port);
+            // Guarded (issue #433, same class): this refusal is the
+            // honest-false the pending tracking exists to produce, so
+            // a throwing logger must not fault StartAsync instead of
+            // returning it — the refusal stands either way.
+            try
+            {
+                _logger.LogWarning(
+                    "Web server start on port {Port} refused: a previous host disposal for that port is still pending and may still hold the listener.",
+                    port);
+            }
+            catch
+            {
+                // A logging fault must not fault the start; the
+                // refusal below already stands.
+            }
+
             return false;
         }
 
@@ -1273,23 +1315,61 @@ public class WebServerService : IDisposable
         // but holds its bound listener port (issue #377 def 2).
         port = ResolveBoundPortForTracking(port, app);
 
-        var disposalTask = app.DisposeAsync().AsTask();
+        Task? disposalTask = null;
         try
         {
+            // Creation inside the try (issue #433): a synchronous throw
+            // from DisposeAsync is then caught below as a settled
+            // faulted disposal instead of escaping the method — on the
+            // failed-start path that escape faulted StartAsync instead
+            // of returning its honest false.
+            disposalTask = app.DisposeAsync().AsTask();
             await disposalTask.WaitAsync(RemainingTeardownBudget(teardownDeadline)).ConfigureAwait(false);
             return true;
         }
         catch (TimeoutException)
         {
-            _logger.LogWarning(
-                "Web server host disposal did not complete within timeout during {Context}; disposal is still pending and the listener on port {Port} may still be held (the abandoned disposal continues in the background and any eventual fault will be logged)",
-                context, port);
-            TrackPendingDisposal(disposalTask, port);
+            // Track BEFORE logging (issue #433): the pending entry must
+            // be retained per timeout semantics even if the logger
+            // throws (exceptions inside a catch are not re-caught by
+            // the sibling catch), and the warning itself is guarded so
+            // a logging fault can never fault the caller — the
+            // failed-start teardown would otherwise throw instead of
+            // returning false and leave the port untracked, so a later
+            // start could bind over the still-held listener. Same class
+            // as DeckServer disposal (#411/#414/#419) and the reap logs
+            // (#398/#415/#418). A null task means creation itself threw
+            // the timeout before any disposal existed to track.
+            if (disposalTask != null)
+            {
+                TrackPendingDisposal(disposalTask, port);
+            }
+
+            try
+            {
+                _logger.LogWarning(
+                    "Web server host disposal did not complete within timeout during {Context}; disposal is still pending and the listener on port {Port} may still be held (the abandoned disposal continues in the background and any eventual fault will be logged)",
+                    context, port);
+            }
+            catch
+            {
+                // A logging fault must not fault the caller; the
+                // pending tracking above already stands.
+            }
+
             return false;
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Web server host disposal failed during {Context} on port {Port}", context, port);
+            try
+            {
+                _logger.LogWarning(ex, "Web server host disposal failed during {Context} on port {Port}", context, port);
+            }
+            catch
+            {
+                // A logging fault must not fault the caller (issue #433).
+            }
+
             return true;
         }
     }
