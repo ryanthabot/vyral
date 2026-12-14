@@ -47,6 +47,15 @@
          collections on first run). Resolved at runtime via
          AppContext.BaseDirectory/Content/Vyral.json — same mechanism as BrowserSource. -->
     <Content Include="Content\Vyral.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- In-app documentation (issue #473). DocumentationService.Create() falls
+         back to an AppDocs folder next to the exe in the published layout
+         (Desktop\Vyral), so AppDocs must ship loose next to Vyral.exe —
+         same mechanism as BrowserSource above. publish-exe.ps1 also
+         refreshes it explicitly from the repo in case PublishSingleFile
+         elides loose content files. -->
+    <None Include="..\..\AppDocs\**\*.*" LinkBase="AppDocs">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 
   <PropertyGroup>

@@ -57,6 +57,8 @@ Nothing is cached across renders. If you edit a markdown file (or the manifest) 
 
 `DocumentationService.Create()` (`DocumentationService.cs:57-69`) locates the AppDocs folder at startup: it walks up the directory tree from `AppContext.BaseDirectory` looking for a folder named `AppDocs` (the dev layout puts the exe in `src/VyralBot.UI/bin/...`, so the walk-up finds AppDocs at the repo root, next to `src/`). If the walk-up finds nothing it falls back to an AppDocs folder directly next to the exe (the published layout). When neither exists it returns null and the page shows an error — nothing else in the app degrades. `AppRoot` (the parent of DocsRoot) is the boundary for what counts as a "source file" link.
 
+In the published layout the AppDocs folder next to `Vyral.exe` is shipped content, not user data: `VyralBot.UI.csproj` copies `AppDocs/**` to the publish output next to the exe (the same loose-file mechanism as `BrowserSource`), and `publish-exe.ps1` additionally refreshes `Desktop\Vyral\AppDocs` directly from the repo's `VyralBot\AppDocs` on every publish. That keeps the published app's Documentation page current with the repo docs without any manual copying — if it ever goes stale or missing after an older publish, re-running `publish-exe.ps1` restores it (profiles and other data in the live folder are untouched).
+
 ### The manifest
 
 The nav tree comes entirely from [appdocs.json](../appdocs.json), parsed by `LoadManifest()` (`DocumentationService.cs:71-96`):
