@@ -695,7 +695,12 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
     {
         _logger.LogInformation("User clicked: Change PIN for Profile '{DisplayName}' ({Name})", profile.DisplayName, profile.Name);
         
-        if (profile != CurrentProfile)
+        // Compare by NAME, not reference (issue #491, same pattern as
+        // RequestDeleteProfile/#470): a refreshed list can hand the view a
+        // new instance of the still-current profile while CurrentProfile
+        // holds the old one, and a reference guard would wrongly refuse
+        // the PIN dialog for the active profile.
+        if (CurrentProfile is null || profile.Name != CurrentProfile.Name)
         {
             StatusMessage = "You can only change the PIN for the currently active profile.";
             return;
@@ -893,7 +898,14 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
 
             await _profileService.DeleteProfileAsync(deletedProfile.Name);
 
-            Profiles.Remove(deletedProfile);
+            // Remove by NAME, not the (possibly stale) instance reference:
+            // Profile has no Equals override, so Remove(staleInstance)
+            // would silently leave the deleted profile in the list (#491).
+            var listedProfile = Profiles.FirstOrDefault(p => p.Name == deletedProfile.Name);
+            if (listedProfile is not null)
+            {
+                Profiles.Remove(listedProfile);
+            }
 
             // Issue #470: if the deleted profile was the current one (the
             // confirm path can be reached even though RequestDeleteProfile
