@@ -65,10 +65,28 @@ class ConnectResult {
 /// WebSocket session with the VyralDeck server on the PC.
 /// Plain dart:io WebSocket — LAN-only app, no extra dependencies.
 class DeckConnection {
-  DeckConnection(this.host, this.port);
+  DeckConnection(
+    this.host,
+    this.port, {
+    this.connectTimeout = defaultConnectTimeout,
+    this.closeTimeout = defaultCloseTimeout,
+  });
+
+  /// Max wait for the TCP/WebSocket handshake. A sleepy/dead PC (or wrong
+  /// subnet) can otherwise hang on OS TCP timeouts for tens of seconds with
+  /// the screen stuck on the connecting spinner — the welcome wait in the
+  /// UI never runs. Mirrors the desktop OBS client's bounded connect.
+  static const defaultConnectTimeout = Duration(seconds: 10);
+
+  /// Max wait for the close handshake in [_closeSocket]. A half-open socket
+  /// after a network drop can otherwise wedge every reconnect behind the
+  /// close await; on timeout the socket is abandoned (already nulled).
+  static const defaultCloseTimeout = Duration(seconds: 3);
 
   final String host;
   final int port;
+  final Duration connectTimeout;
+  final Duration closeTimeout;
 
   WebSocket? _socket;
   StreamSubscription? _subscription;
@@ -87,7 +105,7 @@ class DeckConnection {
       final socket = await WebSocket.connect(
         'ws://$host:$port/vyraldeck/ws$query',
         protocols: ['vyraldeck'],
-      );
+      ).timeout(connectTimeout);
       _socket = socket;
       _subscription = socket.listen(
         _onMessage,
@@ -107,6 +125,12 @@ class DeckConnection {
         false,
         'The PC rejected the pairing — pair again with the PIN.',
         rejected: true,
+      );
+    } on TimeoutException {
+      return ConnectResult(
+        false,
+        'Cannot reach $host:$port — timed out after '
+        '${connectTimeout.inSeconds}s. Is VyralBot running on the PC?',
       );
     } catch (e) {
       return ConnectResult(false, 'Connection failed — $e');
@@ -227,8 +251,12 @@ class DeckConnection {
     _socket = null;
     if (socket != null) {
       try {
-        await socket.close();
-      } catch (_) {}
+        await socket.close().timeout(closeTimeout);
+      } catch (_) {
+        // Timed out or errored: abandon the socket (reference already nulled
+        // above) so a later connect() is never wedged behind a half-open
+        // close handshake.
+      }
     }
   }
 
