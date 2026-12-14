@@ -372,6 +372,8 @@ void main() {
         server.port,
         connectTimeout: const Duration(seconds: 5),
         closeTimeout: const Duration(milliseconds: 500),
+        heartbeatInterval: const Duration(milliseconds: 100),
+        maxMissedPongs: 2,
       );
       addTearDown(() async => connection.dispose());
 
@@ -382,12 +384,123 @@ void main() {
       final disconnected = await connection.events
           .firstWhere((event) => event is DisconnectedEvent)
           .timeout(
-            const Duration(seconds: 2),
+            const Duration(seconds: 3),
             onTimeout: () => throw TimeoutException(
                 'dead peer was never detected (no heartbeat teardown)'),
           );
       expect((disconnected as DisconnectedEvent).reason, contains('heartbeat'));
       expect(connection.isConnected, isFalse);
+    });
+
+    test('heartbeat defaults are bounded (10s interval, 3 missed pongs)', () {
+      final connection = DeckConnection('127.0.0.1', 5199);
+      expect(connection.heartbeatInterval,
+          DeckConnection.defaultHeartbeatInterval);
+      expect(connection.heartbeatInterval, const Duration(seconds: 10));
+      expect(connection.maxMissedPongs, DeckConnection.defaultMaxMissedPongs);
+      expect(connection.maxMissedPongs, 3);
+    });
+
+    test('a peer that pongs stays connected across heartbeat intervals',
+        () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final serverSockets = <WebSocket>[];
+      final sub = server.listen((req) async {
+        try {
+          final ws = await WebSocketTransformer.upgrade(req);
+          serverSockets.add(ws);
+          ws.listen((data) {
+            // Mirror DeckServer: answer ping with pong.
+            if (data.toString().contains('"ping"')) {
+              ws.add('{"type":"pong"}');
+            }
+          }, onError: (_) {}, onDone: () {});
+        } catch (_) {}
+      });
+      addTearDown(() async {
+        await sub.cancel();
+        for (final s in serverSockets) {
+          try {
+            await s.close();
+          } catch (_) {}
+        }
+        await server.close(force: true);
+      });
+
+      final connection = DeckConnection(
+        '127.0.0.1',
+        server.port,
+        connectTimeout: const Duration(seconds: 5),
+        closeTimeout: const Duration(milliseconds: 500),
+        heartbeatInterval: const Duration(milliseconds: 100),
+        maxMissedPongs: 2,
+      );
+      addTearDown(() async => connection.dispose());
+
+      final disconnected = <DeckEvent>[];
+      final eventSub = connection.events.listen(disconnected.add);
+      addTearDown(() async => eventSub.cancel());
+
+      final connected = await connection.connect();
+      expect(connected.ok, isTrue, reason: connected.error);
+
+      // Several heartbeat intervals with pong replies: no teardown.
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(connection.isConnected, isTrue);
+      expect(disconnected.whereType<DisconnectedEvent>(), isEmpty);
+    });
+
+    test('dispose during an in-flight connect does not resurrect the session',
+        () async {
+      final gate = Completer<void>();
+      final requestSeen = Completer<void>();
+      final serverDone = Completer<void>();
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final serverSockets = <WebSocket>[];
+      final sub = server.listen((req) async {
+        if (!requestSeen.isCompleted) requestSeen.complete();
+        await gate.future;
+        try {
+          final ws = await WebSocketTransformer.upgrade(req);
+          serverSockets.add(ws);
+          ws.listen((_) {}, onError: (_) {}, onDone: () {
+            if (!serverDone.isCompleted) serverDone.complete();
+          });
+        } catch (_) {}
+      });
+      addTearDown(() async {
+        if (!gate.isCompleted) gate.complete();
+        await sub.cancel();
+        for (final s in serverSockets) {
+          try {
+            await s.close();
+          } catch (_) {}
+        }
+        await server.close(force: true);
+      });
+
+      final connection = DeckConnection(
+        '127.0.0.1',
+        server.port,
+        connectTimeout: const Duration(seconds: 5),
+        closeTimeout: const Duration(milliseconds: 500),
+      );
+      addTearDown(() async => connection.dispose());
+
+      final pending = connection.connect();
+      await requestSeen.future.timeout(const Duration(seconds: 3));
+      await connection.dispose();
+      gate.complete();
+
+      final result = await pending.timeout(const Duration(seconds: 3));
+      expect(result.ok, isFalse,
+          reason: 'a connect disposed mid-handshake must not adopt');
+      expect(connection.isConnected, isFalse);
+      await serverDone.future.timeout(
+        const Duration(seconds: 3),
+        onTimeout: () =>
+            throw TimeoutException('superseded socket was never closed'),
+      );
     });
   });
 }

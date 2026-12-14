@@ -160,13 +160,18 @@ reuses the socket and drops it on any failure so the next press reconnects.
   `deck_screen.dart` (button grid, page switching, long-press edit),
   `tools_screen.dart` (ad-hoc `action` messages without saved buttons).
 - **Services:** `discovery.dart` (UDP 5198 broadcast), `pairing.dart`
-  (`POST /vyraldeck/pair`; the whole exchange is bounded at 10s overall and
+<  (`POST /vyraldeck/pair`; the whole exchange is bounded at 10s overall and
   the reply body is capped at 64KiB, so a host that stalls or trickles the
   response cannot wedge the pairing spinner or grow memory without limit —
   #484), `deck_connection.dart` (WebSocket session,
-  token-authenticated, ping/pong keepalive; connect bounded at 10s and
-  socket close at 3s so a sleepy/dead PC cannot wedge the dial or block
-  reconnects — #448).
+  token-authenticated; connect bounded at 10s and socket close at 3s so a
+  sleepy/dead PC cannot wedge the dial or block reconnects — #448; a dial
+  that completes after its timeout/supersession/dispose is closed on
+  arrival via a connect-generation guard instead of leaking or adopting —
+  #476; periodic `ping` heartbeat every 10s with 3 silent intervals
+  (no inbound frame of any kind) declaring the peer dead and allowing
+  reconnect, since the server only answers pings and has no heartbeat of
+  its own — #476).
 - **Core:** `models.dart` + `action_catalog.dart` mirror the desktop models;
   the catalog is refreshed from `welcome.catalog`.
 - **Widgets:** `button_editor_sheet.dart` — the same editor as desktop, driven
@@ -191,7 +196,9 @@ reuses the socket and drops it on any failure so the next press reconnects.
   warning, no pending entry; timeout still tracks pending before logging).
 - Mobile: `mobile/vyral_deck/test/widget_test.dart` (`flutter test`);
   `mobile/vyral_deck/test/deck_connection_test.dart` (live-state parsing +
-  #448 connect/close timeout and failure-mapping tests);
+<  #448 connect/close timeout and failure-mapping tests + #476 stalled-close
+  abandon via dropping proxy, late-completing-connect close, dispose-during-
+  connect, heartbeat dead-peer detection and healthy-pong pins);
   `mobile/vyral_deck/test/pairing_test.dart` (#484 pairing timeout against
   stalled/trickling hosts, oversized-body cap, happy path and wrong-PIN
   error mapping).
