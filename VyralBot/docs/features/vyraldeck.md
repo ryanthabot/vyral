@@ -33,6 +33,22 @@ through PIN pairing.
   generation fields cleared), fires no `IsRunningChanged(true)`, leaves
   `IsRunning` false and returns `false` — instead of overwriting the dead
   host's state with a false "Server running".
+- **Post-claim fault self-report (issue #532):** a fault surfacing JUST
+  AFTER the grace check (heavy load delaying the bind fault) can no longer
+  be overwritten into a permanent false "running". `StartAsync` stamps a
+  run generation under `_stateLock`, attaches a generation-guarded exit
+  observer to the run task at dispatch, and makes the running claim under
+  the same lock with a liveness+generation recheck. When the host exits
+  unexpectedly on a claimed generation, the observer flips `IsRunning`
+  false, fires `IsRunningChanged(false)`, stops that generation's state
+  pump + discovery responder (a later `StopAsync` is a no-op once not
+  running, so nothing else would stop them), and logs the honest
+  unexpected-exit fault — promptly, with no lifecycle call needed.
+  Intentional stops cannot false-alarm: `StopAsync` and the failed-start
+  teardown advance the generation BEFORE cancelling the run token, so
+  their completions are stale-generation no-ops for the observer; the
+  #485/#402/#411 bounded teardown and the #437 shared stop budget are
+  unchanged.
 - On connect the server sends a `welcome` message: current `layout`, live
   `state` (`Twitch`/`Kick`/`YouTube` keys stay PascalCase — the phone looks
   them up by .NET spelling) and the full action `catalog` (so the mobile
@@ -206,7 +222,13 @@ reuses the socket and drops it on any failure so the next press reconnects.
   `Issue485DeckServerStartHonestyTests.cs` (port grabbed after the probe
   faults Kestrel inside the bind grace: `StartAsync` returns `false`, no
   running event/state, failed-start teardown clears the generation; plus
-  normal start/stop/restart and the occupied-port probe path).
+  normal start/stop/restart and the occupied-port probe path);
+  `Issue532DeckServerPostGraceFaultTests.cs` (fake run task faulted just
+  after the grace check via the `RunTaskFactoryForTests` seam: running
+  flips false + last event false + honest unexpected-exit log + pump/
+  discovery stopped within a bounded wait and no lifecycle call;
+  intentional stop does not false-alarm; in-grace fault keeps #485
+  semantics; source pin for attach-at-dispatch/locked-claim/stop-stamp).
 - Mobile: `mobile/vyral_deck/test/widget_test.dart` (`flutter test`);
   `mobile/vyral_deck/test/deck_connection_test.dart` (live-state parsing +
   #448 connect/close timeout and failure-mapping tests + #476 stalled-close
