@@ -31,7 +31,7 @@ write token, so the app never stores repository credentials.
 | Listing VM | `src/VyralBot.UI/ViewModels/MarketplaceViewModel.cs` |
 | Listing view (overlay in CommandsView) | `src/VyralBot.UI/Views/MarketplaceView.xaml(.cs)` |
 | Export chooser / paste box / share form | `Views/ExportCodeDialog`, `Views/ImportCodeDialog`, `Views/ShareCommandDialog` |
-| Tests | `tests/VyralBot.UI.Tests/MarketplaceServiceTests.cs` |
+| Tests | `tests/VyralBot.UI.Tests/MarketplaceServiceTests.cs`, `MarketplaceCappedReadTests.cs` (download ceilings, issue #449) |
 
 ## What a share contains
 
@@ -74,6 +74,13 @@ All import surfaces (offline code, online sharecode, file) funnel through
   (gzip bombs fail instead of expanding into memory).
 - **Share documents:** `SchemaVersion` > current (1) or a > 4 MB flow payload
   is refused.
+- **Download ceilings (issue #449):** command/rating files are read through a
+  capped stream read (`MaxDownloadBytes`, 16 MiB — comfortably above the 4 MB
+  flow ceiling) and the GitHub contents listing / rating-SHA responses through
+  `MaxListingBytes` (8 MiB); an over-ceiling body stops being read at the cap
+  and is treated as unreadable (entry skipped / stale listing kept), never
+  buffered whole first. The BotGhost error body is likewise read bounded
+  (16 KB → 4k chars) before it reaches the log.
 - **Errors:** UI messages come from `MarketplaceService.DescribeImportError`
   (offline / timeout / generic) — raw exception text is never surfaced;
   details go to the log only.
