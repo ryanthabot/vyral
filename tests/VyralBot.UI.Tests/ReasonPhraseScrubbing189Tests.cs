@@ -320,8 +320,14 @@ internal static class ReasonPhraseEchoAudit
                     int run = CountRun(text, k, '"');
                     if (run >= quotes)
                     {
-                        Blank(buf, k, run);
-                        after = k + run;
+                        // Maximal-run rule (#423, kept in sync with
+                        // FixedDelay300GuardTests): close on exactly
+                        // `quotes` quotes; excess quotes in an over-long
+                        // run are the next literal's opening, not this
+                        // string's closing — blanking the whole run
+                        // would misparse the next literal to EOF.
+                        Blank(buf, k, quotes);
+                        after = k + quotes;
                         return true;
                     }
 

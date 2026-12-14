@@ -102,6 +102,41 @@ public class ReasonPhraseScrubbing369Tests
     }
 
     [Theory]
+    // #423 item 2: ScrubDescription %40 pins. Bare forms keep the host
+    // exactly like Scrub (the scrubbed token carries no '/' or '\\',
+    // so the LightsFailureSanitizer token filter keeps it) — pinned
+    // here because the ScrubDescription theory below previously had
+    // no %40 forms at all.
+    [InlineData("Oops user:CREDVAL369%40host", "host")]
+    [InlineData("Oops user:CREDVAL369%2540host", "host")]
+    [InlineData("Oops user:CREDVAL369%25252540host", "host")]
+    [InlineData("Oops user%2525253ACREDVAL369%40host", "host")]
+    public void ScrubDescription_EncodedAtBare_KeepsHostWithoutLeak(string reason, string host)
+    {
+        var result = LightsFailureSanitizer.ScrubDescription(reason);
+        Assert.Contains(host, result);
+        Assert.DoesNotContain("CREDVAL369", result, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    // #423 item 2 divergence, pinned explicitly: Scrub keeps the host
+    // after %40, but ScrubDescription drops any token containing
+    // "://" or '/' whole (LightsFailureSanitizer token filter), so a
+    // URL-form %40 credential loses its host along with the token.
+    // Safe direction (nothing leaks; host loss only) — pinned so a
+    // future token-filter change cannot silently flip either way.
+    [InlineData("Oops https://user:CREDVAL369%40example.com/path")]
+    [InlineData("Oops https://user:CREDVAL369%2540example.com/path")]
+    [InlineData("Oops https://user:CREDVAL369%252540example.com/path")]
+    [InlineData("Oops https://user:CREDVAL369%25252540example.com/path")]
+    public void ScrubDescription_EncodedAtUrl_DropsTokenWholeWithoutLeak(string reason)
+    {
+        var result = LightsFailureSanitizer.ScrubDescription(reason);
+        Assert.DoesNotContain("CREDVAL369", result, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("example.com", result, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
     // (3) \uXXXX separator escapes (either hex case, %5C variant).
     [InlineData("Oops token\\u003DCREDVAL369")]
     [InlineData("Oops token\\u003dCREDVAL369")]

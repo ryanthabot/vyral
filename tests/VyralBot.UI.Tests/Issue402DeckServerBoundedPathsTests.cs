@@ -299,9 +299,10 @@ public class Issue402DeckServerBoundedPathsTests
 
         // 1. Host disposal is bounded with a warning and pending tracking,
         //    and no bare unbounded disposal await remains.
-        var helper = source.IndexOf("private async Task<bool> DisposeAppBoundedAsync", StringComparison.Ordinal);
-        Assert.True(helper >= 0, "bounded-disposal helper DisposeAppBoundedAsync not found");
-        var helperBody = source.Substring(helper, Math.Min(3000, source.Length - helper));
+        // #423 item 5: balanced-brace extraction instead of a 3000-char
+        // slice (the DeckServer helper is ~1600 chars, so the slice
+        // spilled ~1400 chars into neighbouring methods).
+        var helperBody = ExtractMethodBody(source, "private async Task<bool> DisposeAppBoundedAsync");
         Assert.Contains("app.DisposeAsync().AsTask()", helperBody);
         // Issue #424: the disposal wait is bounded by the stop's shared
         // monotonic deadline (RemainingStopBudget), not a fresh 5s.
@@ -325,9 +326,8 @@ public class Issue402DeckServerBoundedPathsTests
         //    remain), and the socket-layer send links the caller's token
         //    with its own per-send timeout so no caller can await unbounded.
         Assert.DoesNotContain("connection.SendAsync", source);
-        var direct = source.IndexOf("private async Task SendDirectAsync", StringComparison.Ordinal);
-        Assert.True(direct >= 0, "SendDirectAsync helper not found");
-        var directBody = source.Substring(direct, Math.Min(2500, source.Length - direct));
+        // #423 item 5: balanced-brace extraction instead of a 2500-char slice.
+        var directBody = ExtractMethodBody(source, "private async Task SendDirectAsync");
         Assert.Contains("EvictFailedClient", directBody);
         var sendRaw = source.IndexOf("public async Task SendRawAsync(ArraySegment<byte> payload", StringComparison.Ordinal);
         Assert.True(sendRaw >= 0, "DeckClientConnection.SendRawAsync(ArraySegment) not found");
@@ -415,6 +415,34 @@ public class Issue402DeckServerBoundedPathsTests
                 Assert.Fail($"Timed out waiting for {what}.");
             await Task.Delay(20);
         }
+    }
+
+    /// <summary>
+    /// Balanced-brace method-body extraction (Issue413 precedent, #423
+    /// item 5): substring from the method's opening brace to its
+    /// matching close, so pin asserts cannot be satisfied by
+    /// neighbouring methods the way fixed-length slices could.
+    /// </summary>
+    private static string ExtractMethodBody(string source, string signature)
+    {
+        var start = source.IndexOf(signature, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"method '{signature}' not found");
+        var openBrace = source.IndexOf('{', start);
+        Assert.True(openBrace >= 0, $"method '{signature}' has no body opening brace");
+
+        var depth = 0;
+        for (var i = openBrace; i < source.Length; i++)
+        {
+            if (source[i] == '{') depth++;
+            else if (source[i] == '}')
+            {
+                depth--;
+                if (depth == 0)
+                    return source.Substring(openBrace, i - openBrace + 1);
+            }
+        }
+        Assert.Fail($"method '{signature}' body never closes");
+        return string.Empty;
     }
 
     private static string? FindRepoRoot()

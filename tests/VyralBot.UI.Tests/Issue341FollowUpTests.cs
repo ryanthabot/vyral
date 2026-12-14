@@ -41,6 +41,13 @@ public class Issue341FollowUpTests
     [InlineData("await Task.Delay(\n(int)\n300);")]
     [InlineData("var s = $\"{Task.Delay(300)}\";")]
     [InlineData("/* multi\nline */ await Task.Delay(300);")]
+    // #423 item 1 (six-quote masker): a closing run longer than the
+    // delimiter closes on exactly the delimiter count (maximal-run
+    // rule); the excess quotes open the next literal and must not
+    // swallow the wait that follows. Plus legal >3-delimiter raw
+    // strings (4-quote delimiter) before a real wait.
+    [InlineData("var s = \"\"\"x\"\"\"\"\"\"y\"\"\";\nawait Task.Delay(300);")]
+    [InlineData("var s = \"\"\"\"x\"\"\"\";\nawait Task.Delay(300);")]
     public void Guard_DetectsFixed300AcrossLines(string code)
     {
         Assert.True(FixedDelay300GuardTests.IsFixedDelay300(code),
@@ -59,6 +66,11 @@ public class Issue341FollowUpTests
     [InlineData("var s = \"\"\"\nTask.Delay(300)\n\"\"\";\nawait Task.Delay(10);")]
     [InlineData("var s = $\"\nTask.Delay(300)\n\";\nawait Task.Delay(10);")]
     [InlineData("/*\nTask.Delay(300)\n*/")]
+    // #423 item 1: >3-quote delimiters (4- and 6-quote raw strings)
+    // mask their content like the 3-quote form; the wait after the
+    // closing delimiter is a benign 10ms, so nothing may flag.
+    [InlineData("var s = \"\"\"\"\nTask.Delay(300)\n\"\"\"\";\nawait Task.Delay(10);")]
+    [InlineData("var s = \"\"\"\"\"\"\nTask.Delay(300)\n\"\"\"\"\"\";\nawait Task.Delay(10);")]
     public void Guard_IgnoresBannedSpellingInMultiLineNonCode(string code)
     {
         Assert.False(FixedDelay300GuardTests.IsFixedDelay300(code),

@@ -302,13 +302,39 @@ public class Issue365AudioBroadcastStallTests
             $"expected exactly one Encoding.UTF8.GetBytes in the broadcast delegate, found {encodeCount}: {region}");
         var encodeIndex = region.IndexOf("Encoding.UTF8.GetBytes", StringComparison.Ordinal);
         var fanOutIndex = region.IndexOf(".Select(", StringComparison.Ordinal);
-        Assert.True(fanOutIndex < 0 || encodeIndex < fanOutIndex,
+        // #423 item 3: the fan-out is REQUIRED — a missing .Select(
+        // (fanOutIndex < 0) must fail, not short-circuit the ordering
+        // assert vacuously.
+        Assert.True(fanOutIndex >= 0,
+            $"per-client fan-out .Select( not found in the broadcast delegate: {region}");
+        Assert.True(encodeIndex < fanOutIndex,
             $"payload must be encoded before the per-client fan-out: {region}");
 
         // No unbounded send: CancellationToken.None must not appear, and
         // each per-client send carries its own bounded timeout.
         Assert.DoesNotContain("CancellationToken.None", region);
         Assert.Contains("CancellationTokenSource", region);
+
+        // #423 item 3 mutation-sensitive token-flow pin: the per-client
+        // sendCts (created inside the fan-out with the bounded
+        // sendTimeout) must be the token handed to that client's
+        // SendAsync — presence of a CancellationTokenSource somewhere
+        // in the region is not enough.
+        var sendCtsIndex = region.IndexOf("CancellationTokenSource(sendTimeout)", StringComparison.Ordinal);
+        Assert.True(sendCtsIndex > fanOutIndex,
+            $"per-client sendCts must be created inside the fan-out with the bounded sendTimeout: {region}");
+        var sendIndex = region.IndexOf(".SendAsync(", sendCtsIndex, StringComparison.Ordinal);
+        Assert.True(sendIndex > sendCtsIndex,
+            $"per-client SendAsync not found after its sendCts creation: {region}");
+        var tokenIndex = region.IndexOf("sendCts.Token", sendIndex, StringComparison.Ordinal);
+        Assert.True(tokenIndex > sendIndex,
+            $"sendCts.Token must reach the per-client SendAsync call: {region}");
+        var callClose = region.IndexOf("ConfigureAwait(false)", sendIndex, StringComparison.Ordinal);
+        Assert.True(callClose > tokenIndex,
+            $"the SendAsync call carrying sendCts.Token must complete after the token argument: {region}");
+        var sendCall = region.Substring(sendIndex, callClose - sendIndex);
+        Assert.Contains("sendCts.Token", sendCall);
+        Assert.DoesNotContain("CancellationToken.None", sendCall);
     }
 
     // ------------------------------------------------------------------
