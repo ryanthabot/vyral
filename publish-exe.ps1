@@ -31,6 +31,28 @@ if (Test-Path $profilesDir) {
 # 3. Copy ONLY the application files (never delete anything in the live folder).
 Copy-Item -Path (Join-Path $staging "*") -Destination $outDir -Recurse -Force
 
+# 3b. Refresh AppDocs in the live folder from the repo (issue #473).
+#     DocumentationService falls back to AppDocs next to Vyral.exe in the
+#     published layout, so the in-app Documentation page reads from there.
+#     The csproj ships AppDocs in the publish staging output, but
+#     PublishSingleFile can elide loose content files — copy explicitly
+#     from the repo (source of truth) so a published app never serves
+#     missing/stale in-app docs. Touches only $outDir\AppDocs (shipped
+#     content), never profiles/data.
+$appDocsSrc = Join-Path $repo "VyralBot\AppDocs"
+$appDocsDst = Join-Path $outDir "AppDocs"
+if (Test-Path $appDocsSrc) {
+    if (Test-Path $appDocsDst) { Remove-Item -Recurse -Force $appDocsDst }
+    Copy-Item -Path $appDocsSrc -Destination $appDocsDst -Recurse -Force
+    if (-not (Test-Path (Join-Path $appDocsDst "appdocs.json"))) {
+        Write-Warning "AppDocs copied but appdocs.json is missing in $appDocsDst"
+    } else {
+        Write-Host "AppDocs refreshed in $appDocsDst"
+    }
+} else {
+    Write-Warning "Repo AppDocs not found at $appDocsSrc — in-app Documentation will be unavailable in the published app."
+}
+
 # 4. Rename to Vyral.exe.
 $exe = Join-Path $outDir "VyralBot.UI.exe"
 if (Test-Path $exe) { Move-Item -Force $exe (Join-Path $outDir "Vyral.exe") }
