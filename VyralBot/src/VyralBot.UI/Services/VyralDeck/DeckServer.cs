@@ -1417,34 +1417,129 @@ public sealed class DeckServer : IDisposable
         /// budget (issue #424: StopAsync passes its shared stop deadline's
         /// remainder, so a stalled close can never eat past the total
         /// stop budget; the unpair path keeps the plain per-client cap).
+        /// The cap is enforced non-cooperatively (issue #440): the close
+        /// task itself is awaited under the cap, so a socket whose
+        /// CloseAsync ignores its token cannot hang StopAsync past the
+        /// budget — on expiry the socket is aborted/disposed (the same
+        /// synchronous fallback as a cooperative timeout) and the
+        /// abandoned close is observed by a continuation that also owns
+        /// disposing the close CTS (mirroring the abandon-and-track
+        /// shape of DisposeAppBoundedAsync).
         /// </summary>
         public async Task CloseAsync(TimeSpan maxDuration)
         {
             try
             {
-                if (_socket.State == WebSocketState.Open)
+                if (_socket.State != WebSocketState.Open)
                 {
-                    // Bounded close (issue #392): an unbounded token
-                    // here let one stalled phone hang StopAsync (and
-                    // Dispose, which awaits it) indefinitely.
-                    using var closeCts = new CancellationTokenSource();
-                    closeCts.CancelAfter(maxDuration < ClientSocketTimeout ? maxDuration : ClientSocketTimeout);
-                    await _socket.CloseAsync(
+                    return;
+                }
+
+                // Bounded close (issue #392): an unbounded token
+                // here let one stalled phone hang StopAsync (and
+                // Dispose, which awaits it) indefinitely.
+                var cap = maxDuration < ClientSocketTimeout ? maxDuration : ClientSocketTimeout;
+                if (cap < TimeSpan.Zero)
+                {
+                    cap = TimeSpan.Zero;
+                }
+
+                var closeCts = new CancellationTokenSource();
+                closeCts.CancelAfter(cap);
+
+                Task closeTask;
+                try
+                {
+                    closeTask = _socket.CloseAsync(
                         WebSocketCloseStatus.NormalClosure,
                         "Server stopping",
-                        closeCts.Token).ConfigureAwait(false);
+                        closeCts.Token);
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                // Graceful close timed out on a stalled peer — tear the
-                // socket down synchronously instead of leaving shutdown
-                // (or an unpair) waiting on a handshake that never comes.
-                AbortSocket();
+                catch (OperationCanceledException)
+                {
+                    AbortSocket();
+                    closeCts.Dispose();
+                    return;
+                }
+                catch (Exception)
+                {
+                    closeCts.Dispose();
+                    return;
+                }
+
+                try
+                {
+                    await closeTask.WaitAsync(cap).ConfigureAwait(false);
+                    closeCts.Dispose();
+                }
+                catch (TimeoutException)
+                {
+                    // Non-cooperative close (issue #440): the socket
+                    // ignored its cancellation token, so the graceful
+                    // handshake will never be observed inside the cap.
+                    // Tear the socket down synchronously instead of
+                    // leaving shutdown (or an unpair) waiting on it,
+                    // and abandon the close task to an observation
+                    // continuation that disposes the CTS when (if) the
+                    // abandoned close eventually settles.
+                    AbortSocket();
+                    ObserveAbandonedClose(closeTask, closeCts);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Graceful close timed out on a stalled cooperative
+                    // peer — tear the socket down synchronously instead
+                    // of leaving shutdown (or an unpair) waiting on a
+                    // handshake that never comes. The close task has
+                    // settled (its cancellation is what we observed),
+                    // so disposing the CTS here cannot race it.
+                    AbortSocket();
+                    closeCts.Dispose();
+                }
+                catch (Exception)
+                {
+                    if (closeTask.IsCompleted)
+                    {
+                        closeCts.Dispose();
+                    }
+                    else
+                    {
+                        ObserveAbandonedClose(closeTask, closeCts);
+                    }
+                }
             }
             catch (Exception)
             {
             }
+        }
+
+        // Observation for a close abandoned after the cap expired
+        // (issue #440, mirroring DisposeAppBoundedAsync's tracking):
+        // reading Exception observes any eventual fault so it cannot
+        // surface as unobserved, and the continuation owns disposing
+        // the close CTS — disposing it while the abandoned close may
+        // still register on its token would race that close.
+        private static void ObserveAbandonedClose(Task closeTask, CancellationTokenSource closeCts)
+        {
+            _ = closeTask.ContinueWith(
+                completed =>
+                {
+                    try
+                    {
+                        if (completed.IsFaulted)
+                        {
+                            _ = completed.Exception;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        try { closeCts.Dispose(); } catch { }
+                    }
+                },
+                TaskScheduler.Default);
         }
     }
 }

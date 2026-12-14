@@ -107,4 +107,7 @@ a status hint only and never blocks a session.
 `tests/VyralBot.UI.Tests/`: `RestreamArgumentBuilder{,Regression}Tests`,
 `RestreamWave3RegressionTests`, `RestreamWave4Tests` (validation/builder
 agreement, persistence round-trip, key masking),
-`RestreamWave8Tests` (bandwidth hint boundaries + acquisition pinning).
+`RestreamWave8Tests` (bandwidth hint boundaries + acquisition pinning),
+`Issue447RestreamRunLogBoundedTests` (per-run stderr retention is a bounded
+256-line tail; the unattributed-failure fault message still shows the last
+5 lines verbatim).
