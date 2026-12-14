@@ -463,7 +463,10 @@ public class Issue347WebServerTerminationTests
         var helper = source.IndexOf(
             "private async Task<bool> DisposeAppBoundedAsync", StringComparison.Ordinal);
         Assert.True(helper >= 0, "bounded-disposal helper DisposeAppBoundedAsync not found");
-        var helperBody = source.Substring(helper, Math.Min(3000, source.Length - helper));
+        // Window widened from 3000 for the issue #433 guarded-log /
+        // track-before-log expansion of DisposeAppBoundedUntilAsync
+        // (first LogWarning now sits past the old window).
+        var helperBody = source.Substring(helper, Math.Min(4000, source.Length - helper));
         Assert.Contains("app.DisposeAsync().AsTask()", helperBody);
         Assert.Contains("WaitAsync(RemainingTeardownBudget(teardownDeadline))", helperBody);
         Assert.Contains("LogWarning", helperBody);
