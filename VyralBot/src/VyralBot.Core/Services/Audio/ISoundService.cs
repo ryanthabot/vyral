@@ -33,7 +33,17 @@ public interface ISoundService
     /// <summary>
     /// Plays a specific sound file directly (for testing).
     /// </summary>
-    Task PlaySoundFileAsync(string soundFile, float volume = 1.0f);
+    /// <returns>
+    /// True when the sound was dispatched to at least one enabled output
+    /// (local streamer playback and/or the browser-source broadcast); false
+    /// when nothing played — invalid name, file missing, both
+    /// StreamerSoundsEnabled/StreamSoundsEnabled off, stream-only playback
+    /// with no broadcaster available, or a playback failure. Never throws:
+    /// fire-and-forget callers may await and ignore the result, while
+    /// callers that must report honestly (deck buttons, workflow nodes)
+    /// map false onto their own failure surface.
+    /// </returns>
+    Task<bool> PlaySoundFileAsync(string soundFile, float volume = 1.0f);
     
     /// <summary>
     /// Checks if a sound file exists.

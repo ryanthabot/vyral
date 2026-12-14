@@ -129,12 +129,17 @@ public sealed class DeckActionExecutor
                 // Empty Param1 is valid (the default "Stream Deck" title is used),
                 // so resolve the title once — button.Param1.Trim() would NRE below.
                 var alertTitle = string.IsNullOrWhiteSpace(button.Param1) ? "Stream Deck" : button.Param1.Trim();
-                await Alert().ShowAlertAsync(
+                // TryShowAlertAsync reports whether the alert was actually
+                // shown/accepted; ShowAlertAsync would discard that bool and
+                // report success even for a suppressed alert (#459).
+                var shown = await Alert().TryShowAlertAsync(
                     alertTitle,
                     "Stream Deck",
                     NullIfEmpty(button.Param2),
                     applySettings: false).ConfigureAwait(false);
-                return new DeckActionResult(true, $"✅ Alert '{alertTitle}' shown.");
+                return shown
+                    ? new DeckActionResult(true, $"✅ Alert '{alertTitle}' shown.")
+                    : new DeckActionResult(false, $"❌ Alert '{alertTitle}' was not shown (suppressed or failed to display).");
 
             // ── Automation ───────────────────────────────────────────────
             case DeckActionType.WorkflowRun:
@@ -281,9 +286,21 @@ public sealed class DeckActionExecutor
         }
 
         var sound = _services.GetRequiredService<ISoundService>();
+        var fileName = button.Param1.Trim();
+
+        // Existence pre-check (same seam PlaySoundNode uses) so a missing or
+        // invalid name gets a specific not-found failure instead of the
+        // generic did-not-play result below (#459).
+        if (!sound.SoundFileExists(fileName))
+        {
+            return new DeckActionResult(false, $"❌ Sound '{fileName}' not found in the sounds library.");
+        }
+
         var volume = float.TryParse(button.Param2, out var parsed) ? Math.Clamp(parsed, 0f, 1f) : 1f;
-        await sound.PlaySoundFileAsync(button.Param1.Trim(), volume).ConfigureAwait(false);
-        return new DeckActionResult(true, $"🔊 Played {button.Param1.Trim()}.");
+        var played = await sound.PlaySoundFileAsync(fileName, volume).ConfigureAwait(false);
+        return played
+            ? new DeckActionResult(true, $"🔊 Played {fileName}.")
+            : new DeckActionResult(false, $"❌ Sound '{fileName}' did not play — both streamer and stream sound outputs are off, or no audio output is available.");
     }
 
     private async Task<DeckActionResult> RunWorkflowAsync(string name)
