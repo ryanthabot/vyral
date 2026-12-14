@@ -1032,9 +1032,19 @@ public class CurrencyService : ICurrencyService
 
         if (!added)
         {
-            // Rollback - add back to sender
-            await AddCurrencyAsync(fromUsername, fromPlatform, amount,
+            // Rollback - add back to sender. A failed rollback means the
+            // sender debit landed with no credit anywhere (issue #477) —
+            // CRITICAL-log it for manual adjustment, mirroring the bank
+            // deposit-refund compensation shape (#196), so the loss is
+            // distinguishable from a clean "nothing moved" failure.
+            var rolledBack = await AddCurrencyAsync(fromUsername, fromPlatform, amount,
                 "Transfer rollback", "Admin");
+            if (!rolledBack)
+            {
+                _logger.LogCritical(
+                    "CRITICAL: transfer rollback of {Amount} to {FromUser} ({FromPlatform}) did not land after the credit to {ToUser} ({ToPlatform}) failed — the sender debit landed without a receiver credit, manual adjustment may be needed",
+                    amount, fromUsername, fromPlatform, toUsername, toPlatform);
+            }
             return false;
         }
 
@@ -1692,8 +1702,14 @@ public class CurrencyService : ICurrencyService
 
             foreach (var user in page)
             {
-                await AddCurrencyAsync(user.Username, user.Platform, amount, reason, "Admin");
-                count++;
+                // Only successful credits count as recipients (issue #477):
+                // a failed credit is already LogError'd by AddCurrencyAsync,
+                // and counting it would overstate the returned count and
+                // the "Gave ... to N users" log below.
+                if (await AddCurrencyAsync(user.Username, user.Platform, amount, reason, "Admin"))
+                {
+                    count++;
+                }
             }
 
             if (page.Count < pageSize)
