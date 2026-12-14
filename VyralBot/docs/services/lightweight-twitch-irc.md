@@ -37,7 +37,12 @@ Custom WebSocket-based Twitch IRC client. Replaces TwitchLib.Client for lower ov
   (`SendRawBestEffortAsync`, logs and swallows) so a failed protocol send can
   never kill the keep-alive/receive loops. The connect handshake
   (PASS/NICK/CAP/JOIN) uses the throwing path, so a socket dying mid-auth fails
-  the connect instead of silently skipping JOIN.
+  the connect instead of silently skipping JOIN. All sends (chat, PING, PONG,
+  handshake) are additionally **serialized** on a per-socket gate (`_sendGate`,
+  #492) — a WebSocket allows only one outstanding send, and chat/PING/PONG
+  senders run on independent paths — and a queued send rechecks socket
+  openness after acquiring the gate, so one that waited on a dying socket
+  fails honestly at the recheck instead of being written to it.
 - `Disconnect()` — cancels background tasks, disposes
 - `Dispose()` — closes WebSocket gracefully (CloseOutputAsync)
 
@@ -45,7 +50,7 @@ Custom WebSocket-based Twitch IRC client. Replaces TwitchLib.Client for lower ov
 - `ReadMessagesAsync()` — continuous read loop using `ArrayPool<byte>` for buffer management
 - `ProcessIrcMessage(string)` — parses IRC message format, extracts tags (badges, display-name, mod, subscriber, etc.), handles PRIVMSG, PING (sends PONG), NOTICE
 - `KeepAliveAsync()` — sends PING every 60 seconds to maintain connection (best-effort send, #458)
-- `SendRawAsync(string)` — throwing raw send (rechecks socket state, propagates faults)
+- `SendRawAsync(string)` — throwing raw send (serialized on `_sendGate`, rechecks socket state before and after acquiring the gate, propagates faults)
 - `SendRawBestEffortAsync(string)` — best-effort raw send for PING/PONG only (logs a warning and swallows)
 
 ### TwitchMessageEventArgs

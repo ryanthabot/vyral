@@ -53,7 +53,7 @@ Custom Twitch integration using LightweightTwitchIrc (custom WebSocket IRC clien
   - `AuthenticationFailed`
 - **Public methods:**
   - `ConnectAsync(string username, string oauthToken, string channel)` — sends PASS/NICK/CAP REQ (tags,commands)/JOIN, starts read + keepalive tasks
-  - `SendMessageAsync(string message)` — sends PRIVMSG; throws `InvalidOperationException` on any send failure (#458) so callers never report a dropped message as sent. Keep-alive PING / PONG replies stay best-effort (logged, swallowed).
+  - `SendMessageAsync(string message)` — sends PRIVMSG; throws `InvalidOperationException` on any send failure (#458) so callers never report a dropped message as sent. Keep-alive PING / PONG replies stay best-effort (logged, swallowed). All sends are serialized on a per-socket gate (`_sendGate`, #492) with a post-acquire openness recheck, so concurrent chat + protocol sends queue instead of racing the socket's single outstanding send.
   - `Disconnect()` — cancels tasks, disposes
   - `Dispose()` — closes WebSocket gracefully
 - **Internal:** `ReadMessagesAsync()` loop using `ArrayPool<byte>`, `ProcessIrcMessage()` parses IRC tags/badges/PRIVMSG, `KeepAliveAsync()` sends PING every 60 seconds

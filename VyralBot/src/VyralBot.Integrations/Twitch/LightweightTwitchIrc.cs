@@ -12,7 +12,18 @@ namespace VyralBot.Integrations.Twitch;
 public sealed class LightweightTwitchIrc : IDisposable
 {
     private readonly ILogger<LightweightTwitchIrc> _logger;
-    private ClientWebSocket? _webSocket;
+    private WebSocket? _webSocket;
+
+    // Per-socket send gate (#492, cf. the /audio-ws per-client gate #401
+    // and DeckServer's send lock #436): a WebSocket allows only one
+    // outstanding send, but chat sends, the keep-alive PING and read-loop
+    // PONG replies race on independent paths. NEVER disposed: disposing
+    // it while senders queue/hold would throw ObjectDisposedException
+    // from WaitAsync/Release and strand queued chat sends instead of
+    // letting them fail honestly at the post-acquire recheck. It owns no
+    // unmanaged handle (AvailableWaitHandle is never accessed), matching
+    // the undisposed counter gate in TwitchEventSubService.
+    private readonly SemaphoreSlim _sendGate = new(1, 1);
     private CancellationTokenSource? _cts;
     private Task? _readTask;
     private Task? _keepAliveTask;
@@ -45,11 +56,12 @@ public sealed class LightweightTwitchIrc : IDisposable
 
         try
         {
-            _webSocket = new ClientWebSocket();
+            var webSocket = new ClientWebSocket();
+            _webSocket = webSocket;
             _cts = new CancellationTokenSource();
 
             // Connect to Twitch IRC WebSocket
-            await _webSocket.ConnectAsync(new Uri("wss://irc-ws.chat.twitch.tv:443"), _cts.Token);
+            await webSocket.ConnectAsync(new Uri("wss://irc-ws.chat.twitch.tv:443"), _cts.Token);
 
             // Authenticate
             _logger.LogInformation("Sending authentication...");
@@ -88,6 +100,13 @@ public sealed class LightweightTwitchIrc : IDisposable
     /// <see cref="SendRawBestEffortAsync"/> instead; the connect handshake
     /// uses this throwing path so a dead socket mid-auth fails the connect
     /// rather than silently skipping PASS/NICK/JOIN.
+    ///
+    /// Sends are serialized on a per-socket gate (#492): at most one
+    /// outstanding socket send exists at any time, however many paths
+    /// (chat, PING, PONG, handshake) send concurrently. A send that
+    /// queued rechecks socket openness after acquiring the gate, so a
+    /// socket that died while it waited fails loudly here instead of
+    /// being written to.
     /// </summary>
     private async Task SendRawAsync(string message)
     {
@@ -99,9 +118,29 @@ public sealed class LightweightTwitchIrc : IDisposable
             throw new InvalidOperationException("Not connected to Twitch IRC.");
         }
 
-        var bytes = Encoding.UTF8.GetBytes(message + "\r\n");
-        await webSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
-        _lastMessageTime = DateTime.UtcNow;
+        // Serialize sends (#492): one outstanding socket send at a time.
+        // Taken with no token — the holder's own send is the only thing
+        // that can stall the queue (cf. the /audio-ws gate, #401).
+        await _sendGate.WaitAsync();
+        try
+        {
+            // Recheck after acquiring: the socket may have died (or been
+            // disposed) while this send queued. Fail loudly rather than
+            // writing to a dead socket — queued chat sends keep the #458
+            // honest-failure contract.
+            if (webSocket.State != WebSocketState.Open)
+            {
+                throw new InvalidOperationException("Not connected to Twitch IRC.");
+            }
+
+            var bytes = Encoding.UTF8.GetBytes(message + "\r\n");
+            await webSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
+            _lastMessageTime = DateTime.UtcNow;
+        }
+        finally
+        {
+            _sendGate.Release();
+        }
     }
 
     /// <summary>
