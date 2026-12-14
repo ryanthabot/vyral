@@ -283,6 +283,30 @@ public class MarketplaceService
     public const int MaxOfflineCodeChars = 4_000_000;
     public const int MaxFlowJsonChars = 4_000_000;
 
+    /// <summary>
+    /// Hard byte ceiling for a downloaded command/rating file (issue #449).
+    /// Comfortably above <see cref="MaxFlowJsonChars"/> (4× headroom for the
+    /// JSON wrapper, escaping and UTF-8 expansion) so legitimate documents are
+    /// unaffected; anything larger is treated as unreadable and never buffered
+    /// whole into memory first.
+    /// </summary>
+    public const int MaxDownloadBytes = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// Hard byte ceiling for GitHub contents-listing / rating-SHA responses
+    /// (issue #449): these are small metadata JSON documents, so the ceiling
+    /// only ever trips on a hostile or broken response.
+    /// </summary>
+    public const int MaxListingBytes = 8 * 1024 * 1024;
+
+    /// <summary>Bytes read at most from a BotGhost error body before truncating for the log (issue #449; mirrors WebhookLightsClient).</summary>
+    internal const int MaxErrorBodyBytes = 4096 * 4;
+
+    /// <summary>Characters of a BotGhost error body kept in the log line (issue #449).</summary>
+    internal const int MaxErrorBodyChars = 4096;
+
+    private static readonly TimeSpan ErrorBodyReadTimeout = TimeSpan.FromSeconds(5);
+
     /// <summary>Wraps a raw flow document into a fully self-contained paste-able code.</summary>
     public static string EncodeOfflineCode(string flowJson)
     {
@@ -537,7 +561,10 @@ public class MarketplaceService
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, ListApiUrl(settings, CommandsFolder));
             request.Headers.UserAgent.ParseAdd("VyralBot-Marketplace");
-            using var response = await Http.SendAsync(request, cancellationToken);
+            // ResponseHeadersRead is load-bearing (issue #449): the default
+            // buffered option would read the whole body before returning,
+            // defeating the capped read below.
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if ((int)response.StatusCode == 404)
             {
                 // Empty/new marketplace repo — normal, cache as empty.
@@ -559,8 +586,23 @@ public class MarketplaceService
                 return Stale($"Could not reach the GitHub store (HTTP {(int)response.StatusCode}) — press REFRESH to retry.");
             }
 
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            using var json = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+            // Capped read (issue #449): parameterless ReadAsStreamAsync() —
+            // the token overload buffers the whole body — then clamped reads
+            // stop at MaxListingBytes. Over-ceiling throws into the catch
+            // below, preserving the stale-cache behaviour unchanged.
+            byte[] listingBytes;
+            {
+                await using var stream = await response.Content.ReadAsStreamAsync();
+                using var readCts = CreateBodyReadDeadline(cancellationToken);
+                byte[]? bytes = await ReadCappedBytesAsync(stream, MaxListingBytes, readCts.Token);
+                if (bytes == null)
+                {
+                    throw new InvalidDataException($"Marketplace listing exceeded {MaxListingBytes} bytes.");
+                }
+                listingBytes = bytes;
+            }
+
+            using var json = JsonDocument.Parse(listingBytes);
             if (json.RootElement.ValueKind != JsonValueKind.Array)
             {
                 return MarketplaceListing.Empty;
@@ -665,7 +707,7 @@ public class MarketplaceService
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.UserAgent.ParseAdd("VyralBot-Marketplace");
-            using var response = await Http.SendAsync(request, cancellationToken);
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if ((int)response.StatusCode == 404)
             {
                 return null; // no ratings file yet — BotGhost creates it
@@ -677,8 +719,21 @@ public class MarketplaceService
                 return null;
             }
 
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            using var json = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+            // Capped read (issue #449), same shape as the listing fetch:
+            // over-ceiling throws into the catch below (logged, null SHA).
+            byte[] shaBytes;
+            {
+                await using var stream = await response.Content.ReadAsStreamAsync();
+                using var readCts = CreateBodyReadDeadline(cancellationToken);
+                byte[]? bytes = await ReadCappedBytesAsync(stream, MaxListingBytes, readCts.Token);
+                if (bytes == null)
+                {
+                    throw new InvalidDataException($"Rating SHA response exceeded {MaxListingBytes} bytes.");
+                }
+                shaBytes = bytes;
+            }
+
+            using var json = JsonDocument.Parse(shaBytes);
             return json.RootElement.ValueKind == JsonValueKind.Object &&
                    json.RootElement.TryGetProperty("sha", out var sha) &&
                    sha.ValueKind == JsonValueKind.String
@@ -717,13 +772,158 @@ public class MarketplaceService
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.UserAgent.ParseAdd("VyralBot-Marketplace");
-        using var response = await Http.SendAsync(request, ct);
+        // ResponseHeadersRead is load-bearing (issue #449): the default
+        // buffered option reads the whole body before returning, which is
+        // exactly the unbounded buffering being removed. The parameterless
+        // ReadAsStreamAsync() below matters for the same reason — the token
+        // overload buffers the entire content to honour the token; ct is
+        // instead passed to our own clamped reads.
+        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         if (!response.IsSuccessStatusCode)
         {
             return null;
         }
 
-        return await response.Content.ReadAsStringAsync(ct);
+        // Fast reject when the size is declared — no body bytes are read.
+        if (response.Content.Headers.ContentLength > MaxDownloadBytes)
+        {
+            return null;
+        }
+
+        await using var stream = await response.Content.ReadAsStreamAsync();
+        using var readCts = CreateBodyReadDeadline(ct);
+        byte[]? bytes = await ReadCappedBytesAsync(stream, MaxDownloadBytes, readCts.Token);
+        if (bytes == null)
+        {
+            // Over-ceiling: treated as unreadable, exactly like other fetch
+            // failures (entry skipped / command not found / zero ratings).
+            return null;
+        }
+
+        return DecodeBody(bytes, GetContentEncoding(response));
+    }
+
+    /// <summary>
+    /// Deadline for a body read started after headers arrived: with
+    /// ResponseHeadersRead the HttpClient timeout no longer covers the body,
+    /// so link the caller's token with one capped at the client timeout.
+    /// </summary>
+    private static CancellationTokenSource CreateBodyReadDeadline(CancellationToken ct)
+    {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(Http.Timeout);
+        return cts;
+    }
+
+    /// <summary>
+    /// Reads a stream to memory, stopping as soon as more than
+    /// <paramref name="maxBytes"/> bytes are available: returns null without
+    /// draining the rest of the stream. One byte past the cap is requested so
+    /// a body ending exactly at the cap is not misreported as over-ceiling.
+    /// </summary>
+    internal static async Task<byte[]?> ReadCappedBytesAsync(Stream stream, int maxBytes, CancellationToken ct)
+    {
+        using var ms = new MemoryStream();
+        var buffer = new byte[81920];
+        while (true)
+        {
+            int toRead = (int)Math.Min(buffer.Length, (long)maxBytes - ms.Length + 1);
+            if (toRead <= 0)
+            {
+                return null;
+            }
+
+            int read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct);
+            if (read == 0)
+            {
+                break;
+            }
+
+            if (ms.Length + read > maxBytes)
+            {
+                return null;
+            }
+
+            ms.Write(buffer, 0, read);
+        }
+
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// Capped UTF-8 string read over a bare stream (test seam for
+    /// <see cref="DownloadStringAsync"/>): null when the body exceeds
+    /// <paramref name="maxBytes"/>. A BOM is stripped, matching the old
+    /// whole-body string read.
+    /// </summary>
+    internal static async Task<string?> ReadCappedStringAsync(Stream stream, int maxBytes, CancellationToken ct)
+    {
+        byte[]? bytes = await ReadCappedBytesAsync(stream, maxBytes, ct);
+        return bytes == null ? null : DecodeBody(bytes, Encoding.UTF8);
+    }
+
+    /// <summary>Decodes a bounded body honouring its declared charset (UTF-8 fallback) and BOM, as the old whole-body read did.</summary>
+    private static string DecodeBody(byte[] bytes, Encoding encoding)
+    {
+        var preamble = encoding.GetPreamble();
+        int offset = preamble.Length > 0
+            && bytes.Length >= preamble.Length
+            && bytes.AsSpan(0, preamble.Length).SequenceEqual(preamble)
+                ? preamble.Length
+                : 0;
+        string text = encoding.GetString(bytes, offset, bytes.Length - offset);
+        return text.Length > 0 && text[0] == '\uFEFF' ? text[1..] : text;
+    }
+
+    private static Encoding GetContentEncoding(HttpResponseMessage response)
+    {
+        var charset = response.Content.Headers.ContentType?.CharSet?.Trim('"');
+        if (string.IsNullOrWhiteSpace(charset))
+        {
+            return Encoding.UTF8;
+        }
+
+        try
+        {
+            return Encoding.GetEncoding(charset);
+        }
+        catch (Exception)
+        {
+            return Encoding.UTF8;
+        }
+    }
+
+    /// <summary>
+    /// Reads at most <see cref="MaxErrorBodyBytes"/> from a BotGhost error
+    /// body and truncates to <see cref="MaxErrorBodyChars"/> chars for the log
+    /// (issue #449, mirroring WebhookLightsClient): the read is clamped chunk
+    /// by chunk so a hostile/broken relay cannot buffer unboundedly or flood
+    /// the log. A deadline keeps a drip-fed body from holding the read open;
+    /// any read failure collapses to empty (status is still logged by caller).
+    /// </summary>
+    internal static async Task<string> ReadErrorBodyAsync(HttpResponseMessage response)
+    {
+        try
+        {
+            var stream = await response.Content.ReadAsStreamAsync();
+            using var readCts = new CancellationTokenSource(ErrorBodyReadTimeout);
+            var buffer = new byte[4096];
+            using var body = new MemoryStream();
+            while (body.Length < MaxErrorBodyBytes)
+            {
+                var toRead = (int)Math.Min(buffer.Length, MaxErrorBodyBytes - body.Length);
+                var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), readCts.Token);
+                if (read == 0) break;
+                body.Write(buffer, 0, read);
+            }
+
+            string text = DecodeBody(body.ToArray(), GetContentEncoding(response));
+            return text.Length > MaxErrorBodyChars ? text[..MaxErrorBodyChars] : text;
+        }
+        catch (Exception)
+        {
+            return string.Empty;
+        }
     }
 
     // ==================================================================================
@@ -785,14 +985,23 @@ public class MarketplaceService
             };
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", settings.ApiKey);
 
-            using var response = await Http.SendAsync(request);
+            // ResponseHeadersRead so the bounded error-body read below is
+            // what actually bounds the bytes pulled (issue #449).
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
             if (response.IsSuccessStatusCode)
             {
                 return (true, string.Empty);
             }
 
-            string body = await response.Content.ReadAsStringAsync();
-            _logger.LogWarning("BotGhost webhook returned {Status}: {Body}", (int)response.StatusCode, body);
+            string body = await ReadErrorBodyAsync(response);
+            if (body.Length > 0)
+            {
+                _logger.LogWarning("BotGhost webhook returned {Status}: {Body}", (int)response.StatusCode, body);
+            }
+            else
+            {
+                _logger.LogWarning("BotGhost webhook returned {Status}", (int)response.StatusCode);
+            }
             return (false, $"BotGhost rejected the request (HTTP {(int)response.StatusCode}).");
         }
         catch (Exception ex)
