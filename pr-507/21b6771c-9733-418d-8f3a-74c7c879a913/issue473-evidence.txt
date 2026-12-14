@@ -1,0 +1,14 @@
+Issue #473 verification evidence
+================================
+BEFORE FIX:
+- Desktop\Vyral: Vyral.exe=True, BrowserSource=True, AppDocs=False; repo VyralBot\AppDocs = 64 files
+- Issue473PublishedAppDocsTests: Failed 2, Passed 1 (Csproj FAIL, PublishScript FAIL)
+
+AFTER FIX:
+- Issue473PublishedAppDocsTests: Passed 3/3
+- Full suite: Passed 4093, Skipped 3, Failed 8 (timing-flaky Deck/Ngrok/ChatStore); isolated rerun of the 8: Passed 10/10
+- dotnet publish (single-file, Release, win-x64) to TEMP staging: AppDocs exists=True, manifest=True, BrowserSource=True, exe=True, AppDocs files=64
+- Simulated live folder + script refresh: 64 files, 0 hash diffs vs repo, walk-up finds exe-relative AppDocs
+- Dev build output AppDocs\appdocs.json: True
+- publish-exe.ps1 parse errors: 0
+- Overlap: origin/main f5fd64f (#495) touches none of the 4 changed files
