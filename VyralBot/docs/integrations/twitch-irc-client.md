@@ -40,7 +40,7 @@ Custom WebSocket-based Twitch IRC client. Replaces TwitchLib.Client for lower ov
 - **`ReadMessagesAsync()`** — continuous read loop using `ArrayPool<byte>` for buffer management
 - **`ProcessIrcMessage(string)`** — parses IRC message format, extracts tags (badges, display-name, mod, subscriber, etc.), handles PRIVMSG, PING (auto PONG), NOTICE
 - **`KeepAliveAsync()`** — sends PING every 60 seconds to maintain connection (best-effort send)
-- **`SendRawAsync(string)`** — throwing raw send: rechecks socket state, propagates faults. Used by the connect handshake and chat sends.
+- **`SendRawAsync(string)`** — throwing raw send: serialized on a per-socket gate (`_sendGate`, #492 — one outstanding `SendAsync` per socket; cf. #401/#436), rechecks socket state before and after acquiring the gate (a queued send whose socket died while waiting fails at the recheck), propagates faults. Used by the connect handshake and chat sends.
 - **`SendRawBestEffortAsync(string)`** — best-effort variant for PING/PONG only: logs a warning and swallows failures so protocol traffic can never kill the keep-alive/receive loops (#458)
 
 ## TwitchMessageEventArgs
