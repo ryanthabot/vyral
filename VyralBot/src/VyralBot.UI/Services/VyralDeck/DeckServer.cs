@@ -279,8 +279,22 @@ public sealed class DeckServer : IDisposable
             StartDiscoveryResponder();
             StartStatePump();
 
-            // Give Kestrel a beat to bind before reporting success.
+            // Give Kestrel a beat to bind before reporting success — but
+            // only claim running if the host is still alive after the grace
+            // (issue #485, mirroring the WebServerService start-honesty
+            // pins): a bind fault inside the window (e.g. the port grabbed
+            // after IsTcpPortFree released it) faults RunAsync, whose
+            // catch/finally already logged the crash and cleared
+            // _isRunning — claiming success here would overwrite that and
+            // report a dead server as running. Fall into the catch below,
+            // which logs the failure, tears down, and returns false.
             await Task.Delay(300).ConfigureAwait(false);
+            if (_runTask is { IsCompleted: true })
+            {
+                throw new InvalidOperationException(
+                    "VyralDeck server exited during startup before it could be reported running (see the logged bind/start failure).");
+            }
+
             _isRunning = true;
             IsRunningChanged?.Invoke(this, true);
             Log($"Server running on {LanAddress}:{port} (LAN only).");
@@ -288,9 +302,53 @@ public sealed class DeckServer : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to start VyralDeck server on port {Port}", port);
+            // Guarded (issue #414): a throwing logger must not skip the
+            // teardown below (Log() itself is already guarded the same way).
+            try { _logger.LogError(ex, "Failed to start VyralDeck server on port {Port}", port); }
+            catch { }
+
             Log($"Could not start server: {ex.Message}");
             _isRunning = false;
+
+            // Best-effort failed-start teardown (issue #485): a start that
+            // got as far as dispatching the run task may already have
+            // started the discovery responder / state pump and owns a host
+            // — none of that may leak past a failed start (StopAsync is a
+            // no-op while _isRunning is false, so nothing else would ever
+            // stop them). One shared stop-budget deadline bounds the run
+            // wait + host disposal together, mirroring StopAsync (#424);
+            // an abandoned disposal is pending-tracked per port by
+            // DisposeAppBoundedAsync exactly as on the stop path.
+            try
+            {
+                StopStatePump();
+                try { _cts?.Cancel(); } catch { }
+                var teardownDeadline = NewStopDeadline();
+                if (_runTask is { } run)
+                {
+                    try { await run.WaitAsync(RemainingStopBudget(teardownDeadline)).ConfigureAwait(false); }
+                    catch { }
+                }
+
+                StopDiscoveryResponder();
+                if (_app is { } failedApp)
+                {
+                    await DisposeAppBoundedAsync(failedApp, port, teardownDeadline).ConfigureAwait(false);
+                }
+            }
+            catch (Exception teardownEx)
+            {
+                try { _logger.LogWarning(teardownEx, "VyralDeck failed-start teardown errored on port {Port}", port); }
+                catch { }
+            }
+            finally
+            {
+                try { _cts?.Dispose(); } catch { }
+                _cts = null;
+                _runTask = null;
+                _app = null;
+            }
+
             return false;
         }
     }
