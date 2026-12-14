@@ -488,17 +488,31 @@ public partial class ObsHostViewModel : ViewModelBase, IDisposable
                 return;
             }
 
-            Process.Start(new ProcessStartInfo(Environment.ProcessPath)
+            if (App.PendingRestart || App.PendingElevatedRestart)
             {
-                UseShellExecute = true,
-                Verb = "runas", // triggers the elevation prompt
-            });
-            Environment.Exit(0); // the elevated instance takes over
+                return; // restart already in flight — ignore extra clicks (#442)
+            }
+
+            _logger.LogInformation("User requested an elevated restart (restart as administrator)");
+            StatusNote = "Shutting down and restarting Vyral as administrator…";
+
+            // Issue #442: graceful shutdown FIRST. App.OnExit releases the
+            // single-instance mutex, stops the host, kills tracked processes
+            // (zero-orphans) and ONLY THEN spawns the elevated instance
+            // (Verb "runas") from its deferred-restart block. The old code
+            // started the elevated instance here and called Environment.Exit(0),
+            // which skipped OnExit — the elevated instance raced the mutex and
+            // tracked children could orphan. Never Environment.Exit from here.
+            App.PendingElevatedRestart = true;
+            System.Windows.Application.Current?.Shutdown();
         }
         catch (Exception ex)
         {
-            // User cancelled the UAC prompt (or elevation was refused).
-            StatusNote = $"Elevation cancelled: {ex.Message}";
+            // Anything unexpected (e.g. shutdown initiation) must not take the
+            // page down — and must not leave a half-set restart flag behind.
+            App.PendingElevatedRestart = false;
+            _logger.LogError(ex, "Elevated restart could not be initiated");
+            StatusNote = $"Could not restart as administrator: {ex.Message}";
         }
     }
 

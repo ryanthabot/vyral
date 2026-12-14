@@ -61,6 +61,22 @@ public partial class App : Application
     public static bool PendingRestart { get; set; }
 
     /// <summary>
+    /// Set by the Full OBS tab's "Restart Vyral as administrator" action
+    /// (#442): OnExit spawns the SAME executable with the <c>runas</c> verb
+    /// (elevated) as its LAST step — only after the single-instance mutex was
+    /// released and all cleanup ran (host stopped, tracked processes killed
+    /// via ProcessManager, webhooks/OBS/restream wound down). The old code
+    /// launched the elevated instance FIRST and then called
+    /// Environment.Exit(0), which skipped OnExit entirely: the elevated
+    /// instance raced this mutex ("Vyral is already running") and tracked
+    /// children could orphan (zero-orphans rule). A declined UAC prompt at
+    /// spawn time is logged in OnExit, never thrown. Only ever set this
+    /// together with Application.Current.Shutdown() — the spawn happens
+    /// exclusively in OnExit's deferred restart block.
+    /// </summary>
+    public static bool PendingElevatedRestart { get; set; }
+
+    /// <summary>
     /// Folder holding the rolling Serilog log files. Next to the executable
     /// (<c>AppDomain.CurrentDomain.BaseDirectory\logs</c>), which is correct
     /// for both the dev bin layout and the installed single-file publish —
@@ -1539,10 +1555,48 @@ public partial class App : Application
             // Give the OS a moment to clean up
             System.Threading.Thread.Sleep(100);
 
-            // LAST step of all: if the user asked for a restart, launch a detached
+            // LAST step of all: if the user asked for an ELEVATED restart (#442),
+            // spawn the run-as variant here — only now, after the instance mutex
+            // was released (above) and the full cleanup ran: host stopped, tracked
+            // processes killed (zero-orphans), webhooks/OBS/restream wound down.
+            // The old path launched the elevated instance BEFORE shutdown and
+            // Environment.Exit(0)'d straight past OnExit, so the new instance
+            // raced this mutex ("Vyral is already running") and tracked children
+            // could orphan. A declined UAC prompt throws ERROR_CANCELLED (1223)
+            // from ShellExecute — log it; never let a spawn failure fault exit.
+            if (PendingElevatedRestart)
+            {
+                try
+                {
+                    var elevatedExe = Environment.ProcessPath;
+                    if (!string.IsNullOrWhiteSpace(elevatedExe) && System.IO.File.Exists(elevatedExe))
+                    {
+                        Log.Information("Elevated restart requested — launching the new instance as administrator");
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(elevatedExe)
+                        {
+                            UseShellExecute = true,
+                            Verb = "runas", // triggers the UAC elevation prompt
+                        });
+                    }
+                    else
+                    {
+                        Log.Error("Elevated restart requested but the executable path is unavailable");
+                    }
+                }
+                catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+                {
+                    // ERROR_CANCELLED — the user declined the UAC prompt.
+                    Log.Information("Elevation declined by the user — the elevated restart was cancelled");
+                }
+                catch (Exception ex)
+                {
+                    Log.Error(ex, "Failed to schedule the elevated application restart");
+                }
+            }
+            // Otherwise, if the user asked for a plain restart, launch a detached
             // helper that waits ~3s (old process gone, mutex released, ports and
             // file locks settled) and only then starts the new instance.
-            if (PendingRestart)
+            else if (PendingRestart)
             {
                 try
                 {
