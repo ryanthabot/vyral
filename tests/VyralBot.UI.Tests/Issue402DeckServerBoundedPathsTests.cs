@@ -303,7 +303,9 @@ public class Issue402DeckServerBoundedPathsTests
         Assert.True(helper >= 0, "bounded-disposal helper DisposeAppBoundedAsync not found");
         var helperBody = source.Substring(helper, Math.Min(3000, source.Length - helper));
         Assert.Contains("app.DisposeAsync().AsTask()", helperBody);
-        Assert.Contains("WaitAsync(TimeSpan.FromSeconds(5))", helperBody);
+        // Issue #424: the disposal wait is bounded by the stop's shared
+        // monotonic deadline (RemainingStopBudget), not a fresh 5s.
+        Assert.Contains("WaitAsync(RemainingStopBudget(stopDeadline))", helperBody);
         Assert.Contains("LogWarning", helperBody);
         Assert.Contains("TrackPendingDisposal(disposalTask, port)", helperBody);
         Assert.DoesNotContain("await _app.DisposeAsync", source);

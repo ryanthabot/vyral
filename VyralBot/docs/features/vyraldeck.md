@@ -48,7 +48,12 @@ through PIN pairing.
   normal disconnect); unpair (`DisconnectDeviceAsync`) fans its closes out
   concurrently instead of awaiting them one by one; and `StopAsync` bounds
   the Kestrel host disposal itself at 5s (`DisposeAppBoundedAsync`, mirroring
-  `WebServerService` #347/#366) — on timeout it warns, tracks the abandoned
+  `WebServerService` #347/#366). Issue #424: those phases no longer stack
+  their own bounds — client closes (still capped at the per-client 2s as a
+  `min()` inside `CloseAsync`), the run-task wait and the host disposal all
+  draw from ONE shared 5s monotonic stop budget (mirroring WebServer #396),
+  so a fully stalled stop caps at ~5s total instead of ~12s even though
+  `Dispose` sync-blocks on the same path; on timeout it warns, tracks the abandoned
   disposal per port (continuation observes any eventual fault), refuses a
   same-port restart until it settles, and does not claim a clean
   "Server stopped" while the listener may still be held. The bounded-path
