@@ -242,5 +242,5 @@ Where the major subsystems live and which doc covers them:
 | [CHANGELOG.md](CHANGELOG.md) | Release changelog |
 | [release-qa-checklist.md](release-qa-checklist.md) | Manual pre-release QA checklist (build, tests, smoke pass) |
 | [BUILD_WARNINGS_AND_FIXES.md](BUILD_WARNINGS_AND_FIXES.md) | Build warnings and fixes log |
-| [TESTING_KICK_WEBHOOK_FLOW.md](TESTING_KICK_WEBHOOK_FLOW.md) | Kick webhook flow testing guide |
+| [TESTING_KICK_WEBHOOK_FLOW.md](TESTING_KICK_WEBHOOK_FLOW.md) | Kick testing guide — chat via Pusher, webhooks for follows/bans |
 | [TWITCH_SETUP_WIZARD_AUDIT.md](TWITCH_SETUP_WIZARD_AUDIT.md) | Twitch setup wizard audit (historical reference) |
