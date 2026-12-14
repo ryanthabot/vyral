@@ -81,14 +81,11 @@ No WebSocket, no webhook — a poll loop (`PollLoopAsync`, `YouTubeChatService.c
 
 1. **Find a live chat.** `FindActiveLiveChatIdAsync` (lines 447-469) queries `liveBroadcasts?mine=true` with `broadcastStatus=active` first, then falls back to **all** broadcasts — upcoming and testing broadcasts also carry a `liveChatId`, so the app can attach before you actually go live.
 2. **Poll messages.** `GET youtube/v3/liveChat/messages?liveChatId=...&part=snippet,authorDetails` with a `pageToken` for pagination (lines 301-371).
-3. **Honor the API's cadence.** The response includes `pollingIntervalMillis`; the loop adopts it verbatim (default 5000 ms if never told otherwise) — this keeps the app inside YouTube's quota guidance:
+3. **Honor the API's cadence — safely.** The response includes `pollingIntervalMillis`; the loop adopts it for the *next* poll only after the current batch has been processed, via `ResolvePollingIntervalMs` (default 5000 ms if never told otherwise) — this keeps the app inside YouTube's quota guidance without letting a malformed value hurt the poll: a missing/non-integer/out-of-range value keeps the previous interval (`TryGetInt32`, never throws), and valid values are clamped to 1000–60000 ms so a 0 cannot hot-loop the API quota and a negative cannot make `Task.Delay` throw every iteration (#460):
 
 ```csharp
-// Update polling interval from YouTube's recommendation
-if (root.TryGetProperty("pollingIntervalMillis", out var intervalProp))
-{
-    _pollingIntervalMs = intervalProp.GetInt32();
-}
+// After the items above are processed:
+_pollingIntervalMs = ResolvePollingIntervalMs(root, _pollingIntervalMs);
 ```
 
 4. **Handle stream end.** A 403/404 during polling clears the cached `liveChatId` and returns to broadcast discovery, retrying every 30 seconds (`YouTubeChatService.cs:281-289`).

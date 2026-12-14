@@ -26,6 +26,15 @@ public sealed class RestreamEngine : IDisposable
 
     private const int MaxConsecutiveUnattributedFailures = 3;
 
+    /// <summary>
+    /// How many trailing stderr lines a single FFmpeg run retains for the
+    /// unattributed-failure fault message (its last 5). Bounded on purpose:
+    /// <c>-loglevel info</c> emits repeated warnings for the whole session,
+    /// so retaining every line would grow memory without bound on a
+    /// multi-hour restream (#447).
+    /// </summary>
+    private const int RunLogTailCapacity = 256;
+
     private readonly IProcessManager _processManager;
     private readonly ILogger<RestreamEngine> _logger;
     private readonly SemaphoreSlim _mutex = new(1, 1);
@@ -191,7 +200,7 @@ public sealed class RestreamEngine : IDisposable
 
             var startedAt = DateTimeOffset.UtcNow;
             Process? process = null;
-            var runLog = new List<string>(256);
+            var runLog = new Queue<string>(RunLogTailCapacity);
             var sawPublisher = false;
             var implicatedId = (string?)null;
             var implicatedDetail = (string?)null;
@@ -253,7 +262,11 @@ public sealed class RestreamEngine : IDisposable
             // pipe buffer (the gap the ngrok launcher has).
             var stderrPump = PumpAsync(process.StandardError, line =>
             {
-                runLog.Add(line);
+                runLog.Enqueue(line);
+                if (runLog.Count > RunLogTailCapacity)
+                {
+                    runLog.Dequeue();
+                }
                 if (line.StartsWith("Input #", StringComparison.Ordinal))
                 {
                     sawPublisher = true;

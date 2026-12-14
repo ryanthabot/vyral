@@ -65,6 +65,14 @@ returning `false` (they never throw for DB faults), so every balance move in
 - **Duel winner credit fails (loser debit already landed):** the duel is
   voided and the loser's stake is refunded; if the refund also fails, the
   message says so and points at a moderator instead of announcing a win.
+- **Heist winner shares are credited in full.** Stakes are deducted on join,
+  so resolution credits each winner their full proportional share of the pot
+  (their deducted stake included; net profit is share − stake). In the
+  all-winners outcome every share equals its stake, so crediting the full
+  share returns the stake and leaves winners whole — balances are unchanged
+  by the stake round-trip, matching the "split the pot" announcement
+  (issue #474; previously the `share <= stake` case credited nothing and
+  destroyed winners' stakes).
 - **Heist winner share credit fails:** that winner is excluded from the paid
   split announcement and their stake is refunded (also honestly reported if
   the refund fails).
@@ -226,6 +234,19 @@ same redemption. Pinned by
 shrinks below threshold on sweep for both maps, concurrent
 Approve+Reject under eviction pressure still yields exactly one outcome,
 and pin/semaphore balance on success, fault, and wait-failure exits).
+
+**Follow-ups (issue #466).** The two remaining discarded `AddCurrencyAsync`
+bools outside `CurrencyGameService` now follow the same checked pattern.
+`!gamble` checks its win-payout credit: a failed payout does not announce a
+win — the escrowed stake is refunded and the failure is reported in chat; if
+the refund also fails, it is CRITICAL-logged for manual adjustment and chat
+says the stake could not be refunded. `SocialGoalService` credits a currency
+goal reward *before* persisting `RewardApplied=true`: a failed credit is
+CRITICAL-logged, the completion is recorded with `RewardApplied=false` (no
+completion log or `ViewerGoalCompletedEvent`), and the next evaluation
+retries the credit — so the reward is never lost behind a row claiming it
+was already applied. Pinned by
+`tests/VyralBot.UI.Tests/Issue466DiscardedCreditFailureTests.cs`.
 
 ## Watchtime behavior
 

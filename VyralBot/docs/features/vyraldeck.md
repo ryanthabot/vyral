@@ -63,6 +63,11 @@ through PIN pairing.
   `min()` inside `CloseAsync`), the run-task wait and the host disposal all
   draw from ONE shared 5s monotonic stop budget (mirroring WebServer #396),
   so a fully stalled stop caps at ~5s total instead of ~12s even though
+  Issue #440: the per-client close cap is now also non-cooperative — the
+  close task itself is awaited under the cap, so a socket whose
+  `CloseAsync` ignores its token is aborted/disposed at cap expiry (the
+  abandoned close observed by a continuation that owns the close CTS)
+  instead of hanging the stop past the shared budget forever.
   `Dispose` sync-blocks on the same path; on timeout it warns, tracks the abandoned
   disposal per port (continuation observes any eventual fault), refuses a
   same-port restart until it settles, and does not claim a clean
@@ -155,7 +160,10 @@ reuses the socket and drops it on any failure so the next press reconnects.
   `deck_screen.dart` (button grid, page switching, long-press edit),
   `tools_screen.dart` (ad-hoc `action` messages without saved buttons).
 - **Services:** `discovery.dart` (UDP 5198 broadcast), `pairing.dart`
-  (`POST /vyraldeck/pair`), `deck_connection.dart` (WebSocket session,
+  (`POST /vyraldeck/pair`; the whole exchange is bounded at 10s overall and
+  the reply body is capped at 64KiB, so a host that stalls or trickles the
+  response cannot wedge the pairing spinner or grow memory without limit —
+  #484), `deck_connection.dart` (WebSocket session,
   token-authenticated, ping/pong keepalive; connect bounded at 10s and
   socket close at 3s so a sleepy/dead PC cannot wedge the dial or block
   reconnects — #448).
@@ -183,4 +191,7 @@ reuses the socket and drops it on any failure so the next press reconnects.
   warning, no pending entry; timeout still tracks pending before logging).
 - Mobile: `mobile/vyral_deck/test/widget_test.dart` (`flutter test`);
   `mobile/vyral_deck/test/deck_connection_test.dart` (live-state parsing +
-  #448 connect/close timeout and failure-mapping tests).
+  #448 connect/close timeout and failure-mapping tests);
+  `mobile/vyral_deck/test/pairing_test.dart` (#484 pairing timeout against
+  stalled/trickling hosts, oversized-body cap, happy path and wrong-PIN
+  error mapping).
