@@ -62,7 +62,7 @@ public class Issue131HonestyTests
     public void PlatformsView_FacebookCard_IsDisabledComingSoon_NoClickHandler()
     {
         var xaml = ReadRepoFile(PlatformsViewRelativePath);
-        var section = Slice(xaml, "<!-- Facebook Gaming Card", "<!-- Rumble Card");
+        var section = SourcePin.ExtractSection(xaml, "<!-- Facebook Gaming Card", "<!-- Rumble Card");
 
         Assert.Contains("IsEnabled=\"False\"", section);
         Assert.Contains("Opacity=\"0.6\"", section);
@@ -76,7 +76,7 @@ public class Issue131HonestyTests
     public void PlatformsView_RumbleCard_IsDisabledComingSoon_NoClickHandler()
     {
         var xaml = ReadRepoFile(PlatformsViewRelativePath);
-        var section = Slice(xaml, "<!-- Rumble Card", "<!-- WebView Setup");
+        var section = SourcePin.ExtractSection(xaml, "<!-- Rumble Card", "<!-- WebView Setup");
 
         Assert.Contains("IsEnabled=\"False\"", section);
         Assert.Contains("Opacity=\"0.6\"", section);
@@ -97,15 +97,6 @@ public class Issue131HonestyTests
         Assert.DoesNotContain("SelectRumbleAsync", source);
         Assert.DoesNotContain("Facebook Gaming support is coming soon — account linking is already compatible.", source);
         Assert.DoesNotContain("Rumble support is coming soon — account linking is already compatible.", source);
-    }
-
-    private static string Slice(string text, string startMarker, string endMarker)
-    {
-        var start = text.IndexOf(startMarker, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"Marker not found: {startMarker}");
-        var end = text.IndexOf(endMarker, start, StringComparison.Ordinal);
-        Assert.True(end > start, $"End marker not found after {startMarker}: {endMarker}");
-        return text[start..end];
     }
 
     private static string ReadRepoFile(string relativePath)

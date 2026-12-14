@@ -213,14 +213,8 @@ public class Issue461DeckServerSyncThrowDisposalTests
     public void DisposeAppBounded_CreatesDisposalInsideTryAndTracksBeforeLogging_SourcePin()
     {
         var source = ReadDeckServerSource();
-        var methodStart = source.IndexOf(
-            "private async Task<bool> DisposeAppBoundedAsync(WebApplication app, int port, long stopDeadline)",
-            StringComparison.Ordinal);
-        Assert.True(methodStart >= 0, "deadline DisposeAppBoundedAsync not found — update the #461 tests");
-        var methodEnd = source.IndexOf(
-            "private void TrackPendingDisposal", methodStart, StringComparison.Ordinal);
-        Assert.True(methodEnd > methodStart, "TrackPendingDisposal not found after DisposeAppBoundedAsync");
-        var body = source.Substring(methodStart, methodEnd - methodStart);
+        var body = SourcePin.ExtractMethodBody(source,
+            "private async Task<bool> DisposeAppBoundedAsync(WebApplication app, int port, long stopDeadline)");
 
         var tryAt = body.IndexOf("try", StringComparison.Ordinal);
         var createAt = body.IndexOf("app.DisposeAsync().AsTask()", StringComparison.Ordinal);

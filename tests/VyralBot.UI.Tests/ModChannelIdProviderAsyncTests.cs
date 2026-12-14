@@ -59,7 +59,7 @@ public class ModChannelIdProviderAsyncTests
                 "Could not locate the repo root from " + AppContext.BaseDirectory);
 
         var appSource = File.ReadAllText(Path.Combine(root, AppRelativePath));
-        var wiring = Extract(appSource, "modEngine.ModChannelIdProvider =", "modEngine.ModerationInvoker");
+        var wiring = SourcePin.ExtractSection(appSource, "modEngine.ModChannelIdProvider =", "modEngine.ModerationInvoker");
 
         Assert.DoesNotContain(".GetAwaiter().GetResult()", wiring);
         Assert.DoesNotContain("ModChannelIdProvider?.Invoke()", wiring);
@@ -158,15 +158,6 @@ public class ModChannelIdProviderAsyncTests
 
     private static DiscordBot Bot(string id, string? modChannelId)
         => new() { Id = id, Name = id, ModChannelId = modChannelId };
-
-    private static string Extract(string source, string startMarker, string endMarker)
-    {
-        var start = source.IndexOf(startMarker, StringComparison.Ordinal);
-        Assert.True(start >= 0, $"Could not find '{startMarker}' in source.");
-        var end = source.IndexOf(endMarker, start, StringComparison.Ordinal);
-        Assert.True(end > start, $"Could not find '{endMarker}' after '{startMarker}' in source.");
-        return source[start..end];
-    }
 
     private static string? FindRepoRoot()
     {

@@ -659,7 +659,7 @@ public class ChatStoreBoundedChannelTests
             Assert.True(File.Exists(path), $"Expected source file at {path}");
             var source = File.ReadAllText(path);
 
-            var block = ExtractSafeStoreBlock(source);
+            var block = SourcePin.ExtractMethodBody(source, "void SafeStoreAsync");
             if (block.Contains("Task.Run("))
             {
                 violations.Add($"{relative}: SafeStoreAsync still launches a per-message Task.Run");
@@ -678,26 +678,6 @@ public class ChatStoreBoundedChannelTests
 
         Assert.True(violations.Count == 0,
             "per-message Task.Run store writes remain:\n" + string.Join("\n", violations));
-    }
-
-    /// <summary>Extracts the SafeStoreAsync method body via brace matching.</summary>
-    private static string ExtractSafeStoreBlock(string source)
-    {
-        var at = source.IndexOf("void SafeStoreAsync", StringComparison.Ordinal);
-        Assert.True(at >= 0, "SafeStoreAsync not found — update the #54 tests");
-        var openBrace = source.IndexOf('{', at);
-        Assert.True(openBrace >= 0, "SafeStoreAsync has no body opening brace");
-        var depth = 0;
-        for (var i = openBrace; i < source.Length; i++)
-        {
-            if (source[i] == '{') depth++;
-            else if (source[i] == '}' && --depth == 0)
-            {
-                return source[openBrace..(i + 1)];
-            }
-        }
-
-        throw new InvalidOperationException("Unbalanced braces in SafeStoreAsync");
     }
 
     // ------------------------------------------------------------------

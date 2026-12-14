@@ -38,7 +38,7 @@ public class PerMessageChatLoggingTests
         Assert.True(File.Exists(path), $"Expected source file at {path}");
         var source = File.ReadAllText(path);
 
-        var block = ExtractMethodBlock(source, "void OnMessageReceived");
+        var block = SourcePin.ExtractMethodBody(source, "void OnMessageReceived");
 
         var violations = new List<string>();
         if (block.Contains("LogInformation("))
@@ -64,7 +64,7 @@ public class PerMessageChatLoggingTests
         Assert.True(File.Exists(path), $"Expected source file at {path}");
         var source = File.ReadAllText(path);
 
-        var block = ExtractMethodBlock(source, "Task ProcessChatMessageAsync");
+        var block = SourcePin.ExtractMethodBody(source, "Task ProcessChatMessageAsync");
 
         var violations = new List<string>();
         if (block.Contains("LogInformation("))
@@ -100,26 +100,6 @@ public class PerMessageChatLoggingTests
         var youTube = File.ReadAllText(youTubePath);
         Assert.Contains("YouTube chat poll loop started", youTube);
         Assert.Contains("LogInformation(", youTube);
-    }
-
-    /// <summary>Extracts a method body via brace matching from its signature.</summary>
-    private static string ExtractMethodBlock(string source, string signature)
-    {
-        var at = source.IndexOf(signature, StringComparison.Ordinal);
-        Assert.True(at >= 0, $"Method '{signature}' not found — update the #65 tests");
-        var openBrace = source.IndexOf('{', at);
-        Assert.True(openBrace >= 0, $"Method '{signature}' has no body opening brace");
-        var depth = 0;
-        for (var i = openBrace; i < source.Length; i++)
-        {
-            if (source[i] == '{') depth++;
-            else if (source[i] == '}' && --depth == 0)
-            {
-                return source[openBrace..(i + 1)];
-            }
-        }
-
-        throw new InvalidOperationException($"Unbalanced braces in '{signature}'");
     }
 
     private static string? FindRepoRoot()

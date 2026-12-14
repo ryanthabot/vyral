@@ -177,11 +177,7 @@ public class Issue409WebServerTeardownClockTests
     {
         var source = ReadWebServerServiceSource();
 
-        var stop = source.IndexOf("public async Task StopAsync()", StringComparison.Ordinal);
-        Assert.True(stop >= 0, "public StopAsync() not found");
-        var end = source.IndexOf("private async Task StopAsyncViaGate()", stop, StringComparison.Ordinal);
-        Assert.True(end > stop, "StopAsyncViaGate() not found after public StopAsync()");
-        var body = source.Substring(stop, end - stop);
+        var body = SourcePin.ExtractMethodBody(source, "public async Task StopAsync()");
 
         var signal = body.IndexOf("_shutdownSignal.TrySetResult()", StringComparison.Ordinal);
         var gate = body.IndexOf("StopAsyncViaGate()", StringComparison.Ordinal);

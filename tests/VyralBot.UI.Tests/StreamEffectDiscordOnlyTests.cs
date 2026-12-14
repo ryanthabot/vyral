@@ -45,16 +45,10 @@ public class StreamEffectDiscordOnlyTests
         => File.ReadAllText(Path.Combine(RepoRoot(),
             "VyralBot", "src", "VyralBot.UI", "ViewModels", "ChatViewModel.cs"));
 
-    /// <summary>Source of OnChatMessageReceivedAsync only (up to the next handler).</summary>
+    /// <summary>Body of OnChatMessageReceivedAsync only.</summary>
     private static string GenericHandlerSource()
-    {
-        var src = ChatViewModelSource();
-        var start = src.IndexOf("private async Task OnChatMessageReceivedAsync", StringComparison.Ordinal);
-        Assert.True(start >= 0, "OnChatMessageReceivedAsync not found in ChatViewModel.cs");
-        var end = src.IndexOf("private async Task On", start + 10, StringComparison.Ordinal);
-        Assert.True(end > start, "End of OnChatMessageReceivedAsync not found");
-        return src.Substring(start, end - start);
-    }
+        => SourcePin.ExtractMethodBody(ChatViewModelSource(),
+            "private async Task OnChatMessageReceivedAsync");
 
     [Fact]
     public void GenericHandler_DetectsStreamEffectVerbs_AndRepliesDiscordOnly()
