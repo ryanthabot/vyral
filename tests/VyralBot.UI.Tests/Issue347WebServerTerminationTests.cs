@@ -461,13 +461,20 @@ public class Issue347WebServerTerminationTests
     {
         var source = ReadWebServerServiceSource();
 
-        var helper = source.IndexOf(
-            "private async Task<bool> DisposeAppBoundedAsync", StringComparison.Ordinal);
-        Assert.True(helper >= 0, "bounded-disposal helper DisposeAppBoundedAsync not found");
-        // Window widened from 3000 for the issue #433 guarded-log /
-        // track-before-log expansion of DisposeAppBoundedUntilAsync
-        // (first LogWarning now sits past the old window).
-        var helperBody = source.Substring(helper, Math.Min(4000, source.Length - helper));
+        // #423 item 5 (same seam as #402/#396): balanced-brace extraction
+        // instead of a fixed-length slice. The slice started at the
+        // DisposeAppBoundedAsync WRAPPER (~450 chars: it only forwards
+        // with a fresh deadline) and spilled into
+        // DisposeAppBoundedUntilAsync, which is where all four asserts
+        // below actually live — the slice was load-bearing (main later
+        // widened it 3000->4000 for the #433 guarded-log/track-before-log
+        // expansion of the Until routine; extraction makes the window
+        // moot). Extract the Until routine for the asserts and pin the
+        // wrapper forward separately.
+        var wrapperBody = ExtractMethodBody(source, "private async Task<bool> DisposeAppBoundedAsync");
+        Assert.Contains("DisposeAppBoundedUntilAsync(", wrapperBody);
+        Assert.Contains("NewTeardownDeadline()", wrapperBody);
+        var helperBody = ExtractMethodBody(source, "private async Task<bool> DisposeAppBoundedUntilAsync");
         Assert.Contains("app.DisposeAsync().AsTask()", helperBody);
         Assert.Contains("WaitAsync(RemainingTeardownBudget(teardownDeadline))", helperBody);
         Assert.Contains("LogWarning", helperBody);
@@ -600,6 +607,34 @@ public class Issue347WebServerTerminationTests
                 "Could not locate the repo root from " + AppContext.BaseDirectory);
         return File.ReadAllText(Path.Combine(
             root, "VyralBot/src/VyralBot.Api/Services/WebServerService.cs"));
+    }
+
+    /// <summary>
+    /// Balanced-brace method-body extraction (Issue413 precedent, #423
+    /// item 5): substring from the method's opening brace to its
+    /// matching close, so pin asserts cannot be satisfied by
+    /// neighbouring methods the way fixed-length slices could.
+    /// </summary>
+    private static string ExtractMethodBody(string source, string signature)
+    {
+        var start = source.IndexOf(signature, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"method '{signature}' not found");
+        var openBrace = source.IndexOf('{', start);
+        Assert.True(openBrace >= 0, $"method '{signature}' has no body opening brace");
+
+        var depth = 0;
+        for (var i = openBrace; i < source.Length; i++)
+        {
+            if (source[i] == '{') depth++;
+            else if (source[i] == '}')
+            {
+                depth--;
+                if (depth == 0)
+                    return source.Substring(openBrace, i - openBrace + 1);
+            }
+        }
+        Assert.Fail($"method '{signature}' body never closes");
+        return string.Empty;
     }
 
     private static List<int> FindAll(string source, string needle)

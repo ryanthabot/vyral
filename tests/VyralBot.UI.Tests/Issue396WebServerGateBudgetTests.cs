@@ -228,9 +228,10 @@ public class Issue396WebServerGateBudgetTests
         var race = source.Substring(readiness, raceEnd - readiness);
         Assert.Contains("_shutdownSignal.Task", race);
 
-        var dispose = source.IndexOf("public void Dispose()", StringComparison.Ordinal);
-        Assert.True(dispose >= 0, "Dispose() not found");
-        var disposeBody = source.Substring(dispose, Math.Min(2500, source.Length - dispose));
+        // #423 item 5: balanced-brace extraction instead of a 2500-char
+        // slice (Dispose() is ~2200 chars, so the slice spilled into
+        // the following method).
+        var disposeBody = ExtractMethodBody(source, "public void Dispose()");
         var signal = disposeBody.IndexOf("_shutdownSignal.TrySetResult()", StringComparison.Ordinal);
         var gateStop = disposeBody.IndexOf("StopAsyncViaGate().GetAwaiter()", StringComparison.Ordinal);
         Assert.True(signal >= 0, "Dispose does not signal _shutdownSignal");
@@ -247,10 +248,9 @@ public class Issue396WebServerGateBudgetTests
         var failedStart = CatchSegment(source);
         AssertSingleDeadlineSegment(failedStart, "failed-start teardown");
 
-        var stop = source.Substring(
-            source.IndexOf("private async Task StopAsyncCore()", StringComparison.Ordinal));
-        var stopEnd = stop.IndexOf("private async Task<bool> DisposeAppBoundedAsync", StringComparison.Ordinal);
-        if (stopEnd > 0) stop = stop.Substring(0, stopEnd);
+        // #423 item 5: balanced-brace extraction of StopAsyncCore
+        // instead of the marker-to-next-method substring.
+        var stop = ExtractMethodBody(source, "private async Task StopAsyncCore()");
         AssertSingleDeadlineSegment(stop, "StopAsyncCore");
     }
 
@@ -270,10 +270,56 @@ public class Issue396WebServerGateBudgetTests
 
     private static string CatchSegment(string source)
     {
-        var catchAt = source.IndexOf("Failed to start web server", StringComparison.Ordinal);
-        Assert.True(catchAt >= 0, "failed-start catch not found");
-        var segment = source.Substring(catchAt, Math.Min(3000, source.Length - catchAt));
-        return segment;
+        // #423 item 5: balanced-brace extraction of the enclosing catch
+        // block instead of a 3000-char slice from the marker (which
+        // spilled past the catch close into the next method).
+        return ExtractCatchBlock(source, "Failed to start web server");
+    }
+
+    /// <summary>
+    /// Balanced-brace extraction (Issue413 precedent, #423 item 5): the
+    /// substring from a method's opening brace to its matching close.
+    /// </summary>
+    private static string ExtractMethodBody(string source, string signature)
+    {
+        var start = source.IndexOf(signature, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"method '{signature}' not found");
+        var openBrace = source.IndexOf('{', start);
+        Assert.True(openBrace >= 0, $"method '{signature}' has no body opening brace");
+        return ExtractBalancedBlock(source, openBrace, $"method '{signature}'");
+    }
+
+    /// <summary>
+    /// Balanced-brace extraction of the <c>catch</c> block enclosing
+    /// <paramref name="marker"/>: nearest preceding catch keyword, then
+    /// brace-matching from its opening brace.
+    /// </summary>
+    private static string ExtractCatchBlock(string source, string marker)
+    {
+        var markerAt = source.IndexOf(marker, StringComparison.Ordinal);
+        Assert.True(markerAt >= 0, $"catch marker '{marker}' not found");
+        var catchAt = source.LastIndexOf("catch", markerAt, StringComparison.Ordinal);
+        Assert.True(catchAt >= 0, $"enclosing catch for '{marker}' not found");
+        var openBrace = source.IndexOf('{', catchAt);
+        Assert.True(openBrace >= 0 && openBrace < markerAt, $"catch block for '{marker}' has no opening brace before the marker");
+        return ExtractBalancedBlock(source, openBrace, $"catch block containing '{marker}'");
+    }
+
+    private static string ExtractBalancedBlock(string source, int openBrace, string what)
+    {
+        var depth = 0;
+        for (var i = openBrace; i < source.Length; i++)
+        {
+            if (source[i] == '{') depth++;
+            else if (source[i] == '}')
+            {
+                depth--;
+                if (depth == 0)
+                    return source.Substring(openBrace, i - openBrace + 1);
+            }
+        }
+        Assert.Fail($"{what} body never closes");
+        return string.Empty;
     }
 
     // ------------------------------------------------------------------

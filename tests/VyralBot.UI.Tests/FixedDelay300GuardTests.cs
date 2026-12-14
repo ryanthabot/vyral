@@ -751,8 +751,16 @@ public class FixedDelay300GuardTests
                     var run = CountRun(text, k, '"');
                     if (run >= quotes)
                     {
-                        Blank(buf, k, run);
-                        after = k + run;
+                        // Maximal-run rule (#423): a closing run closes
+                        // on exactly `quotes` quotes — blank only those
+                        // and resume scanning right after them. Blanking
+                        // the WHOLE over-long run consumes the next
+                        // literal's opening quotes (run = close + open),
+                        // whose content then masks to EOF and hides a
+                        // following fixed wait. Excess quotes are the
+                        // next token's opening and are stripped afresh.
+                        Blank(buf, k, quotes);
+                        after = k + quotes;
                         return true;
                     }
 

@@ -341,10 +341,13 @@ public class Issue377WebServerPendingDisposalTests
     public void PendingDisposalContinuation_ClearsTrackingInFinally_SourcePin()
     {
         var source = ReadWebServerServiceSource();
-        var track = source.IndexOf(
-            "private void TrackPendingDisposal", StringComparison.Ordinal);
-        Assert.True(track >= 0, "TrackPendingDisposal not found — update the #377 tests");
-        var body = source.Substring(track, Math.Min(4000, source.Length - track));
+        // #423 item 3: balanced-brace method extraction (Issue413
+        // precedent) instead of a fixed 4000-char slice, which spilled
+        // ~1600 chars past TrackPendingDisposal into
+        // IsDisposalPendingForPort — whose Remove(port) satisfied the
+        // old Contains checks even with the finally clear deleted.
+        var body = ExtractMethodBody(source, "private void TrackPendingDisposal");
+        Assert.DoesNotContain("IsDisposalPendingForPort", body);
 
         var continueWith = body.IndexOf("ContinueWith", StringComparison.Ordinal);
         Assert.True(continueWith >= 0, "pending-disposal observation continuation not found");
@@ -355,7 +358,19 @@ public class Issue377WebServerPendingDisposalTests
             + "around the fault logging (issue #377 def 3)");
         var afterFinally = continuation.Substring(finallyAt);
         Assert.Contains("_pendingDisposals", afterFinally);
-        Assert.Contains("Remove", afterFinally);
+
+        // Mutation-sensitive identity guard (#423 item 3): inside the
+        // finally, the clear must remove ONLY this disposal's own
+        // entry — TryGetValue + ReferenceEquals(tracked, completed)
+        // strictly before the Remove(port) it guards.
+        var identityGuard = afterFinally.IndexOf(
+            "ReferenceEquals(tracked, completed)", StringComparison.Ordinal);
+        Assert.True(identityGuard >= 0,
+            "the finally clear must identity-guard on ReferenceEquals(tracked, completed) "
+            + "so a newer disposal for the same port keeps its entry");
+        var removeAt = afterFinally.IndexOf("_pendingDisposals.Remove(port)", identityGuard, StringComparison.Ordinal);
+        Assert.True(removeAt > identityGuard,
+            "the identity-guarded _pendingDisposals.Remove(port) must follow the ReferenceEquals guard");
     }
 
     // ------------------------------------------------------------------
@@ -559,6 +574,33 @@ public class Issue377WebServerPendingDisposalTests
                 Assert.Fail($"Timed out waiting for {what}.");
             await Task.Delay(25);
         }
+    }
+
+    /// <summary>
+    /// Balanced-brace method-body extraction (Issue413 precedent): the
+    /// substring from the method's opening brace to its matching close,
+    /// so assertions cannot be satisfied by neighbouring methods.
+    /// </summary>
+    private static string ExtractMethodBody(string source, string signature)
+    {
+        var start = source.IndexOf(signature, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"method '{signature}' not found");
+        var openBrace = source.IndexOf('{', start);
+        Assert.True(openBrace >= 0, $"method '{signature}' has no body opening brace");
+
+        var depth = 0;
+        for (var i = openBrace; i < source.Length; i++)
+        {
+            if (source[i] == '{') depth++;
+            else if (source[i] == '}')
+            {
+                depth--;
+                if (depth == 0)
+                    return source.Substring(openBrace, i - openBrace + 1);
+            }
+        }
+        Assert.Fail($"method '{signature}' body never closes");
+        return string.Empty;
     }
 
     private static string ReadWebServerServiceSource()
