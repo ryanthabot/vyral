@@ -13,7 +13,10 @@ Twitch chat integration using a custom WebSocket IRC client (`LightweightTwitchI
   - `ConnectAsync(string username, string accessToken, string channel)`
   - `ConnectAsync(string username, string accessToken, string? refreshToken, string channel)` — also connects EventSub
   - `DisconnectAsync()`
-  - `SendMessageAsync(string message)`
+  - `SendMessageAsync(string message)` — throws `InvalidOperationException` when
+    not connected or when the IRC send fails (#458); failures propagate to
+    callers (deck chat-send reports ❌, mod notices report not-sent) instead of
+    being swallowed by the IRC client.
 - **Helix moderation APIs (Wave 3 — drive auto-mod via
   `TwitchModerationAdapter`, see `services/moderation.md`):**
   - `TimeoutUserAsync(string username, TimeSpan duration, string reason)` —

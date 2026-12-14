@@ -240,7 +240,11 @@ public class TwitchService : ITwitchService, ITwitchChatModeApplier, IDisposable
     }
 
     /// <summary>
-    /// Sends a chat message.
+    /// Sends a chat message. Throws <see cref="InvalidOperationException"/>
+    /// when not connected or when the IRC send fails (#458): the entry check
+    /// alone cannot cover a socket that dies between it and the send, so the
+    /// failure from <see cref="LightweightTwitchIrc.SendMessageAsync"/>
+    /// propagates to the caller instead of being swallowed.
     /// </summary>
     public async Task SendMessageAsync(string message)
     {
