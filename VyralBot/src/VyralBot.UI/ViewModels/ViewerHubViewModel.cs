@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.Threading;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -37,6 +38,19 @@ public partial class ViewerHubViewModel : ViewModelBase
 
     [ObservableProperty]
     private string? _statusMessage;
+
+    // #510: bumped whenever a new status message is shown. A delayed clear
+    // only clears while the generation it captured is still current, so an
+    // earlier save's pending clear cannot erase a later save's message early.
+    private int _statusGeneration;
+
+    partial void OnStatusMessageChanged(string? value)
+    {
+        if (value is not null)
+        {
+            Interlocked.Increment(ref _statusGeneration);
+        }
+    }
 
     // ===== Linking =====
 
@@ -797,8 +811,17 @@ public partial class ViewerHubViewModel : ViewModelBase
 
     private async Task ClearStatusAfterDelayAsync()
     {
+        // #510: stamp this clear with a fresh generation. Incrementing here
+        // (not only in OnStatusMessageChanged) matters when a later save sets
+        // the SAME message text: the property setter is then a no-op and no
+        // change hook fires, but this save must still supersede any earlier
+        // save's pending clear.
+        var generation = Interlocked.Increment(ref _statusGeneration);
         await Task.Delay(2000);
-        StatusMessage = null;
+        if (Volatile.Read(ref _statusGeneration) == generation)
+        {
+            StatusMessage = null;
+        }
     }
 }
 
