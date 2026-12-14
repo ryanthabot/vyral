@@ -301,8 +301,14 @@ public class Issue402DeckServerBoundedPathsTests
         //    and no bare unbounded disposal await remains.
         // #423 item 5: balanced-brace extraction instead of a 3000-char
         // slice (the DeckServer helper is ~1600 chars, so the slice
-        // spilled ~1400 chars into neighbouring methods).
-        var helperBody = ExtractMethodBody(source, "private async Task<bool> DisposeAppBoundedAsync");
+        // spilled ~1400 chars into neighbouring methods). Post-#437 the
+        // 2-arg DisposeAppBoundedAsync is a forwarding wrapper and the
+        // asserts live in the 3-arg deadline overload (the merged #424
+        // WaitAsync assert below assumed slice spill from the wrapper).
+        var wrapperBody = ExtractMethodBody(source, "private async Task<bool> DisposeAppBoundedAsync");
+        Assert.Contains("DisposeAppBoundedAsync(app, port, NewStopDeadline())", wrapperBody);
+        var helperBody = ExtractMethodBody(source,
+            "private async Task<bool> DisposeAppBoundedAsync(WebApplication app, int port, long stopDeadline)");
         Assert.Contains("app.DisposeAsync().AsTask()", helperBody);
         // Issue #424: the disposal wait is bounded by the stop's shared
         // monotonic deadline (RemainingStopBudget), not a fresh 5s.
