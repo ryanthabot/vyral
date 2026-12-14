@@ -321,9 +321,18 @@ public class CurrencyGamePayoutFailure456Tests
             // Made whole for the failed credit: stake refunded (== the failed
             // diff at equal bets), so the winner is back to the seed balance.
             Assert.Equal(SeedBalance, currency.BalanceOf(winner));
-            // The failed share must not be claimed as paid out.
-            Assert.False(result.Message.Contains("split") && result.Message.Contains($"@{winner}"),
-                $"Heist claimed the failed share was paid: {result.Message}");
+            // The failed share must not be claimed as paid out. Check only the
+            // "Winners: ... split ..." segment: when both participants win, the
+            // other winner is legitimately announced as paid while the failed
+            // winner is named in the separate refund sentence — the previous
+            // whole-message check flaked on that correct message (#497 reruns).
+            var splitAt = result.Message.IndexOf(" split", StringComparison.Ordinal);
+            var winnersAt = result.Message.IndexOf("Winners:", StringComparison.Ordinal);
+            if (winnersAt >= 0 && splitAt > winnersAt)
+            {
+                var paidSegment = result.Message[winnersAt..splitAt];
+                Assert.DoesNotContain($"@{winner}", paidSegment);
+            }
         }
 
         Assert.True(exercised, "No resolution attempted a winner share credit (test is vacuous).");

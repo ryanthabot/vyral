@@ -453,17 +453,51 @@ public class CurrencyGameService : ICurrencyGameService, IDisposable
         var refundedWinners = new List<HeistParticipant>();
         var unrefundedWinners = new List<HeistParticipant>();
         var winnerTotalBet = winners.Sum(w => w.Amount);
-        foreach (var winner in winners)
+
+        // Integer arithmetic: the double form float-truncates exact shares
+        // (30/44*44 = 29.999... -> 29), shorting winners in the all-winners
+        // case where share must equal stake exactly (#474 review).
+        // Largest-remainder apportionment (#497): floored proportional shares
+        // sum to less than the pot whenever the division is inexact, and the
+        // remainder (always < number of winners, since each fractional part is
+        // < 1) would vanish — points already deducted from losers paid to
+        // nobody while the announcement claimed the full pot was split.
+        // Distribute the leftover points one each to the winners with the
+        // largest fractional remainders (ties by join order, so the split is
+        // deterministic), making the shares sum exactly to totalPot. A winner
+        // whose share credit fails below follows the same rule as their share
+        // leg: their allocated share (including any top-up) is not paid to
+        // anyone else; they receive only their stake refund.
+        var shares = new int[winners.Count];
+        var remainders = new long[winners.Count];
+        long floorSum = 0;
+        for (var i = 0; i < winners.Count; i++)
         {
-            // Integer arithmetic: the double form float-truncates exact shares
-            // (30/44*44 = 29.999... -> 29), shorting winners in the all-winners
-            // case where share must equal stake exactly (#474 review).
-            var share = (int)((long)winner.Amount * totalPot / winnerTotalBet);
+            var exact = (long)winners[i].Amount * totalPot;
+            shares[i] = (int)(exact / winnerTotalBet);
+            remainders[i] = exact % winnerTotalBet;
+            floorSum += shares[i];
+        }
+        var leftover = (int)(totalPot - floorSum);
+        foreach (var idx in Enumerable.Range(0, winners.Count)
+                     .OrderByDescending(i => remainders[i])
+                     .ThenBy(i => i)
+                     .Take(leftover))
+        {
+            shares[idx]++;
+        }
+
+        var paidAmount = 0;
+        for (var i = 0; i < winners.Count; i++)
+        {
+            var winner = winners[i];
+            var share = shares[i];
 
             var paid = await _currencyService.AddCurrencyAsync(winner.Username, platform, share, "Heist win", "Gamble");
             if (paid)
             {
                 paidWinners.Add(winner);
+                paidAmount += share;
                 continue;
             }
 
@@ -488,8 +522,13 @@ public class CurrencyGameService : ICurrencyGameService, IDisposable
         var message = $"🏦 Heist complete! {winners.Count}/{participants.Count} survived!";
         if (paidWinners.Count > 0)
         {
+            // Announce the amount actually credited to the paid winners, not
+            // the full pot (#497): when every winner is paid this equals
+            // totalPot (largest-remainder shares sum to it), but when some
+            // winners were refunded/unrefunded instead, their undistributed
+            // shares must not be claimed as split by the paid winners.
             var paidNames = string.Join(", ", paidWinners.Select(w => $"@{w.Username}"));
-            message += $" Winners: {paidNames} split {totalPot:N0} {currencyName}!";
+            message += $" Winners: {paidNames} split {paidAmount:N0} {currencyName}!";
         }
         if (refundedWinners.Count > 0)
         {

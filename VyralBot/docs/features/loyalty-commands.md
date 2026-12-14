@@ -73,9 +73,18 @@ returning `false` (they never throw for DB faults), so every balance move in
   by the stake round-trip, matching the "split the pot" announcement
   (issue #474; previously the `share <= stake` case credited nothing and
   destroyed winners' stakes).
+- **Heist partial-winner rounding (largest remainder).** Floored proportional
+  shares can sum below the pot (e.g. bets 10/20/7, pot 37: floors 12 + 24 =
+  36); the leftover points (always fewer than the number of winners) are
+  distributed one each to the winners with the largest fractional remainders,
+  ties broken by join order, so credited shares sum exactly to the pot and
+  the points deducted from losers reach winners (issue #497). The
+  announcement states the amount actually credited to paid winners — equal
+  to the full pot when every winner is paid.
 - **Heist winner share credit fails:** that winner is excluded from the paid
   split announcement and their stake is refunded (also honestly reported if
-  the refund fails).
+  the refund fails). Their allocated share (including any remainder top-up)
+  is not paid to anyone else and is excluded from the announced split amount.
 
 ## Redeem behavior (`!redeem`) — atomic + workflow fan-out
 
