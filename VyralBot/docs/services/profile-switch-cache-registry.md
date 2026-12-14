@@ -17,7 +17,7 @@ registered cache on the switch thread itself; the bus subscriptions
 remain as belt-and-braces (a second clear is harmless).
 
 ## Source Files
-- `src/VyralBot.Core/Services/Profiles/IProfileSwitchCacheRegistry.cs` — the seam and its implementation: `Register(Action)` (duplicate registrations of the same delegate are a no-op) and `InvalidateAll()` (snapshots the callback list under a lock, then invokes each callback on the caller's thread; a throwing callback is logged at Warning and skipped — `InvalidateAll` never throws and never blocks remaining callbacks). No unregister: registration is process-lifetime and every production registrant is a DI singleton (tests construct a fresh registry per test).
+- `src/VyralBot.Core/Services/Profiles/IProfileSwitchCacheRegistry.cs` — the seam and its implementation: `Register(Action)` (duplicate registrations of the same delegate are a no-op) and `InvalidateAll()` (snapshots the callback list under a lock, then invokes each callback on the caller's thread; a throwing callback is logged at Warning and skipped — `InvalidateAll` never throws and never blocks remaining callbacks; the failure warning itself is try/catch-guarded since issue #435, so a throwing logger can neither abort the loop nor propagate into `SwitchProfileAsync` ahead of the `ProfileSwitchedEvent` publish). No unregister: registration is process-lifetime and every production registrant is a DI singleton (tests construct a fresh registry per test).
 - `src/VyralBot.Core/Services/Profiles/ProfileService.cs` — `SwitchProfileAsync` invokes `InvalidateAll()` after rewriting `current_profile.txt` (and clearing its cached current profile), before publishing `ProfileSwitchedEvent`.
 - `src/VyralBot.UI/App.xaml.cs` — registers the `IProfileSwitchCacheRegistry` singleton next to `IProfileService`; consumers receive it as an optional constructor parameter, so construction without it (tests, tools) keeps the bus-only path.
 
@@ -72,3 +72,9 @@ even when the starting load then fails before refilling (behavioural
 pin), and the immediate clear is an O(1) swap-reference clear with the log
 outside the lock while loads are counted before waiting on the lock
 (source pin).
+
+`tests/VyralBot.UI.Tests/Issue435ProfileSwitchThrowingLoggerTests.cs` (issue
+#435) — a logger throwing on Warning cannot make `InvalidateAll` throw or
+skip the callbacks after a throwing one, and a real `SwitchProfileAsync`
+still completes and publishes `ProfileSwitchedEvent` under the same staged
+faults.
