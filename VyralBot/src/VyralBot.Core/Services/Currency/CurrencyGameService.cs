@@ -438,7 +438,14 @@ public class CurrencyGameService : ICurrencyGameService, IDisposable
                 $"🏦 The heist failed! All {participants.Count} participants lost their bets.");
         }
 
-        // Distribute total pot evenly among winners (proportional to bet).
+        // Distribute total pot among winners (proportional to bet). Stakes
+        // were deducted on join, so each winner is credited their FULL
+        // share — the stake comes back as part of the share and the net
+        // profit is share - stake. In the all-winners outcome the share
+        // equals the stake (totalPot == winnerTotalBet), so crediting the
+        // full share is exactly what returns the deducted stake and leaves
+        // winners whole; treating share <= stake as "nothing to credit"
+        // destroyed every winner's stake (#474).
         // AddCurrencyAsync reports failure by false (never throws): a failed
         // winner share must not be claimed as paid — refund the winner's
         // stake instead and say so in the announcement (#456).
@@ -449,13 +456,8 @@ public class CurrencyGameService : ICurrencyGameService, IDisposable
         foreach (var winner in winners)
         {
             var share = (int)((double)winner.Amount / winnerTotalBet * totalPot);
-            if (share <= winner.Amount)
-            {
-                paidWinners.Add(winner); // no credit needed to settle this share
-                continue;
-            }
 
-            var paid = await _currencyService.AddCurrencyAsync(winner.Username, platform, share - winner.Amount, "Heist win", "Gamble");
+            var paid = await _currencyService.AddCurrencyAsync(winner.Username, platform, share, "Heist win", "Gamble");
             if (paid)
             {
                 paidWinners.Add(winner);
@@ -463,8 +465,8 @@ public class CurrencyGameService : ICurrencyGameService, IDisposable
             }
 
             _logger.LogWarning(
-                "Heist winner share credit of {Profit} to {Username} on {Platform} failed; refunding stake {Stake}",
-                share - winner.Amount, winner.Username, platform, winner.Amount);
+                "Heist winner share credit of {Share} to {Username} on {Platform} failed; refunding stake {Stake}",
+                share, winner.Username, platform, winner.Amount);
             var refunded = await _currencyService.AddCurrencyAsync(
                 winner.Username, platform, winner.Amount, "Heist stake refund", "Gamble");
             if (refunded)

@@ -65,6 +65,14 @@ returning `false` (they never throw for DB faults), so every balance move in
 - **Duel winner credit fails (loser debit already landed):** the duel is
   voided and the loser's stake is refunded; if the refund also fails, the
   message says so and points at a moderator instead of announcing a win.
+- **Heist winner shares are credited in full.** Stakes are deducted on join,
+  so resolution credits each winner their full proportional share of the pot
+  (their deducted stake included; net profit is share − stake). In the
+  all-winners outcome every share equals its stake, so crediting the full
+  share returns the stake and leaves winners whole — balances are unchanged
+  by the stake round-trip, matching the "split the pot" announcement
+  (issue #474; previously the `share <= stake` case credited nothing and
+  destroyed winners' stakes).
 - **Heist winner share credit fails:** that winner is excluded from the paid
   split announcement and their stake is refunded (also honestly reported if
   the refund fails).
