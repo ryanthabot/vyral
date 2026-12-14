@@ -675,7 +675,11 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
     {
         _logger.LogInformation("User clicked: Delete Profile '{DisplayName}' ({Name})", profile.DisplayName, profile.Name);
         
-        if (profile == CurrentProfile)
+        // Compare by NAME, not reference (issue #470): LoadProfilesAsync
+        // normally hands the view the same instance held in CurrentProfile,
+        // but a refreshed list with a stale CurrentProfile reference would
+        // make a reference-equality guard wave the delete through.
+        if (CurrentProfile is not null && profile.Name == CurrentProfile.Name)
         {
             _logger.LogWarning("Cannot delete currently active profile");
             StatusMessage = "Cannot delete the currently active profile.";
@@ -875,21 +879,34 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
 
         try
         {
-            _logger.LogInformation("Deleting profile: {ProfileName}", _profileToDelete.Name);
-            
+            var deletedProfile = _profileToDelete;
+            _logger.LogInformation("Deleting profile: {ProfileName}", deletedProfile.Name);
+
             // Clear database connection to release file locks
             if (_dataService is UI.Services.ProfileAwareDataService profileAwareService)
             {
                 profileAwareService.ClearConnection();
             }
-            
+
             // Give the system time to release file handles
             await Task.Delay(200);
-            
-            await _profileService.DeleteProfileAsync(_profileToDelete.Name);
-            
-            Profiles.Remove(_profileToDelete);
-            StatusMessage = $"Profile '{_profileToDelete.DisplayName}' deleted successfully.";
+
+            await _profileService.DeleteProfileAsync(deletedProfile.Name);
+
+            Profiles.Remove(deletedProfile);
+
+            // Issue #470: if the deleted profile was the current one (the
+            // confirm path can be reached even though RequestDeleteProfile
+            // refuses the active profile), the VM must not keep presenting
+            // the deleted profile as current — MainViewModel's
+            // ProfileSwitchedEvent teardown replaces this VM, but its
+            // handler can lag while this stale state is on screen.
+            if (CurrentProfile is not null && CurrentProfile.Name == deletedProfile.Name)
+            {
+                CurrentProfile = null;
+            }
+
+            StatusMessage = $"Profile '{deletedProfile.DisplayName}' deleted successfully.";
             
             _profileToDelete = null;
             ShowDeleteConfirmation = false;
