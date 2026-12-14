@@ -31,7 +31,7 @@ write token, so the app never stores repository credentials.
 | Listing VM | `src/VyralBot.UI/ViewModels/MarketplaceViewModel.cs` |
 | Listing view (overlay in CommandsView) | `src/VyralBot.UI/Views/MarketplaceView.xaml(.cs)` |
 | Export chooser / paste box / share form | `Views/ExportCodeDialog`, `Views/ImportCodeDialog`, `Views/ShareCommandDialog` |
-| Tests | `tests/VyralBot.UI.Tests/MarketplaceServiceTests.cs`, `MarketplaceCappedReadTests.cs` (download ceilings, issue #449) |
+| Tests | `tests/VyralBot.UI.Tests/MarketplaceServiceTests.cs`, `MarketplaceCappedReadTests.cs` (download ceilings #449; escaping cap + single-deadline bounds #493) |
 
 ## What a share contains
 
@@ -74,13 +74,21 @@ All import surfaces (offline code, online sharecode, file) funnel through
   (gzip bombs fail instead of expanding into memory).
 - **Share documents:** `SchemaVersion` > current (1) or a > 4 MB flow payload
   is refused.
-- **Download ceilings (issue #449):** command/rating files are read through a
-  capped stream read (`MaxDownloadBytes`, 16 MiB — comfortably above the 4 MB
-  flow ceiling) and the GitHub contents listing / rating-SHA responses through
-  `MaxListingBytes` (8 MiB); an over-ceiling body stops being read at the cap
-  and is treated as unreadable (entry skipped / stale listing kept), never
-  buffered whole first. The BotGhost error body is likewise read bounded
-  (16 KB → 4k chars) before it reaches the log.
+- **Download ceilings (issues #449/#493):** command/rating files are read
+  through a capped stream read (`MaxDownloadBytes` = 25,048,576 bytes —
+  sized for the worst-case transport of a largest-legitimate document: a
+  4M-char flow at 6 bytes/char worst-case `\uXXXX` escaping = 24,000,000
+  bytes + 1 MiB wrapper allowance) and the GitHub contents listing /
+  rating-SHA responses through `MaxListingBytes` (8 MiB); an over-ceiling
+  body stops being read at the cap and is treated as unreadable (entry
+  skipped / stale listing kept), never buffered whole first — the decoded
+  4M-char flow ceiling still applies after the read, so hostile documents
+  stay bounded at both layers. Every marketplace request runs under ONE
+  linked deadline CTS created before the send and covering send + body read
+  (30 s, issue #493 — before, a fresh body-read window restarted after the
+  headers and stacked to ~2× the bound). The BotGhost error body is likewise
+  read bounded (16 KB → 4k chars, under the request deadline with a 5 s
+  sub-bound) before it reaches the log.
 - **Errors:** UI messages come from `MarketplaceService.DescribeImportError`
   (offline / timeout / generic) — raw exception text is never surfaced;
   details go to the log only.
@@ -97,7 +105,9 @@ copy, not execution authority for the importer. Covered by
 
 ## Store robustness
 
-- `HttpClient`: static, 30 s timeout, `UserAgent: VyralBot-Marketplace`.
+- `HttpClient`: static, 30 s timeout, `UserAgent: VyralBot-Marketplace`; each
+  request additionally runs under one linked 30 s deadline CTS covering the
+  send and the body read together (issue #493).
 - Listing is cached 10 minutes (`MarketplaceService.ListAsync`) — reopening
   the marketplace overlay does not refetch; REFRESH re-reads.
 - `ListAsync` never throws: it returns `MarketplaceListing(Entries, Error)`

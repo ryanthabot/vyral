@@ -943,17 +943,44 @@ public partial class SettingsViewModel : ViewModelBase, IDisposable
         }
     }
 
+    /// <summary>
+    /// Test seams (issue #472): replace the modal save-file dialog / DPAPI
+    /// credentials warning when set. Null (production) keeps
+    /// <see cref="ProfileBackupExport"/>. The UI project grants
+    /// InternalsVisibleTo to the test project.
+    /// </summary>
+    internal Func<string, string?>? ExportPathChooserOverride { get; set; }
+
+    internal Func<bool>? ExportCredentialsWarningOverride { get; set; }
+
     [RelayCommand]
     private async Task ExportProfileAsync(Profile profile)
     {
         _logger.LogInformation("User clicked: Export Profile '{DisplayName}' ({Name})", profile.DisplayName, profile.Name);
-        
+
         try
         {
-            // TODO: Add file dialog to choose export location
-            var documentsPath = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-            var exportPath = Path.Combine(documentsPath, $"{profile.Name}_backup.zip");
-            
+            // Issue #472: choose the destination with the same save dialog and
+            // DPAPI credentials warning Data Management uses (shared
+            // ProfileBackupExport helper), instead of hard-coding
+            // MyDocuments\<name>_backup.zip — a fixed path made every
+            // re-export of the same profile fail when the ZIP already existed.
+            // Cancelling either prompt is a silent no-op.
+            var exportPath = ExportPathChooserOverride is not null
+                ? ExportPathChooserOverride(profile.Name)
+                : ProfileBackupExport.ChooseExportPath(profile.Name);
+            if (exportPath is null)
+            {
+                return;
+            }
+
+            var warningConfirmed = ExportCredentialsWarningOverride?.Invoke()
+                ?? ProfileBackupExport.ConfirmExportIncludesCredentials();
+            if (!warningConfirmed)
+            {
+                return;
+            }
+
             var resultPath = await _profileService.ExportProfileAsync(profile.Name, exportPath);
             StatusMessage = $"Profile exported to: {resultPath}";
             _logger.LogInformation("Profile exported: {Path}", resultPath);
